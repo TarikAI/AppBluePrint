@@ -654,6 +654,37 @@ class StoreTests(LearnTestCase):
         self.assertNotIn("Zorblax", out)
 
 
+class StoreStampTests(LearnTestCase):
+    """The rate limit's stamp and lock files are per machine: store sync never commits them, so they cannot conflict."""
+
+    def test_stamp_files_are_ignored_even_in_a_store_made_before_them(self):
+        self.isolate_git()
+        self.write_jsonl("friction.jsonl", [friction("bbbbbbbbbbb1", "p1", {"x": 1})])
+        self.assertEqual(self.run_learn("store", "init")[0], 0)
+        (self.home / ".gitignore").write_text("*.tmp\nmine", encoding="utf-8")  # an older store, hand edited
+        (self.home / "signals-stamp.json").write_text("{}", encoding="utf-8")
+        (self.home / "signals-stamp.lock").write_bytes(b"")
+        code, _, err = self.run_learn("store", "sync")
+        self.assertEqual(code, 0, err)
+        tracked = self.git("ls-files", cwd=self.home).split()
+        self.assertIn("friction.jsonl", tracked)
+        self.assertFalse([n for n in tracked if n.startswith("signals-stamp")])
+        lines = (self.home / ".gitignore").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines, ["*.tmp", "mine", "signals-stamp.*"])
+
+    def test_stamp_files_already_committed_are_untracked_and_kept_on_disk(self):
+        self.isolate_git()
+        self.assertEqual(self.run_learn("store", "init")[0], 0)
+        (self.home / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+        (self.home / "signals-stamp.json").write_text("{}", encoding="utf-8")
+        self.git("add", "-A", cwd=self.home)
+        self.git("commit", "-q", "-m", "old", cwd=self.home)
+        code, _, err = self.run_learn("store", "sync")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("signals-stamp.json", self.git("ls-files", cwd=self.home))
+        self.assertTrue((self.home / "signals-stamp.json").exists())
+
+
 # ----------------------------------------------------------------------------- presets
 
 STACK_FIXTURE = [

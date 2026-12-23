@@ -11,13 +11,15 @@ Location: `$APP_BLUEPRINT_HOME`, or `~/.app-blueprint` when that is unset. It li
 | `salt` | `learn.py`, on first use (plain text, 32 hex chars); used only to re-fingerprint projects in exports | — |
 | `incidents.jsonl` | blueprint.py, on an unexpected error | incident |
 | `feedback.jsonl` | `blueprint.py feedback` | feedback |
-| `friction.jsonl` | `blueprint.py validate`, when it finds errors | friction |
+| `friction.jsonl` | `blueprint.py validate`, when it finds errors; the automatic signals (below) | friction |
 | `observations.jsonl` | `learn.py harvest` | observation |
 | `decisions.jsonl` | `learn.py decide` | decision |
 | `private-terms.txt` | the owner, by hand (optional) | one private term per line; `#` starts a comment |
 | `.gitattributes` | `learn.py store init` | `*.jsonl merge=union` |
+| `signals-stamp.json` | the automatic signals: the rate limit's memory, one JSON object | — |
+| `signals-stamp.lock` | the automatic signals: an empty file that writers lock | — |
 
-Readers must tolerate blank or malformed lines (skip them) and duplicate ids (keep the first).
+Readers must tolerate blank or malformed lines (skip them), unknown or wrongly typed fields, and duplicate ids (keep the first). `learn.py` reads store files one line at a time and skips a line over 4 MiB.
 
 ### Common fields
 
@@ -54,22 +56,52 @@ Every record has `id` (12 hex chars, random) and `at` (UTC ISO 8601, `2026-11-06
  "projectId": "...", "project": "my-app"}
 ```
 
-Codes come from blueprint.py's validation rules (see `VALIDATION_CODES` in blueprint.py).
+Codes come from blueprint.py's validation rules (see `VALIDATION_CODES` in blueprint.py), or from an automatic signal. A signal record has one more field, `signal`, and no `project`:
+
+```json
+{"id": "...", "at": "...", "tool": "2.0.0", "codes": {"guard-unplanned": 1}, "signal": "guard",
+ "projectId": "a1b2c3d4e5f6"}
+```
+
+(`source` is a different field: it belongs to observations.) `learn.py` honours `signal` only when it is exactly `guard` or `verify` and the code starts with that word and `-`; otherwise the record reads as ordinary friction.
+
+### Automatic signals
+
+Written by the tool itself (`bp/signals.py`), without anyone asking, when an agent is corrected by the tool:
+
+| `signal` | Code | When |
+|---|---|---|
+| `guard` | `guard-unplanned` | `guard` or `hook pre` (block or ask mode) refuses a write to a file that is not in the blueprint |
+| `guard` | `guard-wrong-owner` | the same, for a file that another roster id owns |
+| `guard` | `guard-protected` | a 2.0 module's `refuse` hook refuses the write (protected paths) |
+| `verify` | `verify-fail` | a `verify --run` command exits non-zero (`verify --feature` sends no signal yet) |
+| `verify` | `verify-timeout` | it does not finish within `--timeout` |
+| `verify` | `verify-error` | it could not be run (the core does not report this result today) |
+
+A `claim` refusal is not a signal.
+
+**What is recorded.** Exactly the fields above. No path, file name, command line, output, roster id, project name or message: the record says only that this kind of correction happened in this project.
+
+**Rate limit.** At most one record per `(projectId, code)` per hour, across processes. `signals-stamp.json` is `{"<projectId>:<code>": "<at>"}`; entries older than an hour are dropped whenever it is rewritten, and it keeps at most 200. A missing, unreadable, oversized or malformed file reads as empty and is rewritten whole. An entry for the key being recorded whose value is not a time, or lies more than 5 minutes in the future, records nothing and is replaced with the current time.
+
+**Concurrent writers.** The store lies outside every project, so no project lock applies. A writer takes an OS advisory lock on `signals-stamp.lock` (`msvcrt` on Windows, `flock` elsewhere; a process that dies releases it), re-reads the stamp, and replaces it atomically (a unique temp file beside it, then a rename). The stamp is written first and the record appended after, as one whole line: a failure between the two loses one record and never bypasses the limit. A writer that cannot get the lock within 0.25 s, or cannot write the stamp, records nothing. A store, or a store file, that is a link or not a regular file is left alone. Windows and WSL processes that share one store folder do not share the lock.
+
+**Failure and opting out.** A signal never changes a command's output or exit code and never raises. `APP_BLUEPRINT_NO_CAPTURE=1` turns it off before anything is read or created.
 
 ### observation (learn.py harvest)
 
 ```json
 {"id": "inc-3f2a9c1b7d4e", "source": "incident", "kind": "bug", "part": "command:sync",
- "key": "incident:TypeError@load_plan", "summary": "TypeError in load_plan during sync",
+ "key": "incident:TypeError@plan.py:load_plan", "summary": "TypeError in plan.py:load_plan during sync",
  "projectId": "a1b2c3d4e5f6", "at": "...", "evidence": {"frames": ["..."], "message": "..."}}
 ```
 
 - `source`: `incident`, `feedback`, `friction`, `issue` or `community`.
 - `id`: `inc-<incident id>`, `fb-<feedback id>`, `fr-<friction id>-<code>`, `gh-<issue number>`, `cm-<bundle record id>`.
 - `key` groups observations that describe the same problem:
-  - incident: `incident:<error>@<innermost frame function>`;
+  - incident: `incident:<error>@<file>:<function>` from the innermost frame (the file's base name; no line number), so `rules.py:validate` and `features.py:validate` are separate groups. Incidents from a 1.x tool (`tool` below 1.9) keep the older `incident:<error>@<function>`, and observations harvested earlier keep the key they have;
   - feedback: `<kind>:<part lowercased, spaces collapsed>`; feedback with an empty part stands alone as `<kind>:fb-<id>`;
-  - friction: `friction:<code>`;
+  - friction: `friction:<code>`, signal records included (their `part` is `guard:<code>` or `verify:<code>`, and `evidence.signal` names the signal);
   - issue: `issue:<part>:<detail>` from the issue form's "Part of the skill" and "Command, preset or section" fields (lowercased, spaces collapsed); `issue:<part>` when only the first is set; else `issue:#<number>`.
 
 ### candidate (learn.py promote output)
@@ -103,6 +135,7 @@ Community records only corroborate: a group made only of community records never
 | `report [INCIDENT_ID]` | prints a redacted GitHub issue body for that incident, or the latest; never files it |
 | `doctor` | tool version, copied tool vs installed skill, store location |
 | `validate` (with errors) | writes friction |
+| `guard`, `hook pre` (on a refusal), `verify --run` (on a failed command) | writes a signal friction record, rate limited |
 
 Set `APP_BLUEPRINT_NO_CAPTURE=1` to turn off all writes to the store.
 
@@ -117,5 +150,5 @@ Set `APP_BLUEPRINT_SELFTEST_CRASH=1` to make any command raise `RuntimeError("se
 | `decide <candidate-id> adopt\|reject\|defer --note TEXT [--by ID]` | records the owner's decision |
 | `scan-private [PATHS...] [--staged] [--all]` | exits 1 if files contain home-folder paths, personal emails (not GitHub noreply), private claude.ai artifact links, token-like strings, or any term from `private-terms.txt`. Lines containing `scan-private: allow` are skipped |
 | `export --out FILE` | a sanitized bundle of qualifying candidates for sharing by pull request: no project names, fingerprints re-salted, text redacted |
-| `store init [--remote URL]` · `store sync` · `store status` | make the store a git repo; commit, pull and push it; show where it is |
+| `store init [--remote URL]` · `store sync` · `store status` | make the store a git repo; commit, pull and push it; show where it is. The `signals-stamp.*` files belong to one machine and are never committed |
 | `presets [--json]` | every stack part, version and docs URL in the published presets, for the preset scout |

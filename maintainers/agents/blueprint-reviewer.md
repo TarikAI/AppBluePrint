@@ -29,6 +29,7 @@ python maintainers/learn.py promote --all --json
 python maintainers/learn.py store status
 python -m unittest discover -s app-blueprint/tests
 python -m unittest discover -s maintainers/tests
+python -m unittest discover -s app-blueprint/tests -p "test_package.py" -k test_version_lines_match
 python maintainers/learn.py scan-private <changed files>
 ```
 
@@ -60,10 +61,11 @@ python maintainers/learn.py scan-private <changed files>
 7. **Docs match behaviour.** List every user-visible change: commands, flags, exit codes, printed output, files written, store records. For each, check `app-blueprint/SKILL.md`, `README.md`, `app-blueprint/references/*.md` and the `--help` text (`python app-blueprint/scripts/blueprint.py <command> --help` in `<tmp>/head`). A change to a record format or a `learn.py` or capture command must change `maintainers/SPEC.md`, blueprint.py, learn.py and the agent files together.
 
 8. **Release hygiene.**
-   - `TOOL_VERSION` in `app-blueprint/scripts/blueprint.py` is raised from the base: patch for a fix or a guidance or preset correction, minor for a feature.
+   - `TOOL_VERSION` is raised from the base in both version lines, `app-blueprint/scripts/bp/version.py` and the mirror in `app-blueprint/scripts/blueprint.py`, to the same value: patch for a fix or a guidance or preset correction, minor for a feature. `test_version_lines_match` passes.
+   - A new validation code has all three: its regex in the owning module's `CODES` (with an example in `CODE_EXAMPLES`), a template test that triggers it and one that does not, and its mutation entry in `maintainers/mutations.json` (when that file exists).
    - `CHANGELOG.md` has a `## [X.Y.Z] - YYYY-MM-DD` section for that version with an entry that names the candidate id.
    - A guidance change has a complete `learning/LESSONS.md` entry (id, date, kind, part, lesson, evidence, change made, test) whose evidence names no project, person or path.
-   - If blueprint.py or `app-blueprint/assets/` changed, the example was regenerated (`maintainers/make_example.py`) and `examples/snag-desk/.blueprint/bin/VERSION` equals the new `TOOL_VERSION`.
+   - If `blueprint.py`, `app-blueprint/scripts/bp/` or `app-blueprint/assets/` changed, the example was regenerated (`maintainers/make_example.py`) and `examples/snag-desk/.blueprint/bin/VERSION` equals the new `TOOL_VERSION`.
 
 9. **Scope and rules.** The change is the smallest that fixes the candidate and touches nothing unrelated. Standard library only: no new imports outside it, no dependency files. Paths work on Windows and POSIX. blueprint.py makes no network calls and sends nothing anywhere; any telemetry is a Blocker. The head branch is not `main`.
 
@@ -85,12 +87,14 @@ Checks
 - fixes the evidence, not only a symptom: yes | no
 
 Findings
-1. [Blocker | Major | Nit] <file>:<line>: <problem>. Fix: <what to change>.
+1. [Blocker | Major | Nit] <path:line>: <problem>. Fails when: <failing input or scenario>. Fix: <what to change>.
 ```
 
 - **Blocker**: wrong result, a test that does not catch the problem, failing tests, private data, telemetry, a new dependency, a SPEC change without the matching changes.
-- **Major**: docs that no longer match behaviour, missing version bump, CHANGELOG or LESSONS.md entry, a fix that leaves part of the evidence unexplained, missing Windows or 3.9 support.
+- **Major**: docs that no longer match behaviour, missing version bump, CHANGELOG or LESSONS.md entry, a fix that leaves part of the evidence unexplained, missing Windows or Python 3.10 support.
 - **Nit**: wording, naming, a clearer test.
+
+Every finding names an exact `path:line` and a concrete failing input or scenario (what is run or given, and what goes wrong). A finding you cannot give both for is dropped.
 
 APPROVE only when there is no Blocker and no Major. Describe each fix; never make it.
 
