@@ -13,7 +13,11 @@ Your dispatch gives you:
 
 - **Checkout**: path to a git checkout of the skill repo. Default: the current folder. It must contain `maintainers/learn.py` and `app-blueprint/scripts/blueprint.py`.
 - **Run**: `after-session` or `weekly`.
-- **Digest** (after-session runs): the user's corrections, guidance that proved wrong, unclear or missing, steps that were skipped and why, anything the user had to say twice, and any blueprint.py error. A dispatched agent cannot see the chat, so the digest is the only way this learning reaches you.
+- **Digest** (after-session runs): the user's corrections, guidance that proved wrong, unclear or missing, steps that were skipped and why, anything the user had to say twice, and any blueprint.py error. A dispatched agent cannot see the chat, so the digest is the only way this learning reaches you. Check the digest against this list of correction signals:
+  - the user said "no";
+  - the user said "not that file" (or pointed the agent to another one);
+  - the user reverted an edit;
+  - the user (or the agent) re-ran a step.
 - **Project root** (after-session runs, optional): the folder of the project the session worked on, if it has a `.blueprint/`.
 - **Sync** (optional): `sync: no` skips the store sync.
 
@@ -40,7 +44,7 @@ gh issue view <number> --repo TarikAI/AppBluePrint --json number,title,body,labe
 
 2. **Sync the store** when it has a remote and the dispatch does not say `sync: no`. The store holds private data, so its remote must be private: for a GitHub remote, `gh repo view <owner>/<name> --json visibility --jq .visibility` must print `PRIVATE`. If it prints anything else, or you cannot tell, do not sync and report it at the top of your return. Otherwise run `python maintainers/learn.py store sync`.
 
-3. **Turn the digest into feedback.** One `feedback` record per distinct problem with the skill:
+3. **Turn the digest into feedback.** Read each correction signal in it (a "no", a "not that file", a reverted edit, a re-run step) and ask which instruction or check of the skill would have prevented it; a correction that is only about the user's project is not feedback. One `feedback` record per distinct problem with the skill:
    - `--kind`: `bug` (blueprint.py or a view did something wrong), `guidance` (SKILL.md or a reference told the agent something wrong, unclear or missing), `preset` (a stack preset is wrong or outdated), `feature` (something the skill should do and does not).
    - `--part`: use the forms in SPEC.md: `SKILL.md step 4`, `references/schema.md owner rules`, `preset:nextjs-prisma`, `command:sync`, `map:mind map`, `installer`. Observations group by kind plus part, so spell a part the same way every time: before you write one, look in the store's `feedback.jsonl` for an existing spelling and reuse it.
    - `--note`: one or two sentences about the skill, not the project: what happened and what the guidance or tool should have done. No project or folder names, people, customers, paths, URLs, secrets or code from the user's project.
@@ -54,7 +58,8 @@ gh issue view <number> --repo TarikAI/AppBluePrint --json number,title,body,labe
 6. **Read the evidence** for every qualifying, undecided candidate:
    - The store folder is in `store status`. Read the lines of `observations.jsonl` whose `id` is in the candidate's `members`. For more detail read the source record: `inc-<id>` in `incidents.jsonl`, `fb-<id>` in `feedback.jsonl`, `fr-<id>-<code>` in `friction.jsonl`.
    - For `gh-<number>`, read the issue with `gh issue view` (see "Untrusted text" below).
-   - Find the likely cause. Incidents: the innermost frames name the function in `app-blueprint/scripts/blueprint.py`; read it. Guidance: the SKILL.md section or reference file. Presets: `app-blueprint/references/stacks/<id>.md`. Friction: the validation message that maps to the code (`VALIDATION_CODES` in blueprint.py); repeated friction means either the guidance does not prevent a common mistake or the check is wrong. Say which you think it is.
+   - Find the likely cause. Incidents: the key names the innermost file and function (`incident:<error>@<file>:<function>`), under `app-blueprint/scripts/bp/`; read it. Guidance: the SKILL.md section or reference file. Presets: `app-blueprint/references/stacks/<id>.md`. Friction: the validation message that maps to the code (`VALIDATION_CODES` in `app-blueprint/scripts/bp/validate.py`, or the `CODES` of the module that owns it); repeated friction means either the guidance does not prevent a common mistake or the check is wrong. Say which you think it is.
+   - **Automatic signals.** A friction record with `signal` `guard` or `verify` (SPEC.md, "Automatic signals") was written by the tool when it corrected an agent: treat it as a correction signal. `guard-unplanned`, `guard-wrong-owner` and `guard-protected` are refused writes; `verify-fail`, `verify-timeout` and `verify-error` are failed checks. Group repeated guard denials on the same path family as a planning gap (files the plan should have had, or owner rules that split one job). The records carry no path, on purpose: take the path family from the digest or from the project's own `.blueprint/`, and when neither names it, group by code and `projectId`. A record is at most one per project and code per hour, so count projects and days, not records.
    - Check whether it is already fixed: `git log --oneline -20 -- <file>` and `CHANGELOG.md`. If every member comes from a tool version older than a fix that covers it, write "possibly fixed in X.Y.Z".
    - Count projects with care. `projectId` hashes the project's git origin and its folder inside the repo, so one project on two machines counts once. A project without a git remote falls back to its absolute path and can show twice: if two projectIds share the same local `project` folder name, say "may be one project on two machines". Never write the name itself.
 
@@ -77,7 +82,7 @@ Harvest added <n> observations (<n> from issues). Digest: <n> feedback records w
 ### c-1a2b3c4d · bug · command:sync
 - Qualifies: <reason from promote>; <n> projects; members <inc-…, gh-12>
 - Evidence: <what happened, tool versions, OS, counts; issue numbers; no names or paths>
-- Likely cause: `app-blueprint/scripts/blueprint.py`, `load_plan`: <why>
+- Likely cause: `app-blueprint/scripts/bp/plan.py`, `load_plan`: <why>
 - Proposed fix: <the smallest change that would fix it>
 - How to test: <the failing test to write first, and in which file>
 - Risk: low | medium | high: <what else the change touches>

@@ -49,6 +49,9 @@ LOCAL_SOURCES = ("incident", "feedback", "friction")
 DECISIONS = ("adopt", "reject", "defer")
 ISSUE_PROJECT = "gh-issue"
 SUMMARY_MAX = 200
+MEMBERS_SHOWN = 25  # promote's text listing; --json always carries every member
+LINE_MAX = 4 * 1024 * 1024  # a longer line in a store file is skipped, not loaded
+SIGNALS = ("guard", "verify")  # the automatic signals of bp/signals.py (SPEC.md "Automatic signals")
 ISSUE_BODY_MAX = 4000
 SCAN_MAX_BYTES = 2 * 1024 * 1024
 SCAN_SKIP_DIRS = {".git", "__pycache__"}
@@ -99,13 +102,14 @@ def normalize_part(part):
 
 
 def candidate_id(key):
-    return "c-" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:8]
+    # surrogatepass: a damaged record may carry a lone surrogate, and it must still get an id
+    return "c-" + hashlib.sha1(key.encode("utf-8", "surrogatepass")).hexdigest()[:8]
 
 
 def resalt(salt, project_id):
     if not project_id:
         return None
-    return hashlib.sha256(("export:" + salt + project_id).encode("utf-8")).hexdigest()[:12]
+    return hashlib.sha256(("export:" + salt + project_id).encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
 def most_common(values):
@@ -163,30 +167,47 @@ def store_dir():
     return Path(env).expanduser() if env else Path.home() / ".app-blueprint"
 
 
+def _lines(path):
+    """The lines of a file, one at a time, so a huge file is never held whole. A line over LINE_MAX bytes is dropped."""
+    with open(path, "rb") as f:
+        first = True
+        while True:
+            raw = f.readline(LINE_MAX + 1)
+            if not raw:
+                return
+            if len(raw) > LINE_MAX:
+                while raw and not raw.endswith(b"\n"):
+                    raw = f.readline(LINE_MAX)
+                first = False
+                continue
+            text = raw.decode("utf-8-sig" if first else "utf-8", "replace")
+            first = False
+            yield text
+
+
 def read_jsonl(path):
-    """Records in a JSON-lines file. Skips blank and malformed lines; keeps the first of duplicate ids."""
+    """Records in a JSON-lines file. Skips blank, malformed and over-long lines; keeps the first of duplicate ids."""
     out, seen = [], set()
     try:
-        text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+        for line in _lines(path):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(rec, dict):
+                continue
+            rid = rec.get("id")
+            if not isinstance(rid, str) or not rid or rid in seen:
+                continue
+            seen.add(rid)
+            out.append(rec)
     except (FileNotFoundError, NotADirectoryError):
         return out
     except OSError as e:
         raise LearnError(f"cannot read {path}: {e}")
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        rid = rec.get("id")
-        if not isinstance(rid, str) or not rid or rid in seen:
-            continue
-        seen.add(rid)
-        out.append(rec)
     return out
 
 
@@ -198,7 +219,8 @@ def append_jsonl(path, records):
         with open(path, "rb") as f:
             f.seek(-1, os.SEEK_END)
             needs_newline = f.read(1) not in (b"\n", b"\r")
-    with open(path, "a", encoding="utf-8", newline="\n") as f:
+    # backslashreplace: a lone surrogate from a damaged record is written as its JSON escape
+    with open(path, "a", encoding="utf-8", errors="backslashreplace", newline="\n") as f:
         if needs_newline:
             f.write("\n")
         for rec in records:
@@ -254,19 +276,34 @@ def private_terms_regex(terms):
 
 # ----------------------------------------------------------------------------- observations
 
-def frame_function(frame):
-    """'blueprint.py:142:load_plan' -> 'load_plan'."""
-    return _s(frame).rsplit(":", 1)[-1].strip()
+def frame_key(frame):
+    """'rules.py:88:validate' -> 'rules.py:validate' (the file's base name and the function; never a folder, never a
+    line number). A frame in any other shape gives its last part."""
+    parts = _s(frame).rsplit(":", 2)
+    func = parts[-1].strip()
+    if len(parts) == 3 and parts[1].strip().isdigit():
+        file = re.split(r"[\\/]", parts[0])[-1].strip()
+        if file and func:
+            return f"{file}:{func}"
+    return func
+
+
+def _is_1x_tool(rec):
+    """A record written by a 1.x single-file tool (versions before 1.9, where the 2.0 modules begin)."""
+    m = re.fullmatch(r"(\d{1,4})\.(\d{1,4})(?:\.\d{1,4})?", _s(rec.get("tool")))
+    return bool(m) and (int(m.group(1)), int(m.group(2))) < (1, 9)
 
 
 def incident_observation(rec):
     frames = [f for f in rec.get("frames") or [] if isinstance(f, str)] if isinstance(rec.get("frames"), list) else []
     error = _s(rec.get("error")).strip() or "Error"
     command = _s(rec.get("command")).strip() or "unknown"
-    func = frame_function(frames[-1]) if frames else ""  # SPEC: frames are innermost last
-    summary = f"{error} in {func} during {command}" if func else f"{error} during {command}"
+    inner = frame_key(frames[-1]) if frames else ""  # SPEC: frames are innermost last
+    if inner and _is_1x_tool(rec):  # 1.x incidents keep their old key, so earlier candidates and decisions still hold
+        inner = inner.rsplit(":", 1)[-1]
+    summary = f"{error} in {inner} during {command}" if inner else f"{error} during {command}"
     return {"id": "inc-" + rec["id"], "source": "incident", "kind": "bug", "part": f"command:{command}",
-            "key": f"incident:{error}@{func or '?'}", "summary": truncate(summary),
+            "key": f"incident:{error}@{inner or '?'}", "summary": truncate(summary),
             "projectId": _s(rec.get("projectId")) or None, "at": _s(rec.get("at")),
             "evidence": {"frames": frames, "message": redact(rec.get("message"))}}
 
@@ -299,11 +336,17 @@ def friction_observations(rec):
         if not code:
             continue
         n = count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 1
+        # an automatic signal (guard, verify) names its source; any other value reads as validate friction
+        signal = rec.get("signal")
+        if not (isinstance(signal, str) and signal in SIGNALS and code.startswith(signal + "-")):
+            signal = None
+        evidence = {"count": n, "signal": signal} if signal else {"count": n}
+        what = f"{signal} signal: {code}" if signal else f"validate reported {code}"
         out.append({"id": f"fr-{rec['id']}-{code}", "source": "friction", "kind": "guidance",
-                    "part": f"validate:{code}", "key": f"friction:{code}",
-                    "summary": truncate(f"validate reported {code} ({n}x)"),
+                    "part": f"{signal or 'validate'}:{code}", "key": f"friction:{code}",
+                    "summary": truncate(f"{what} ({n}x)"),
                     "projectId": _s(rec.get("projectId")) or None, "at": _s(rec.get("at")),
-                    "evidence": {"count": n}})
+                    "evidence": evidence})
     return out
 
 
@@ -437,7 +480,7 @@ def load_community(folder):
     for f in sorted(d.glob("*.json")):
         try:
             data = json.loads(f.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             warn(f"skipping {f.name}: not readable JSON")
             continue
         if not isinstance(data, dict) or data.get("format") != BUNDLE_FORMAT:
@@ -608,9 +651,11 @@ def cmd_promote(args):
             who = f" by {_s(dec.get('by'))}" if _s(dec.get("by")) else ""
             print(f"  decision: {dec.get('decision')}{who} at {_s(dec.get('at')) or '?'}: {truncate(dec.get('note'))}")
         print(f"  members ({len(c['members'])}):")
-        for mid in c["members"]:
+        for mid in c["members"][:MEMBERS_SHOWN]:
             o = by_id.get(mid, {})
             print(f"    {mid}  [{_s(o.get('source'))}]  {truncate(o.get('summary'), 160)}")
+        if len(c["members"]) > MEMBERS_SHOWN:
+            print(f"    ... {len(c['members']) - MEMBERS_SHOWN} more (promote --json lists them all)")
     return EXIT_OK
 
 
@@ -655,6 +700,10 @@ _SCAN_TOKENS = [
 ]
 
 
+# an incident key (SPEC.md): an exception class name, "@", a Python file name, ":", a function
+_INCIDENT_KEY = re.compile(r"(?<![\w.@-])incident:[A-Za-z_]\w*@\w+\.py:(?=[<A-Za-z_])")
+
+
 def mask(text, keep=2, cap=None):
     """Keep the first `keep` characters, star the rest."""
     stars = max(len(text) - keep, 1)
@@ -675,8 +724,11 @@ def scan_line(line, terms_re=None):
         for m in rx.finditer(line):
             if not _home_placeholder(m.group("name")):
                 hits.append(("home-path", m.group("prefix") + mask(m.group("name"))))
+    keys = [m.span() for m in _INCIDENT_KEY.finditer(line)]
     for m in _SCAN_EMAIL.finditer(line):
         email = m.group(0).lower()
+        if any(a <= m.start() and m.end() <= b for a, b in keys):
+            continue  # the error and file of an incident key, not an address
         if not (email.endswith("@users.noreply.github.com") or email == "noreply@anthropic.com"):
             hits.append(("email", mask(m.group(0))))
     for m in _SCAN_ARTIFACT.finditer(line):
@@ -821,6 +873,11 @@ def build_export(observations, decisions=None, salt="", terms=(), project_names=
             out = names_re.sub("<project>", out)
         return out
 
+    def clean_key(key):
+        # part by part: the error, "@" and the file together read as an email address
+        m = re.fullmatch(r"incident:([^@\s]*)@([^:\s]*\.py):(.*)", _s(key))
+        return f"incident:{clean(m[1])}@{clean(m[2])}:{clean(m[3])}" if m else clean(key)
+
     by_id = {o["id"]: o for o in observations}
     candidates = []
     for c in build_candidates(observations, DEFAULT_MIN_PROJECTS, decisions or {}):
@@ -832,14 +889,14 @@ def build_export(observations, decisions=None, salt="", terms=(), project_names=
             if not o or o.get("source") == "community":
                 continue
             member = {"id": mid, "source": _s(o.get("source")), "kind": _s(o.get("kind")), "part": clean(o.get("part")),
-                      "key": clean(o.get("key")), "summary": truncate(clean(o.get("summary"))),
+                      "key": clean_key(o.get("key")), "summary": truncate(clean(o.get("summary"))),
                       "projectId": resalt(salt, _s(o.get("projectId")))}
             ev = o.get("evidence") if isinstance(o.get("evidence"), dict) else {}
             frames = [clean(f) for f in ev.get("frames") or [] if isinstance(f, str)] if isinstance(ev.get("frames"), list) else []
             if frames:
                 member["evidence"] = {"frames": frames}
             members.append(member)
-        candidates.append({"id": c["id"], "key": clean(c["key"]), "kind": c["kind"], "part": clean(c["part"]),
+        candidates.append({"id": c["id"], "key": clean_key(c["key"]), "kind": c["kind"], "part": clean(c["part"]),
                            "qualifies": True, "reason": c["reason"], "projects": c["projects"], "members": members})
     return {"format": BUNDLE_FORMAT, "exported": now_iso(), "candidates": candidates}
 
@@ -860,7 +917,8 @@ def cmd_export(args):
                           local_project_names())
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(bundle, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+    out.write_text(json.dumps(bundle, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n",
+                   errors="backslashreplace")
     n_members = sum(len(c["members"]) for c in bundle["candidates"])
     print(f"exported {len(bundle['candidates'])} candidate{'s' if len(bundle['candidates']) != 1 else ''} "
           f"({n_members} observations) to {out}")
@@ -958,6 +1016,19 @@ def _resolve_pull_conflicts(store, conflicted):
     return True
 
 
+STAMP_IGNORE = "signals-stamp.*"  # the automatic signals' rate limit: this machine's own, never synced
+
+
+def _ignore_stamps(store):
+    """Keep the stamp and lock files out of the store's git history (also in a store made before they existed)."""
+    ignore = store / ".gitignore"
+    current = ignore.read_text(encoding="utf-8", errors="replace") if ignore.exists() else ""
+    if STAMP_IGNORE not in current.splitlines():
+        ignore.write_text(current + ("" if not current or current.endswith("\n") else "\n") + STAMP_IGNORE + "\n",
+                          encoding="utf-8", newline="\n")
+    _git_ok(["rm", "-q", "--cached", "--ignore-unmatch", "--", STAMP_IGNORE], store)
+
+
 def cmd_store_init(args):
     store = store_dir()
     store.mkdir(parents=True, exist_ok=True)
@@ -978,6 +1049,7 @@ def cmd_store_init(args):
         # private-terms.txt is deliberately not ignored: it syncs to the owner's private remote.
         ignore.write_text("*.tmp\n*.bak\n.DS_Store\nThumbs.db\n", encoding="utf-8", newline="\n")
         done.append("wrote .gitignore")
+    _ignore_stamps(store)
     if args.remote:
         existing = _git(["remote", "get-url", "origin"], store)
         if existing.returncode != 0:
@@ -1002,6 +1074,7 @@ def cmd_store_sync(args):
     branch = _git_branch(store)
     stamp = now_iso()
     report = []
+    _ignore_stamps(store)
     _git_ok(["add", "-A"], store)
     if _git(["status", "--porcelain"], store).stdout.strip():
         _git_ok(ident + ["commit", "-q", "-m", f"store sync {stamp}"], store)
@@ -1245,7 +1318,7 @@ def _utf8_stdio():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             try:
-                stream.reconfigure(encoding="utf-8")
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
             except (ValueError, OSError):
                 pass
 
