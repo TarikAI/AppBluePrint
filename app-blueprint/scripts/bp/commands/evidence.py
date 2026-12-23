@@ -194,8 +194,8 @@ def _known_folders(root):
 
 def _known_folder_hit(text, folders):
     """Item 3: a known folder in any spelling (either separator, any case on Windows, 8.3 short and long forms) as a
-    whole-path prefix: not after a letter, digit, dot, '~', ':', '/', '\\' or '-', and followed by a separator, the end
-    of the text, whitespace, a quote or closing punctuation."""
+    whole-path prefix: not after a letter, digit, dot, '_', '~', '/', '\\' or '-' (a file:// URL is such a path too), and
+    followed by a separator, the end of the text, whitespace, a quote or closing punctuation."""
     norm = str(text).replace("\\", "/")
     if os.name == "nt":
         norm = norm.lower()
@@ -207,7 +207,8 @@ def _known_folder_hit(text, folders):
             while i >= 0:
                 before = norm[i - 1] if i else " "
                 j = i + len(form)
-                if not (before.isalnum() or before in "._~:/-") and (norm[j:j + 1] == "/" or _ENDS.match(norm, j)):
+                starts = not (before.isalnum() or before in "._~/-") or norm[max(0, i - 7):i].lower() == "file://"
+                if starts and (norm[j:j + 1] == "/" or _ENDS.match(norm, j)):
                     return True
                 i = norm.find(form, i + 1)
     return False

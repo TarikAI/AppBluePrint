@@ -1123,6 +1123,7 @@ class MachinePathRound3Test(TempProject):
         self.temp = self.tmp / "osTemp" / "Local"
         for d in (self.home, self.temp):
             d.mkdir(parents=True)
+        isolated_launcher({})  # made once and shared: before the temp folder is patched, or it goes with this test
         stack = contextlib.ExitStack()
         stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home),
                                                          "TEMP": str(self.temp), "TMP": str(self.temp)}))
@@ -1159,7 +1160,10 @@ class MachinePathRound3Test(TempProject):
         self.assertTrue(self.cmd._known_folder_hit("see " + self.root.as_posix() + "/x.js", [str(self.root)]))
         self.assertTrue(self.cmd._known_folder_hit("see " + self.root.as_posix(), [str(self.root)]))
         self.assertFalse(self.cmd._known_folder_hit("see " + self.root.as_posix() + "-data/x", [str(self.root)]))
-        self.assertFalse(self.cmd._known_folder_hit("https://h" + self.root.as_posix() + "/x", [str(self.root)]))
+        for before in ("https://h", "https://h.", "a_", "a-", "~", "https://h/", "src/"):  # part of a longer path or URL
+            self.assertFalse(self.cmd._known_folder_hit(before + "/work/proj/x", ["/work/proj"]), before)
+        for before in ("", " ", "(", '"', "=", "cwd:", "file://"):
+            self.assertTrue(self.cmd._known_folder_hit(before + "/work/proj/x", ["/work/proj"]), before)
 
     def test_a_single_segment_root_refuses_only_paths_that_exist(self):
         """Item 5: under root /app, /app/src/main.py exists and is refused; GET /app/login is accepted."""
@@ -1174,9 +1178,18 @@ class MachinePathRound3Test(TempProject):
 
     @unittest.skipIf(os.name == "nt", "a token starting with / that exists is a POSIX path")
     def test_an_existing_absolute_path_is_refused_through_the_cli(self):
-        real = self.tmp / "srv" / "data.txt"
-        self.put("srv/data.txt", "x", self.tmp)
-        self.assertTrue(self.refused(f"reads {real.as_posix()} at start"))
+        base = Path(tempfile.mkdtemp(prefix="bp-exists-", dir=self.tmp.parent))  # no space in its name: the text is
+        self.addCleanup(shutil.rmtree, base, True)                                 # split on whitespace
+        real = self.put("srv/data.txt", "x", base).as_posix()
+        if len(real.split()) != 1:
+            self.skipTest("the temp folder of this machine holds a space")
+        self.assertFalse(self.cmd._known_folder_hit(real, self.cmd._known_folders(self.root)))  # only item 5 applies
+        self.assertTrue(self.refused(f"reads {real} at start"))
+        self.assertFalse(self.refused(f"reads {real}.not-there at start"))
+        r = self.cli("evidence", "add", "--kind", "note.a", "--key", "k", "--claim", f"It reads {real}.", "--basis",
+                     "inferred", "--json", extra={})
+        self.assertEqual((r.returncode, json.loads(r.stdout)["error"]["code"]), (64, "usage"), r.stdout)
+        self.assertFalse((self.root / ".blueprint/studies").exists())
 
     def test_key_and_by_are_checked_too(self):
         base = ["evidence", "add", "--kind", "note.a", "--basis", "inferred", "--json"]
