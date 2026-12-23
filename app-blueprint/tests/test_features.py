@@ -1619,6 +1619,20 @@ class IndependenceTest(unittest.TestCase):
         for who in ("evaluator", "cto-architect", "nobody", ""):
             self.assertIn("repair .blueprint/state.json", features.independence_problem(self.plan, self.feature, self.items, who, state))
 
+    def test_the_table_says_to_repair_a_damaged_record_and_names_it(self):
+        """Adding an evaluator would not help: state.json is what needs work."""
+        path = "crates/snag-api/src/main.rs"
+        feats = [{"id": "F-log-snag", "owner": "backend-lead", "draft": False, "items": self.items}]
+        ctx = {"plan": self.plan, "features": feats, "state": {"files": {path: {"workedBy": "evaluator"}}}}
+        row = dict(features.roster_sections(ctx))["Who may accept what"].splitlines()[-1]
+        self.assertIn("repair .blueprint/state.json", row)
+        self.assertIn(path, row)
+        self.assertNotIn("add an evaluator", row)
+        ctx["state"] = {"files": {}}
+        ctx["plan"]["roster"] = [{"id": "backend-lead", "kind": "agent"}]
+        row = dict(features.roster_sections(ctx))["Who may accept what"].splitlines()[-1]
+        self.assertIn("(nobody: add an evaluator to the roster)", row)  # nothing damaged: the old advice stands
+
     def test_a_blank_roster_id_is_nobody(self):
         self.plan["roster"].append({"id": " ", "kind": "agent"})
         self.assertNotIn(" ", self.who())

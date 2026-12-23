@@ -2114,7 +2114,7 @@ class ReviewOneTest(Project):
 
     # ---- F5, F9, F10, not-verified next
     def test_f5_every_next_runs_as_printed(self):
-        for args in (("--result", "C1"), ("--result", "C3=pass", "--result", "C3=fail"), ("--result", "C3=pass", "--evidence", "ev-1")):
+        for args in (("--result", "C1"), ("--result", "C3=pass", "--result", "C3=fail"), ("--result", "C3=pass", "--evidence", "ev-1"), ("--result", "C3=pass", "--proof", "x")):
             r = self.cli("accept", FID, "--by", "evaluator", "--mode", "cli", *args, "--json")
             nxt = json.loads(r.stdout)["error"]["next"]
             self.assertNotIn("python .blueprint/bin/blueprint.py", nxt)
@@ -2243,6 +2243,8 @@ class ReviewTwoTest(Project):
             "criterion added": lambda p: feature_of(p)["criteria"].append({"id": "C4", "scenario": "s", "action": "a", "expected": "e"}),
             "criterion removed": lambda p: feature_of(p)["criteria"].pop(1),
             "feature level": lambda p: feature_of(p).update(level="unit"),
+            "feature statement": lambda p: feature_of(p).update(statement="A client records a snag and it is deleted."),
+            "feature title": lambda p: feature_of(p).update(title="Lose a snag"),
         }
         for name, edit in edits.items():
             self.write_plan(base_plan())
@@ -2428,3 +2430,52 @@ class ReviewTwoTest(Project):
             e, out = run(["ev-0123456789abcdef"])
             self.assertEqual(getattr(e, "code", None), 0)
             self.assertEqual(self.records()[-1]["evidence"], ["ev-0123456789abcdef"])
+
+
+# =============================================================================================== review round 3
+
+class ReviewThreeTest(Project):
+    """The nits of the third review (N1 to N6)."""
+
+    def test_n3_the_help_texts_say_what_the_pin_covers(self):
+        for args in (("accept", "--help"),):
+            text = " ".join(self.cli(*args).stdout.split())
+            for word in ("files", "criterion", "level", "statement", "title"):
+                self.assertIn(word, text.split("--proof", 2)[-1], word)
+        self.ready()
+        line = next(x for x in self.ok("verify", "--feature", FID).stdout.splitlines() if x.startswith("proof:"))
+        for word in ("files", "criterion", "level", "statement", "title"):
+            self.assertIn(word, line, word)
+
+    def test_n4_the_refusal_for_a_damaged_record_says_to_repair_the_state_not_to_add_an_evaluator(self):
+        from bp import records
+        self.ready()
+        plan, state = self.load()
+        state["files"].setdefault(ITEMS[0], {})["workedBy"] = "evaluator"
+        with self.assertRaises(BlueprintError) as cm:
+            records._refuse_acceptor(self.root, plan, state, FID, feature_of(plan), "evaluator")
+        self.assertIn("state.json", cm.exception.next)
+        self.assertIn(ITEMS[0], cm.exception.next)
+        self.assertNotIn("evaluator to the roster", cm.exception.message + cm.exception.next)
+
+    def test_n6_a_stored_pin_of_the_wrong_form_is_damage(self):
+        """Survivor pin-valid: the format check on a record's `pin`."""
+        from bp import records
+        self.ready()
+        plan, _ = self.load()
+        body = {k: v for k, v in valid_evaluation(self.root, plan).items() if k not in ("id", "nonce")}
+        for pin in ("x", "", 5, None, [], "sha256:" + "0" * 63, "sha256:" + "0" * 64 + chr(10)):
+            write_lines(self.root, "F-pin", records._finish(dict(body, feature="F-pin", pin=pin)))
+        self.assertEqual(records.read_records(self.root, "F-pin"), ([], 7))
+        write_lines(self.root, "F-ok", records._finish(dict(body, feature="F-ok", pin="sha256:" + "0" * 64)))
+        self.assertEqual(records.read_records(self.root, "F-ok")[1], 0)
+
+    def test_n6_a_file_record_that_is_not_an_object_refuses_everyone(self):
+        """Survivor damage-nondict: the core refuses such a state at load; a state handed over directly is still damage."""
+        plan, _ = self.load()
+        items = [{"path": p} for p in ITEMS]
+        for rec in ("evaluator", 5, ["evaluator"], True):
+            self.assertTrue(features.worked_damage(rec), rec)
+            got = features.independence_problem(plan, feature_of(plan), items, "evaluator", {"files": {ITEMS[0]: rec}})
+            self.assertIn("damaged", got or "", rec)
+        self.assertFalse(features.worked_damage(None))

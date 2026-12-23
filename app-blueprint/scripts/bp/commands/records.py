@@ -28,7 +28,7 @@ def register(name, p):
     p.add_argument("--evidence", action="append", default=[], metavar="ev-ID", help="an evidence id for what you observed (repeat the flag)")
     p.add_argument("--proof", metavar="DIGEST",
                    help="the `proof` digest that `verify --feature F` showed when you looked; it covers the files, every criterion "
-                        "(text, level, verify, verifyLevel) and the feature's level, and accept refuses if any of them changed since")
+                        "(text, level, verify, verifyLevel), and the feature's level, statement and title; accept refuses if any of them changed since")
     p.add_argument("--note", help="free text, kept redacted")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_accept)
@@ -97,7 +97,7 @@ def cmd_accept(args):
     pin = getattr(args, "proof", None)
     if pin is not None and not PROOF.fullmatch(pin):
         raise BlueprintError("usage", f"--proof must look like sha256: and 64 lowercase hex digits, as `verify --feature F` shows it; got {pin!r}",
-                             next=records._bp(root, "verify --feature --help", "commands/progress"), code=64)
+                             next=records._bp(root, "verify --help", "commands/progress"), code=64)
     known = validation_context(plan, root=root).get("evidenceIds") if evidence else None  # supplied by the evidence module, else None
     ctx = build_context(root, plan, load_state(root))
     rec = records.record_evaluation(root, plan, args.feature, args.by, args.mode, results, evidence,
