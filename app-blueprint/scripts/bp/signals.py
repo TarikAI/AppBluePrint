@@ -55,6 +55,8 @@ MAX_STAMP_BYTES = 64 * 1024
 MAX_STAMP_ENTRIES = 200
 LOCK_WAIT_SECONDS = 0.25
 _REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: a Windows link or junction
+_GIT_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES", "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS")  # with any of these set, only git can say which config applies
 
 _RX_KEY = re.compile(r"[0-9a-f]{12}:[a-z][a-z0-9-]{0,40}")
 _RX_AT = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
@@ -143,9 +145,9 @@ def _git_entry(root):
             st = os.lstat(entry)
         except OSError:
             continue
-        if stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode):
+        if stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode) and (entry / "HEAD").is_file():
             return d, entry
-        return None
+        return None  # a link, or a .git folder git would skip: ask git
     return "", None
 
 
@@ -176,12 +178,15 @@ def _origin_url(config):
     """The last `url` of `[remote "origin"]` in a git config file; '' when there is none; None when the file holds
     anything this reader does not handle (the caller then asks git)."""
     try:
-        if os.path.getsize(config) > 1_000_000:
+        st = os.stat(config)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1_000_000:  # a pipe would hang the read
             return None
         text = Path(config).read_text(encoding="utf-8")
     except FileNotFoundError:
         return ""
     except (OSError, UnicodeDecodeError):
+        return None
+    if "worktreeconfig" in text.lower():  # config.worktree may override the url
         return None
     inside, url = False, ""
     for raw in text.splitlines():
@@ -193,7 +198,7 @@ def _origin_url(config):
             if not m:
                 return None
             name = m.group(1).lower()
-            if name in ("include", "includeif"):
+            if name in ("include", "includeif") or name.startswith("remote."):  # also the old [remote.origin]
                 return None
             inside = name == "remote" and m.group(2) == "origin"
             continue
@@ -209,6 +214,8 @@ def _origin_url(config):
 
 def _fast_identity(root):
     """learn.project_identity(root), or None when it cannot be reproduced exactly without git."""
+    if any(os.environ.get(name) for name in _GIT_ENV):
+        return None
     found = _git_entry(root)
     if found is None:
         return None

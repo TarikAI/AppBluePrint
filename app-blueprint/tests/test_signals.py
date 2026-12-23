@@ -533,6 +533,40 @@ class IdentityTest(Sandbox):
                 self.assertIsNone(signals._origin_url(cfg)) if extra.startswith(("[include", "[odd")) else None
                 self.check(self.root)
 
+    def test_layouts_where_reading_the_file_would_differ_from_git(self):
+        git(self.base, "init", "-q")
+        git(self.base, "remote", "add", "origin", "https://github.com/o/outer.git")
+        inner = self.project(self.base, "inner")
+        (inner / ".git").mkdir()  # an empty .git folder: git looks further up
+        self.check(inner)
+        legacy = self.project(self.base, "legacy")
+        git(legacy, "init", "-q")
+        with open(legacy / ".git" / "config", "a", encoding="utf-8") as f:
+            f.write("[remote.origin]\n\turl = https://github.com/o/legacy.git\n")
+        self.check(legacy)
+        per_tree = self.project(self.base, "per-tree")
+        git(per_tree, "init", "-q")
+        git(per_tree, "config", "remote.origin.url", "https://github.com/o/a.git")
+        git(per_tree, "config", "extensions.worktreeConfig", "true")
+        git(per_tree, "config", "--worktree", "remote.origin.url", "https://github.com/o/b.git")
+        self.check(per_tree)
+
+    def test_git_environment_variables_are_honoured(self):
+        other = self.base / "elsewhere"
+        other.mkdir()
+        git(other, "init", "-q")
+        git(other, "remote", "add", "origin", "https://github.com/o/from-env.git")
+        git(self.root, "init", "-q")
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git")}):
+            self.check(self.root)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "no named pipes here")
+    def test_a_config_that_is_a_pipe_is_never_opened_here(self):
+        git(self.root, "init", "-q")
+        (self.root / ".git" / "config").unlink()
+        os.mkfifo(self.root / ".git" / "config")
+        self.assertIsNone(signals._origin_url(self.root / ".git" / "config"))
+
     def test_a_damaged_git_file_or_config(self):
         (self.root / ".git").write_text("gitdir: nowhere/at/all\n", encoding="utf-8")
         self.check(self.root)
