@@ -12,11 +12,14 @@ import importlib.util
 import io
 import json
 import os
+import re
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -725,6 +728,275 @@ class CliTests(LearnTestCase):
         p = self.cli("harvest")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("1 new observation", p.stdout)
+
+
+# ----------------------------------------------------------------------------- 2.0: incident keys and signals
+
+def incident2(rid, pid="a1b2c3d4e5f6", error="KeyError", frames=("cli.py:40:main", "rules.py:88:validate"), tool="1.9.2"):
+    return dict(incident(rid, pid=pid, error=error, frames=frames), tool=tool)
+
+
+def signal_friction(rid, pid, signal, code, **extra):
+    return dict({"id": rid, "at": AT, "tool": "1.9.2", "codes": {code: 1}, "signal": signal, "projectId": pid}, **extra)
+
+
+class IncidentKeyTests(LearnTestCase):
+    def test_frame_key_is_file_and_function(self):
+        self.assertEqual(learn.frame_key("rules.py:88:validate"), "rules.py:validate")
+        self.assertEqual(learn.frame_key("features.py:12:validate"), "features.py:validate")
+        self.assertEqual(learn.frame_key("x.py:7:<module>"), "x.py:<module>")
+        self.assertEqual(learn.frame_key("C:\\somewhere\\else\\x.py:7:run"), "x.py:run")  # never a path  # scan-private: allow
+        self.assertEqual(learn.frame_key("/opt/tool/bp/x.py:7:run"), "x.py:run")
+        for odd in ("", "load_plan", None, 5, ["x.py:1:f"], ":::", "x.py:f"):
+            with self.subTest(frame=odd):
+                self.assertIsInstance(learn.frame_key(odd), str)
+        self.assertEqual(learn.frame_key("load_plan"), "load_plan")
+
+    def test_same_function_in_two_files_does_not_collide(self):
+        self.write_jsonl("incidents.jsonl", [
+            incident2("000000000001", frames=("cli.py:1:main", "rules.py:88:validate")),
+            incident2("000000000002", frames=("cli.py:1:main", "features.py:12:validate"))])
+        self.run_learn("harvest")
+        keys = set(self.promote_json("--all"))
+        self.assertEqual(keys, {"incident:KeyError@rules.py:validate", "incident:KeyError@features.py:validate"})
+
+    def test_the_line_number_is_not_part_of_the_key(self):
+        self.write_jsonl("incidents.jsonl", [incident2("000000000001", frames=("rules.py:88:validate",)),
+                                             incident2("000000000002", pid="bbbbbbbbbbbb", frames=("rules.py:99:validate",))])
+        self.run_learn("harvest")
+        self.assertEqual(list(self.promote_json("--all")), ["incident:KeyError@rules.py:validate"])
+
+    def test_1x_records_keep_their_old_key(self):
+        old = ("blueprint.py:2003:main", "blueprint.py:142:load_plan")
+        for tool in ("1.0.0", "1.3.0", "1.8.9"):
+            with self.subTest(tool=tool):
+                self.assertEqual(learn.incident_observation(incident2("000000000001", frames=old, tool=tool))["key"],
+                                 "incident:KeyError@load_plan")
+        for tool in ("1.9.0", "1.9.2", "2.0.0", "", "nonsense", None):
+            with self.subTest(tool=tool):
+                self.assertEqual(learn.incident_observation(incident2("000000000001", frames=old, tool=tool))["key"],
+                                 "incident:KeyError@blueprint.py:load_plan")
+
+    def test_observations_harvested_earlier_keep_their_key_and_decision(self):
+        self.write_jsonl("observations.jsonl", [{"id": "inc-aaaaaaaaaaaa", "source": "incident", "kind": "bug",
+                                                 "part": "command:sync", "key": "incident:TypeError@load_plan",
+                                                 "summary": "old", "projectId": "a1b2c3d4e5f6", "at": AT}])
+        self.write_jsonl("incidents.jsonl", [dict(incident("aaaaaaaaaaaa"), tool="1.2.0")])
+        cid = learn.candidate_id("incident:TypeError@load_plan")
+        self.assertEqual(self.run_learn("decide", cid, "adopt", "--note", "x")[0], 0)
+        self.run_learn("harvest")
+        cands = self.promote_json("--all")
+        self.assertEqual(list(cands), ["incident:TypeError@load_plan"])
+        self.assertEqual(cands["incident:TypeError@load_plan"]["decision"], "adopt")
+
+
+class SignalTests(LearnTestCase):
+    def test_signal_records_group_by_code_across_projects(self):
+        self.write_jsonl("friction.jsonl", [
+            signal_friction("100000000001", "p1", "guard", "guard-unplanned"),
+            signal_friction("100000000002", "p2", "guard", "guard-unplanned"),
+            signal_friction("100000000003", "p1", "guard", "guard-unplanned"),
+            signal_friction("100000000004", "p1", "verify", "verify-fail")])
+        code, out, err = self.run_learn("harvest")
+        self.assertEqual(code, 0, err)
+        cands = self.promote_json("--all")
+        group = cands["friction:guard-unplanned"]
+        self.assertTrue(group["qualifies"])
+        self.assertEqual((group["projects"], len(group["members"])), (2, 3))
+        self.assertEqual(group["part"], "guard:guard-unplanned")
+        self.assertFalse(cands["friction:verify-fail"]["qualifies"])
+        self.assertEqual(cands["friction:verify-fail"]["part"], "verify:verify-fail")
+        obs = self.observations()["fr-100000000001-guard-unplanned"]
+        self.assertEqual(obs["evidence"], {"count": 1, "signal": "guard"})
+        self.assertEqual(obs["summary"], "guard signal: guard-unplanned (1x)")
+
+    def test_records_without_signal_read_as_before(self):
+        self.write_jsonl("friction.jsonl", [friction("bbbbbbbbbbb1", "p1", {"owner-overlap": 2})])
+        self.run_learn("harvest")
+        obs = self.observations()["fr-bbbbbbbbbbb1-owner-overlap"]
+        self.assertEqual((obs["part"], obs["summary"], obs["evidence"]),
+                         ("validate:owner-overlap", "validate reported owner-overlap (2x)", {"count": 2}))
+
+    def test_an_unknown_or_mismatched_signal_is_ignored(self):
+        odd = ["Guard", "guard\n", "other", "", None, 5, ["guard"], {"guard": 1}, True]
+        self.write_jsonl("friction.jsonl",
+                         [signal_friction(f"2000000000{i:02d}", "p1", value, "guard-unplanned") for i, value in enumerate(odd)]
+                         + [signal_friction("300000000001", "p1", "guard", "owner-overlap"),
+                            signal_friction("300000000002", "p1", "verify", "guard-unplanned", future={"a": [1]})])
+        code, _, err = self.run_learn("harvest")
+        self.assertEqual(code, 0, err)
+        for obs in self.observations().values():
+            self.assertTrue(obs["part"].startswith("validate:"), obs)
+            self.assertNotIn("signal", obs["evidence"])
+
+    def test_signal_candidates_export_without_a_project_name(self):
+        self.write_jsonl("friction.jsonl", [signal_friction("100000000001", "p1", "guard", "guard-protected"),
+                                            signal_friction("100000000002", "p2", "guard", "guard-protected")])
+        self.run_learn("harvest")
+        out = self.tmp / "bundle.json"
+        code, _, err = self.run_learn("export", "--out", out)
+        self.assertEqual(code, 0, err)
+        bundle = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual([c["key"] for c in bundle["candidates"]], ["friction:guard-protected"])
+
+    def test_spec_names_every_signal_code(self):
+        spec = (HERE.parent / "SPEC.md").read_text(encoding="utf-8")
+        scripts = HERE.parent.parent / "app-blueprint" / "scripts"
+        text = (scripts / "bp" / "signals.py").read_text(encoding="utf-8")
+        codes = set(re.findall(r'"((?:guard|verify)-[a-z-]+)"', text))
+        self.assertEqual(len(codes), 6)
+        for word in sorted(codes) + ["`signal`", "signals-stamp.json", "signals-stamp.lock",
+                                     "incident:<error>@<file>:<function>"]:
+            self.assertIn(word, spec)
+
+
+class DamagedStoreTests(LearnTestCase):
+    def test_damaged_and_hostile_records_never_crash(self):
+        junk = [None, True, 5, 1.5, "", "x", [], [1], {}, {"a": {"b": 1}}, "\udcff", "a\nb", "x" * 5000]
+        records = []
+        fields = ["at", "tool", "codes", "signal", "projectId", "project", "frames", "error", "command", "message",
+                  "kind", "part", "note", "by"]
+        n = 0
+        for name in fields:
+            for value in junk:
+                n += 1
+                records.append({"id": f"{n:012x}", name: value, "unknownField": value})
+        records.append({"id": "surrogate001", "codes": {"a\udcff": 1}, "kind": "\udcff", "part": "\udcff",
+                        "note": "\udcff", "frames": ["\udcff:1:\udcff"], "error": "\udcff", "message": "\udcff"})
+        lines = ['{"id": "trunc", "codes": {', "[" * 100000 + "]" * 100000, '{"id": ' + "9" * 10000 + "}",
+                 '{"id": "nan", "codes": {"x": NaN}}', "\x00\x00\x00", '"just a string"',
+                 '{"id": "huge00000000", "note": "' + "y" * (6 * 1024 * 1024) + '"}',
+                 json.dumps({"id": "after0000000", "kind": "bug", "part": "after", "note": "after the huge line"})]
+        for name in ("incidents.jsonl", "feedback.jsonl", "friction.jsonl"):
+            self.write_jsonl(name, records, extra_lines=lines)
+        with open(self.home / "friction.jsonl", "ab") as f:
+            f.write(b'\xff\xfe binary \x80\n{"id": "cut')
+        for args in (("harvest",), ("harvest",), ("promote", "--all"), ("promote", "--all", "--json"),
+                     ("export", "--out", self.tmp / "b.json")):
+            code, _, err = self.run_learn(*args)
+            self.assertEqual(code, 0, f"{args}: {err}")
+        self.assertIn("fb-after0000000", self.observations())  # reading goes on after an over-long line
+        self.assertNotIn("fb-huge00000000", self.observations())
+
+    def test_a_surrogate_prints_through_the_real_command(self):
+        self.write_jsonl("friction.jsonl", [{"id": "surrogate001", "codes": {"a\udcff": 1}, "projectId": "p"}])
+        env = dict(os.environ, APP_BLUEPRINT_HOME=str(self.home))
+        for args in (["harvest"], ["promote", "--all"], ["promote", "--all", "--json"]):
+            p = subprocess.run([sys.executable, str(LEARN_PY), *args], capture_output=True, env=env, cwd=str(self.tmp))
+            self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_long_member_lists_are_cut_in_the_listing_not_in_json(self):
+        self.write_jsonl("friction.jsonl", [signal_friction(f"{i:012x}", f"p{i}", "verify", "verify-fail")
+                                            for i in range(60)])
+        self.run_learn("harvest")
+        _, out, _ = self.run_learn("promote")
+        self.assertIn("members (60):", out)
+        self.assertIn("35 more", out)
+        self.assertEqual(len(self.promote_json()["friction:verify-fail"]["members"]), 60)
+
+
+class ScaleTests(LearnTestCase):
+    def test_100000_records_group_quickly_and_the_same_way_twice(self):
+        self.home.mkdir()
+        with open(self.home / "friction.jsonl", "w", encoding="utf-8", newline="\n") as f:
+            for i in range(100_000):
+                signal, code = (("guard", "guard-unplanned"), ("verify", "verify-fail"))[i % 2]
+                if i % 10 == 0:
+                    code = f"made-up-{i}"  # 10,000 groups of one
+                f.write(json.dumps(signal_friction(f"{i:012x}", f"p{i % 50}", signal, code)) + "\n")
+        began = time.monotonic()
+        self.assertEqual(self.run_learn("harvest")[0], 0)
+        first = self.run_learn("promote", "--all", "--json")
+        second = self.run_learn("promote", "--all", "--json")
+        took = time.monotonic() - began
+        self.assertEqual(first[0], 0)
+        self.assertEqual(first[1], second[1])
+        self.assertEqual(len(json.loads(first[1])), 10_002)
+        self.assertLess(took, 180, f"harvest and two promotes of 100,000 records took {took:.0f} s")
+
+
+# ----------------------------------------------------------------------------- the maintainer agents
+
+class AgentTextTests(unittest.TestCase):
+    """Every command line an agent is told to run parses with the real tools."""
+
+    AGENTS = HERE.parent / "agents"
+    BLUEPRINT = HERE.parent.parent / "app-blueprint" / "scripts" / "blueprint.py"
+    NAMES = ("blueprint-harvester.md", "blueprint-fixer.md", "blueprint-reviewer.md")
+    SUBSTITUTIONS = (("<candidate-id>", "c-1a2b3c4d"), ("$(git diff --name-only --diff-filter=d <base sha> HEAD)", "x.py"))
+
+    def commands(self, text):
+        fenced = re.findall(r"(?ms)^[ \t]*```[a-z]*\n(.*?)^[ \t]*```", text)
+        inline = r"`((?:python3? )?(?:[\w./-]*/)?(?:learn|blueprint)\.py [^`\n]+)`"
+        lines = []
+        for block in fenced:
+            for ln in block.splitlines():  # a report template inside a block quotes its command in backticks
+                lines += re.findall(inline, ln) if "`" in ln else [ln.strip()]
+        prose = re.sub(r"(?ms)^[ \t]*```[a-z]*\n.*?^[ \t]*```", "", text)
+        lines += re.findall(inline, prose)
+        return [ln for ln in lines if re.search(r"\b(learn|blueprint)\.py [a-z<-]", ln)
+                and not ln.endswith("learn.py decide")]  # "never run `learn.py decide`" is a mention, not a command
+
+    def argv(self, line):
+        for old, new in self.SUBSTITUTIONS:
+            line = line.replace(old, new)
+        line = re.sub(r"<bug\|guidance\|preset\|feature>", "bug", line)
+        line = re.sub(r"adopt\|reject\|defer", "adopt", line)
+        line = line.replace("c-…", "c-1a2b3c4d").replace("…", "x")
+        line = re.sub(r"<[^<>]*>", "x", line)
+        words = shlex.split(line)
+        at = next(i for i, w in enumerate(words) if w.endswith(("learn.py", "blueprint.py")))
+        return words[at], words[at + 1:]
+
+    def test_every_command_line_parses(self):
+        helps, seen = {}, 0
+        for name in self.NAMES:
+            for line in self.commands((self.AGENTS / name).read_text(encoding="utf-8")):
+                with self.subTest(agent=name, line=line):
+                    tool, args = self.argv(line)
+                    seen += 1
+                    if tool.endswith("learn.py"):
+                        try:
+                            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                                learn.build_parser().parse_args(args)
+                        except SystemExit as e:
+                            self.assertEqual(e.code, 0, line)
+                        continue
+                    if args[:1] == ["x"]:  # "blueprint.py <command> ..."
+                        continue
+                    command = args[0]
+                    if command not in helps:
+                        p = subprocess.run([sys.executable, str(self.BLUEPRINT), command, "--help"], capture_output=True,
+                                           text=True, encoding="utf-8")
+                        self.assertEqual(p.returncode, 0, line)
+                        helps[command] = p.stdout
+                    for flag in [a.split("=")[0] for a in args if a.startswith("--")]:
+                        self.assertRegex(helps[command], re.escape(flag) + r"(?![\w-])", line)
+        self.assertGreater(seen, 15)
+
+    def test_the_extractor_can_fail(self):  # positive control
+        line = self.commands("```\npython maintainers/learn.py promote --no-such-flag\n```\n")[0]
+        tool, args = self.argv(line)
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stderr(io.StringIO()):
+            learn.build_parser().parse_args(args)
+        self.assertNotEqual(caught.exception.code, 0)
+
+    def test_the_rules_of_9_3_are_there(self):
+        texts = {n: (self.AGENTS / n).read_text(encoding="utf-8") for n in self.NAMES}
+        harvester, fixer, reviewer = (texts[n] for n in self.NAMES)
+        for word in ("`signal`", "correction signals", "planning gap", "not that file", "reverted an edit", "re-ran a step"):
+            self.assertIn(word, harvester)
+        for word in ("app-blueprint/scripts/bp/version.py", "app-blueprint/scripts/blueprint.py", "validator rule",
+                     "mutations.json", "test_version_lines_match"):
+            self.assertIn(word, fixer)
+        for word in ("path:line", "failing input", "test_version_lines_match", "bp/version.py", "mutation", "template test"):
+            self.assertIn(word, reviewer)
+        for text in texts.values():
+            self.assertNotRegex(text, r"[A-Za-z]:\\Users|/home/\w|claude\.ai/")
+        self.assertIn("Never push to `main`", fixer)
+        self.assertIn("never merge", fixer)
+        self.assertIn("Never merge", reviewer)
+        self.assertIn("Never run `learn.py decide`", harvester)
 
 
 if __name__ == "__main__":
