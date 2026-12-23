@@ -12,7 +12,8 @@ roster's is not the same id, and a criterion that cannot be told apart from anot
 record file is a log of events: every record carries a nonce that is part of its id, so two events never share one, and
 if a line really is repeated (a hand copy) the last copy holds the position. Among the evaluations that still judge the
 files and criteria as they are, the latest decides whoever wrote it; its failures always count, its passes only while
-its author is independent. An evaluator can pin the files it looked at (`accept --proof`).
+its author is independent. An evaluator can pin what it judged against (`accept --proof`): the files, every criterion,
+and the feature's level, statement and title.
 
 Every write happens inside `core.state_lock` after the record is built (checks run, proofs hashed, the evaluation
 computed) and never while a check runs; a record is one whole line and its log line goes in the same hold (decision 39).
@@ -886,7 +887,8 @@ def verify_feature(args, ctx):
         if as_json:  # the envelope carries the proof too (the hook may add nothing to {"records": ...} itself)
             print(json.dumps({"ok": True, "command": "verify", "data": {"records": [], "proof": digest}}, indent=2, ensure_ascii=False))
             sys.exit(0)
-        say(f"proof: {digest}    # covers the files, every criterion and the feature's level; pin it with: accept {fid} --proof <this digest> ...")
+        say(f"proof: {digest}    # covers the files, every criterion, and the feature's level, statement and title; "
+            f"pin it with: accept {fid} --proof <this digest> ...")
         return listed, 0
     outcome = run_feature_checks(root, plan, fid, criterion, repeat, timeout, by, quiet=as_json, state=state)
     for cid, cmd, rec in outcome.lines:
@@ -1017,6 +1019,12 @@ def _refuse_acceptor(root, plan, state, fid, feature, by):
     """The not-independent refusal (exit 3), judged on the plan and state given."""
     problem = independence_problem(plan, state, fid, by)
     if problem is not None:
+        files = state.get("files") if isinstance(state.get("files"), dict) else {}
+        broken = next((p for p in _item_index(plan, state).get(fid, []) if features.worked_damage(files.get(p))), None)
+        if broken is not None:
+            raise _error("not-independent", f"{problem}, so nobody can accept {fid} until it is repaired", entry=f"feature {fid}",
+                         next=f"repair the record of {broken} in .blueprint/state.json (workedBy must be a list of ids), "
+                              f"then run: {_bp(root, f'status --feature {fid}', 'features')}", code=3)
         who = independent_ids(plan, state, fid)
         raise _error("not-independent", f"{problem}, so {by} cannot accept it; "
                      + (f"roster ids that may: {', '.join(who)}" if who else "no roster id may: add an evaluator to the roster"),
@@ -1026,13 +1034,15 @@ def _refuse_acceptor(root, plan, state, fid, feature, by):
                            f"then run: {_bp(root, 'validate')}"), code=3)
 
 
-def pin_digest(files, criteria, level):
+def pin_digest(files, criteria, level, statement, title):
     """The digest an evaluator pins with `accept --proof` and sees in `verify --feature F` (shown as `proof`): sha256
     of the canonical JSON of {"files": the feature proof's files, "criteria": {id: criterion digest} for every
-    criterion with an id of its own, "level": the feature's required level}, in the form `sha256:<64 hex>`. It covers
-    what the evaluator judged against: the files, the text of every criterion (and its level, verify and verifyLevel)
-    and the feature's level. The record's own `proof` stays the files alone; the record also stores this as `pin`."""
-    return sha256_bytes(canonical_json({"files": files, "criteria": criteria, "level": level}))
+    criterion with an id of its own, "level": the feature's required level, "statement" and "title": the feature's}, in
+    the form `sha256:<64 hex>`. It covers what the evaluator judged against: the files, every criterion (its text, level,
+    verify and verifyLevel), and the feature's level, statement and title. The record's own `proof` stays the files
+    alone; the record also stores this as `pin`."""
+    return sha256_bytes(canonical_json({"files": files, "criteria": criteria, "level": level, "statement": statement,
+                                        "title": title}))
 
 
 def current_proof(root, plan, state, fid, fresh=False):
@@ -1040,11 +1050,11 @@ def current_proof(root, plan, state, fid, fresh=False):
     feature = section_index(plan, "features").get(fid) or {}
     files = _now_files(root, plan, state, fid, fresh=fresh)
     criteria = {cid: _digest_or_none(c) for c, cid, ok in _criteria(feature) if ok}
-    return pin_digest(files, criteria, features.feature_level(feature)), files
+    return pin_digest(files, criteria, features.feature_level(feature), _s(feature.get("statement")), _s(feature.get("title"))), files
 
 
 def _proof_changed(root, fid, pinned, now):
-    return _error("proof-changed", f"{fid} is not what you looked at: its files, its criteria or its level changed (you pinned "
+    return _error("proof-changed", f"{fid} is not what you looked at: its files, criteria, level, statement or title changed (you pinned "
                   f"{pinned}, it is now {now}); look again, then accept what you saw", entry=f"feature {fid}",
                   next=_bp(root, f"verify --feature {fid}", "commands/progress"))
 
