@@ -61,8 +61,8 @@ def run(target, em, opts):
             em.skip(rel, e.reason, e.note)
             continue
         digest = target.digest_of(rel, data)
-        first = text.split("\n", 1)[0]
-        em.emit("stub.file", rel, "The folder holds " + rel + ".", path=rel, digest=digest, line=1, excerpt=first,
+        em.text(rel, text)  # the prepared route: the excerpt of line 1 is taken from the whole text
+        em.emit("stub.file", rel, "The folder holds " + rel + ".", path=rel, digest=digest, line=1,
                 data={"bytes": len(data)}, coverage="partial" if replaced else "complete",
                 limitations=[safety.UTF8_NOTE] if replaced else ())
         _, found = safety.scrub(text)
@@ -1479,7 +1479,12 @@ def _r2_patterns():
         safety._PEM_HEAD.pattern: ("search", "-----BEGIN ", "A", "PRIVATE KEY-----"),
         safety._PEM_END.pattern: ("search", "-----END ", "A", "PRIVATE KEY-----"),
         safety._KEY_MARK.pattern: ("search", "-----BEGIN PGP PRIVATE KEY ", "A", "BLOCK-----"),
-        cmd._MACHINE.pattern: ("search", ".." + BS, ".." + BS, "x"),
+        cmd._DRIVE_PATH.pattern: ("search", "a:", "a", "/"),
+        cmd._UNC_PATH.pattern: ("search", BS * 2, "a", BS),
+        cmd._TOKEN_SPLIT.pattern: ("sub", " ", " ", "a"),
+        cmd._ENDS.pattern: ("sub", ".", ".", "a"),
+        safety._KEY_LINE.pattern: ("fullmatch", "A", "A", "!"),
+        safety._PGP_SUM.pattern: ("fullmatch", "=", "A", "!"),
     }
 
 
@@ -1491,11 +1496,13 @@ SECRET_CASES["private-key"] += [("-----BEGIN PGP PRIVATE KEY BLOCK-----", "A", "
 class MachinePatternTest(unittest.TestCase):
     def test_the_machine_path_pattern_is_linear(self):
         from bp.commands import evidence as cmd
-        for prefix, filler, term in (("C:", "a", "!"), ("//", "a", " "), ("/home", "a", "/"), ("~", "a", "/"),
-                                     (".." + BS, ".." + BS, "Users" + BS), ("x:", "a", BS), (BS, BS, "a")):
+        root = Path(tempfile.gettempdir()) / "probe" / "proj"
+        for prefix, filler, term in (("C:", "a", "!"), ("//", "a", " "), ("/home", "a", "/"), ("/a/", "b/", "c"),
+                                     ("/users/", "x/", "y"), ("x:", "a", BS), (BS, BS, "a"), (BS * 2, "a", BS),
+                                     (root.as_posix(), "/", "x"), ("/a/b ", "/a/b ", "/c")):
             for text in worst_cases(prefix, filler, term):
                 started = time.monotonic()
-                cmd._MACHINE.search(text)
+                cmd.machine_path(root, text)
                 self.assertLess(time.monotonic() - started, 10, prefix)
 
 
@@ -1570,6 +1577,10 @@ class LaneExcerptTest(TempProject):
         em.emit("stub.line", "ok", "A line.", path="k.pem", digest=None, excerpt="plain words here")
         records, _ = em.finish()
         self.assertEqual(sorted(str(r["source"]["excerpt"]) for r in records), ["None"] * 5 + ["plain words here"])
+        em2 = engine.Emitter("S-k", ".", safety.Budget(), f"tool:source@{TOOL_VERSION}")
+        for i, line in enumerate(("Qw0r6UjaZtXkGF4=", "=AbCd")):  # a short last line, a PGP checksum line
+            em2.emit("stub.line", f"s{i}", "A line.", path="k.pem", digest=None, excerpt=line)
+        self.assertEqual([r["source"]["excerpt"] for r in em2.finish()[0]], [None, None])
 
     def test_pgp_private_key_blocks(self):
         pgp = ("x\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOYBF" + "A" * 60 + "\n=abcd\n"
@@ -1655,6 +1666,38 @@ class EmitterNotesTest(unittest.TestCase):
                                (1, "uses-permission", {"name": "\x01\x02"})], em, path="AndroidManifest.xml",
                               digest=None, by=f"tool:mobile@{TOOL_VERSION}")
         self.assertEqual(em.coverage["skipped"], {"malformed": 2})
+
+
+# ------------------------------------------------------------------------------------------------ review round 3
+
+class ExcerptRoutesRound3Test(unittest.TestCase):
+    def test_the_direct_route_drops_what_may_be_key_material(self):
+        """R3-M3: a value given alone is dropped when it is a BEGIN/END line, a PGP checksum line, or only base64
+        characters 12 or more long; a shorter fragment is stored (the documented residual)."""
+        for dropped in (PEM_BEGIN, PEM_END, "Qw0r6UjaZtXkGF4=", "=AbCd", "=abcd", "abcdefghijkl", "A1+/A1+/A1+/=="):
+            self.assertEqual(safety.loose_excerpt(dropped), "", dropped)
+        for kept in ("plain words here", "abcdefghijk", "/api/items/{id}", "=abc", "a.b.c.d.e.f.g"):
+            self.assertEqual(safety.loose_excerpt(kept), kept, kept)
+
+    def test_an_offset_inside_a_long_secret_gives_its_placeholder(self):
+        """R3-m4: the secret spans come from the whole prepared text, however long the token."""
+        part = "eyJ" + "a" * 3000
+        jwt = part + ".eyJ" + "b" * 40 + "." + "c" * 60
+        text = "const t = '" + jwt + "'; done"
+        p = safety.Prepared(text)
+        for col in (text.index("c" * 60) + 10, text.index("b" * 40), text.index(jwt) + 1500):
+            got = p.at(col)
+            self.assertTrue(got.startswith("<secret:jwt>"), got[:40])
+            self.assertNotIn("ccc", got)
+        bearer = "Authorization: Bearer" + " " * 2000 + "tok" + "x" * 30 + " end"
+        got = safety.Prepared(bearer).at(bearer.index("tok") + 5)
+        self.assertTrue(got.startswith("<secret:bearer>"), got)
+        self.assertNotIn("xxxx", got)
+        self.assertEqual(safety.Prepared("plain text here").at(6), "text here")
+
+    def test_the_stand_in_lane_uses_the_prepared_route(self):
+        self.assertIn("em.text(rel, text)", STUB_SOURCE)
+        self.assertNotIn("excerpt=first", STUB_SOURCE)
 
 
 if __name__ == "__main__":

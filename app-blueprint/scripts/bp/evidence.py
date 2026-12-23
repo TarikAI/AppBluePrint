@@ -646,8 +646,8 @@ class Writes:
                     raise OSError(f"{_label(path)} is in the way (a folder or something else)")
                 tmp = path.with_name(f"{path.name}.{os.getpid()}-{secrets.token_hex(4)}.tmp")
                 with open(tmp, "xb") as f:
+                    ready.append((tmp, path))  # before the write, so a half-written temp file is removed too
                     f.write(data)
-                ready.append((tmp, path))
         except OSError as e:
             for tmp, _ in ready:
                 try:
@@ -769,9 +769,13 @@ def _ensure_newline(path):
 def append_held(root, sid, records):
     """Append whole lines to a study's evidence.jsonl (each record one write). The caller holds core.state_lock."""
     path = _ensure_dir(root, sid) / EVIDENCE_FILE
-    if safety.is_link(path):
-        raise BlueprintError("write-failed", f".blueprint/studies/{sid}/{EVIDENCE_FILE} is a link; nothing was "
-                             "written", entry=f".blueprint/studies/{sid}/{EVIDENCE_FILE}",
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        mode = None
+    if mode is not None and not stat.S_ISREG(mode):  # a link, a folder or a named pipe: never opened (a pipe blocks)
+        raise BlueprintError("write-failed", f".blueprint/studies/{sid}/{EVIDENCE_FILE} is not a regular file; "
+                             "nothing was written", entry=f".blueprint/studies/{sid}/{EVIDENCE_FILE}",
                              next=f"move it away, then {core.AGAIN}")
     _ensure_newline(path)
     with open(path, "ab") as f:
@@ -1174,6 +1178,14 @@ def _holds_secret(rec):
     return any(safety.scrub(t)[1] for t in texts)
 
 
+def _remove_empty(folders):
+    for folder in folders:
+        try:
+            folder.rmdir()  # only when empty
+        except OSError:
+            pass
+
+
 def import_bundle(root, bundle):
     """Merge a bundle into the store (5.7), all or nothing: studies by id (rebuilt from the known keys; an existing
     study with other content is kept and reported conflict, and nothing of the bundle is merged into it), records by
@@ -1271,24 +1283,30 @@ def import_bundle(root, bundle):
             study_writes[sid] = dict(base, counts=counts_of(every))
         # every check is done: prepare every file, then move them into place (Writes)
         writes = Writes()
-        for sid in sorted(set(new_studies) | set(appends) | set(beh_writes)):
-            folder = _ensure_dir(root, sid)
-            if sid in study_writes:
-                writes.add(folder / STUDY_FILE, dump_json(study_writes[sid]))
-            if sid in new_studies and new_studies[sid]["target"]["own"] is not True:
-                writes.add(folder / ".gitignore", "*\n")
-            if sid in appends:
-                path = folder / EVIDENCE_FILE
-                try:
-                    old = _read_bytes(path) or b""
-                except ValueError as e:
-                    raise _bad_study(root, sid, EVIDENCE_FILE, str(e)) from None
-                if old and not old.endswith(b"\n"):
-                    old += b"\n"
-                writes.add(path, old + "".join(_line(r) for r in appends[sid][0]).encode("utf-8"))
-            if sid in beh_writes:
-                writes.add(folder / BEHAVIOURS_FILE, beh_writes[sid])
-        writes.commit()
+        folders = sorted(set(new_studies) | set(appends) | set(beh_writes))
+        made = [p for p in [studies_dir(root) / sid for sid in folders] + [studies_dir(root)] if not p.exists()]
+        try:
+            for sid in folders:
+                folder = _ensure_dir(root, sid)
+                if sid in study_writes:
+                    writes.add(folder / STUDY_FILE, dump_json(study_writes[sid]))
+                if sid in new_studies and new_studies[sid]["target"]["own"] is not True:
+                    writes.add(folder / ".gitignore", "*\n")
+                if sid in appends:
+                    path = folder / EVIDENCE_FILE
+                    try:
+                        old = _read_bytes(path) or b""
+                    except ValueError as e:
+                        raise _bad_study(root, sid, EVIDENCE_FILE, str(e)) from None
+                    if old and not old.endswith(b"\n"):
+                        old += b"\n"
+                    writes.add(path, old + "".join(_line(r) for r in appends[sid][0]).encode("utf-8"))
+                if sid in beh_writes:
+                    writes.add(folder / BEHAVIOURS_FILE, beh_writes[sid])
+            writes.commit()
+        except BaseException:
+            _remove_empty(made)  # a failed import leaves no empty folder that it made
+            raise
         parts["studies"]["added"] += len(new_studies)
         total = {k: sum(p_[k] for p_ in parts.values()) for k in ("added", "duplicate", "conflict", "malformed")}
         core.append_log(root, dict({"event": "evidence-import"}, **total))

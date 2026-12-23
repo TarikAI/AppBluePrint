@@ -156,46 +156,100 @@ def _spellings(path):
     return forms
 
 
-_MACHINE = re.compile(
-    r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]"                    # a Windows drive path, C:\ or C:/
-    r"|(?<![A-Za-z0-9])[A-Za-z]:[\w~$.-]{1,255}\\"         # a drive-relative path, C:Users\x
-    r"|\\\\"                                              # UNC and device paths: \\host\..., \\?\, \\.\
-    r"|(?<![:/\w.~-])//[^/\s]"                            # //host/... that is no URL (no scheme's colon before it)
-    r"|(?<![\w.~-])/(?:home|Users|root|tmp|private|media|Volumes)/"   # POSIX folders that name a user or this machine
-    r"|(?<![\w.~-])/var/folders/|(?<![\w.~-])/mnt/[A-Za-z](?:/|\b)"
-    r"|(?<![\w.~-])~[\\/]|%USERPROFILE%|%HOMEPATH%|%HOMEDRIVE%|\$HOME\b"
-    r"|(?<!\.)\.\.[\\/](?:\.\.[\\/]){0,16}(?:Users|home)[\\/]")   # a relative path climbing into the users' folders
+_DRIVE_PATH = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]")       # 1. a Windows drive path, C:\ or C:/
+_UNC_PATH = re.compile(r"\\\\(?:[?.]\\|[A-Za-z0-9_.$-]{1,255}\\[A-Za-z0-9_.$-])")   # 2. \\host\share, \\?\, \\.\
+_TOKEN_SPLIT = re.compile(r"[\s\"'`]+")
+_TOKEN_TRIM = ".,;:!?)]}>"
+_ENDS = re.compile(r"(?=[\s\"'`,;:!?)\]}>]|$|\.(?:\s|$))")   # where a path written in a sentence can end
+_MAX_PROBES = 50
 
 
-def machine_path(root, text):
-    """True when text holds a path on this machine (R2-M7): the project root, the home folder or the temp folder in
-    any spelling (either separator, any case on Windows, the 8.3 short and the long form), a Windows drive path, a
-    UNC or device path, or a POSIX path under the folders that name a user or this machine. URL paths, routes such
-    as /api/users and relative paths are not."""
+def _login_name():
+    """The current user's login name, or None (monkeypatched by the tests)."""
+    import getpass
+    try:
+        return getpass.getuser() or None
+    except Exception:  # noqa: BLE001 - no login name to look for
+        return None
+
+
+def _deep_enough(folder):
+    """True when a folder lies at least two segments below the filesystem root (/workspace/proj; not /app or
+    /tmp)."""
+    return len(Path(os.path.abspath(folder)).parts) >= 3
+
+
+def _known_folders(root):
+    """The folders of this machine that typed text must not name: the project root, the home folder and the temp
+    folder, each only when it lies at least two segments below the filesystem root (/workspace/proj; not /app,
+    /tmp, /root)."""
     import tempfile
-    s = str(text)
-    if _MACHINE.search(s):
-        return True
-    norm = s.replace("\\", "/")
+    out = []
+    for folder in (str(root), os.path.expanduser("~"), tempfile.gettempdir(), os.environ.get("TEMP"),
+                   os.environ.get("TMP")):
+        if folder and os.path.isabs(folder) and _deep_enough(folder) and folder not in out:
+            out.append(folder)
+    return out
+
+
+def _known_folder_hit(text, folders):
+    """Item 3: a known folder in any spelling (either separator, any case on Windows, 8.3 short and long forms) as a
+    whole-path prefix: not after a letter, digit, dot, '~', ':', '/', '\\' or '-', and followed by a separator, the end
+    of the text, whitespace, a quote or closing punctuation."""
+    norm = str(text).replace("\\", "/")
     if os.name == "nt":
         norm = norm.lower()
-    for folder in {str(root), os.path.expanduser("~"), tempfile.gettempdir(), os.environ.get("TEMP"),
-                   os.environ.get("TMP")}:
-        if not folder or not os.path.isabs(folder):
-            continue
+    for folder in folders:
         for form in _spellings(folder):
             form = form.replace("\\", "/")
             form = form.lower() if os.name == "nt" else form
-            # the folder as a whole path: not inside a URL or a longer name (http://host/tmp/x is no temp folder)
             i = norm.find(form)
             while i >= 0:
                 before = norm[i - 1] if i else " "
-                after = norm[i + len(form)] if i + len(form) < len(norm) else " "
-                if not (before.isalnum() or before in "._~:/-") and (after == "/" or not (after.isalnum()
-                                                                                         or after in "._~-")):
+                j = i + len(form)
+                if not (before.isalnum() or before in "._~:/-") and (norm[j:j + 1] == "/" or _ENDS.match(norm, j)):
                     return True
                 i = norm.find(form, i + 1)
     return False
+
+
+def _login_hit(text, login):
+    """Item 4: the login name as the segment directly after a Users or home segment (either separator, any case)."""
+    if not login:
+        return False
+    rx = re.compile(r"(?:^|[\\/])(?:users|home)[\\/]" + re.escape(login.lower()) + r"(?:[\\/]|" + _ENDS.pattern + ")")
+    return rx.search(str(text).lower()) is not None
+
+
+def _existing_absolute(text):
+    """Item 5: a token that looks like an absolute POSIX path (starts with '/', two segments or more) and exists on
+    this machine (os.path.lexists: never followed, never read). At most the first 50 such tokens are looked at."""
+    probes = 0
+    for token in _TOKEN_SPLIT.split(str(text)):
+        token = token.rstrip(_TOKEN_TRIM)
+        if not token.startswith("/") or token.startswith("//") or len([p for p in token.split("/") if p]) < 2:
+            continue
+        probes += 1
+        if probes > _MAX_PROBES:
+            return False
+        try:
+            if os.path.lexists(token):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def machine_path(root, text):
+    """True when typed text names a place on THIS machine (the R3 rule): 1. a Windows drive path; 2. a backslash UNC
+    or device path (\\\\host\\share, \\\\?\\, \\\\.\\); 3. this machine's project root, home folder or temp folder in
+    any spelling as a whole-path prefix, when it lies at least two segments below the filesystem root; 4. the login
+    name as the segment after Users or home; 5. an absolute POSIX path of two segments or more that exists here.
+    Routes and URL paths (/api/users, /media/upload, //cdn.example.com/x.js), ~/.cache, $HOME, %USERPROFILE%, regex text
+    such as \\\\d+, //TODO and relative paths are not machine paths."""
+    s = str(text)
+    return bool(_DRIVE_PATH.search(s) or _UNC_PATH.search(s) or _known_folder_hit(s, _known_folders(root))
+                or _login_hit(s, _login_name()) or _existing_absolute(s))
 
 
 def _add(args, root):
@@ -222,7 +276,10 @@ def _add(args, root):
             raise BlueprintError("evidence-not-found", "a --link names evidence that is not in .blueprint/studies",
                                  next=run_hint(root, "evidence list", MODULE))
     src = _source(root, args.path, args.line)
-    for name, value in [("--claim", args.claim)] + [("--limitation", x) for x in args.limitation]:
+    named = [("--key", args.key), ("--claim", args.claim)] + [("--limitation", x) for x in args.limitation]
+    if args.by is not None:
+        named.append(("--by", args.by))
+    for name, value in named:
         if machine_path(root, value):
             raise usage(f"{name} holds a path on this machine; nothing was stored. Use --path for a file of the "
                         "project, or describe the place in words")
@@ -324,24 +381,36 @@ def _show(args, root):
     states, unchecked = freshness_of(root, sid, study, [rec])
     state = states.get(rec["id"], "unknown")
     src = rec.get("source") if isinstance(rec.get("source"), dict) else {}
-    one = safety.one_line
+
+    def text(v):  # every printed value is type-checked: a wrong shape prints as empty, never crashes
+        return safety.one_line(v) if isinstance(v, str) else ""
+
+    def num(v):
+        return v if type(v) is int else None
+
+    def texts(v):
+        return [text(x) for x in v if isinstance(x, str)] if isinstance(v, list) else []
+
+    line, offset = num(src.get("line")), num(src.get("offset"))
     lines = [f"{rec['id']}  {_tags(rec, state)}",
              f"  study: {sid}" + (f" (also in {', '.join(s for s, _, _ in found[1:])})" if len(found) > 1 else ""),
-             f"  kind: {one(str(rec.get('kind')))}", f"  key: {one(str(rec.get('key')))}",
-             f"  claim: {one(str(rec.get('claim')))}", f"  basis: {rec.get('basis')}  coverage: {rec.get('coverage')}",
-             f"  source: {one(str(src.get('artifact')))}" + (f" {one(str(src['path']))}" if src.get("path") else "")
-             + (f" line {src['line']}" if src.get("line") else "") + (f" offset {src['offset']}"
-                                                                      if src.get("offset") is not None else ""),
-             f"  digest: {src.get('digest')}"]
-    if src.get("excerpt"):
-        lines.append(f"  excerpt: {one(str(src['excerpt']))}")
-    if rec.get("data"):
-        lines.append("  data: " + one(json.dumps(rec["data"], ensure_ascii=False, sort_keys=True)))
-    for lim in rec.get("limitations") or []:
-        lines.append(f"  limitation: {one(str(lim))}")
-    if rec.get("links"):
-        lines.append("  links: " + ", ".join(str(x) for x in rec["links"]))
-    lines.append(f"  by: {one(str(rec.get('by')))}" + (f" at {rec['at']}" if isinstance(rec.get("at"), str) else ""))
+             f"  kind: {text(rec.get('kind'))}", f"  key: {text(rec.get('key'))}",
+             f"  claim: {text(rec.get('claim'))}",
+             f"  basis: {text(rec.get('basis'))}  coverage: {text(rec.get('coverage'))}",
+             f"  source: {text(src.get('artifact'))}" + (f" {text(src.get('path'))}" if text(src.get("path")) else "")
+             + (f" line {line}" if line is not None else "") + (f" offset {offset}" if offset is not None else ""),
+             f"  digest: {text(src.get('digest'))}"]
+    if text(src.get("excerpt")):
+        lines.append(f"  excerpt: {text(src.get('excerpt'))}")
+    if isinstance(rec.get("data"), dict) and rec["data"]:
+        try:
+            lines.append("  data: " + safety.one_line(json.dumps(rec["data"], ensure_ascii=False, sort_keys=True)))
+        except (TypeError, ValueError, RecursionError):
+            pass
+    lines += [f"  limitation: {x}" for x in texts(rec.get("limitations"))]
+    if texts(rec.get("links")):
+        lines.append("  links: " + ", ".join(texts(rec.get("links"))))
+    lines.append(f"  by: {text(rec.get('by'))}" + (f" at {text(rec.get('at'))}" if text(rec.get("at")) else ""))
     if unchecked:
         lines.insert(1, _not_checked_line(unchecked))
     emit(args, args.cmd, {"record": rec, "freshness": state, "notChecked": unchecked.get(rec["id"]),

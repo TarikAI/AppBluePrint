@@ -330,17 +330,21 @@ def final(text):
     return text
 
 
-_KEY_LINE = re.compile(r"[A-Za-z0-9+/=]{40,}")
+_KEY_LINE = re.compile(r"[A-Za-z0-9+/=]{12,}")
+_PGP_SUM = re.compile(r"=[A-Za-z0-9+/]{4}")
 
 
 def loose_excerpt(line):
-    """An excerpt from a line given alone (its context unknown): scrubbed, on one line, at most 160 characters;
-    "" (dropped) when it is a BEGIN or END line of a private key or consists only of 40 or more base64 characters
-    (it may be key material)."""
+    """An excerpt from a value given alone, taken from structured data (an attribute value, a JSON field), its context
+    unknown: scrubbed, on one line, at most 160 characters; "" (dropped) when it is a BEGIN or END line of a private
+    key, a PGP checksum line ('=' and four base64 characters), or consists only of base64-alphabet characters and is
+    12 or more characters long (it may be key material). A shorter fragment can be stored by this route; a line of a
+    text file never comes here (Emitter.text and line=)."""
     if not isinstance(line, str) or not line:
         return ""
     line = clean_text(line)
-    if _KEY_MARK.search(line) or _KEY_LINE.fullmatch(one_line(line)):
+    flat = one_line(line)
+    if _KEY_MARK.search(line) or _KEY_LINE.fullmatch(flat) or _PGP_SUM.fullmatch(flat):
         return ""
     return final(one_line(scrub(line)[0])[:LIMITS["excerpt"]].rstrip())
 
@@ -349,7 +353,8 @@ class Prepared:
     """A text made ready for excerpts once, in linear time: cleaned of lone surrogates, its line starts, and the
     private-key blocks of the whole text (pem_spans). An excerpt is then taken by line or by offset in time
     proportional to the line, never the file: a line inside a block (the END line and a short last line included)
-    gives the placeholder <secret:private-key>."""
+    gives the placeholder <secret:private-key>, and every other secret is replaced by the spans found once on the
+    whole text."""
 
     def __init__(self, text):
         self.text = t = clean_text(text if isinstance(text, str) else "")
@@ -360,6 +365,7 @@ class Prepared:
         self.starts = starts
         self.blocks = pem_spans(t)
         self._block_starts = [s for s, _ in self.blocks]
+        self._secrets = self._secret_starts = None
 
     def lines(self):
         return len(self.starts)
@@ -379,19 +385,64 @@ class Prepared:
         k = bisect.bisect_right(self._block_starts, max(start, end - 1)) - 1
         return k >= 0 and self.blocks[k][1] > start
 
+    def _secret_spans(self):
+        """Every secret span of the whole text, (start, end, name), sorted and not overlapping (computed once, the
+        first time an excerpt needs them; every pattern is linear)."""
+        if self._secrets is None:
+            spans = []
+            for name in SECRET_PATTERNS:
+                hint = _SECRET_HINT[name]
+                t = self.text
+                if (hint not in t.lower()) if name == "bearer" else (hint not in t):
+                    continue
+                spans += [(s, e, name) for s, e in _spans(name, t)]
+            spans.sort()
+            merged = []
+            for s, e, name in spans:
+                if merged and s < merged[-1][1]:
+                    ps, pe, pn = merged[-1]
+                    merged[-1] = (ps, max(pe, e), pn)
+                else:
+                    merged.append((s, e, name))
+            self._secrets = merged
+            self._secret_starts = [s for s, _, _ in merged]
+        return self._secrets
+
     def at(self, offset):
-        """The excerpt of the line holding offset, from that offset."""
+        """The excerpt of the line holding offset, from that offset: the secret spans of the whole text are replaced
+        by their placeholders, so an offset inside a secret (however long) gives the placeholder for the whole span."""
         offset = min(max(0, int(offset)), len(self.text))
         index = self._line_of(offset)
         start, end = self._bounds(index)
         offset = min(offset, end)
         if self.in_block(start, max(end, start + 1)):
             return PLACEHOLDER
-        lo, hi = max(start, offset - 1024), min(end, offset + 1024 + LIMITS["excerpt"])
-        region, rel = self.text[lo:hi], offset - lo
-        clean, _ = scrub(region)
-        at = len(scrub(region[:rel])[0]) if rel else 0
-        return final(one_line(clean[at:])[:LIMITS["excerpt"]].rstrip())
+        spans = self._secret_spans()
+        k = bisect.bisect_right(self._secret_starts, offset) - 1
+        if k >= 0 and spans[k][1] > offset:
+            offset = spans[k][0]  # inside a secret: start at the secret, which becomes its placeholder
+        else:
+            k += 1
+        parts, pos, size, room = [], offset, 0, 4 * LIMITS["excerpt"]
+        while pos < end and size < room:
+            if k < len(spans) and spans[k][0] < end:
+                s, e, name = spans[k]
+                if s > pos:
+                    piece = self.text[pos:min(s, pos + room)]
+                    parts.append(piece)
+                    size += len(piece)
+                    pos += len(piece)
+                    if pos < s:
+                        break
+                parts.append(f"<secret:{name}>")
+                size += len(name) + 9
+                pos, k = e, k + 1
+            else:
+                piece = self.text[pos:min(end, pos + room - size)]
+                parts.append(piece)
+                size += len(piece)
+                pos += len(piece)
+        return final(one_line("".join(parts))[:LIMITS["excerpt"]].rstrip())
 
     def line(self, number):
         """The excerpt of line `number` (counted from 1 by line feeds), or "" past the end."""
@@ -426,10 +477,10 @@ def one_line(text):
 
 
 def excerpt(text, col=0):
-    """At most 160 characters of the line of text that holds offset col, from there, on one line, scrubbed (with 1 KiB
-    of the line on each side, before it is cut, so a cut never leaves part of a secret), "" for no text. A line inside
-    a private-key block of the whole text is <secret:private-key>. Pass the whole text and the offset, not a line,
-    so the block is seen; the text is prepared once (Prepared) and each call costs the line, not the file."""
+    """At most 160 characters of the line of text that holds offset col, from there, on one line, with every secret
+    span of the whole text replaced before it is cut (an offset inside a secret gives its placeholder), "" for no
+    text. A line inside a private-key block of the whole text is <secret:private-key>. Pass the whole text and the
+    offset, not a line; the text is prepared once (Prepared) and each call costs the line, not the file."""
     if not isinstance(text, str) or not text:
         return ""
     return prepared(text).at(col)

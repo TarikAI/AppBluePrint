@@ -5,6 +5,9 @@ that give validate the evidence ids and the map its Studies tab, and the `eviden
 CLI tests run the launcher of a copy of the skill holding the core and this workstream's files (and the stand-ins a
 test names), so they hold whatever sibling modules exist; in-process tests call this workstream's functions directly.
 """
+import argparse
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -791,52 +794,6 @@ class NextTextsTest(TempProject):
 
 
 class AgentTextTest(TempProject):
-    def rows(self):
-        """Paths on this machine in every spelling the reviewer tried (R2-M7)."""
-        from bp.commands import evidence as cmd
-        root, home, temp = self.root, os.path.expanduser("~"), tempfile.gettempdir()
-        (root / "src").mkdir(exist_ok=True)
-        r = str(root)
-        short = cmd._short_name(root) or r
-        rows = {"root plain": r, "root posix": root.as_posix(), "8.3 short": short, "8.3 short + file": short + BS + "src",
-                "quoted with spaces": f'"{r}{BS}src{BS}a b.js"', "single quoted": f"'{r}{BS}src{BS}a.js'",
-                "device prefix": BS * 2 + "?" + BS + r + BS + "src", "UNC admin share": BS * 2 + "localhost" + BS + "C$" + BS + "x",
-                "UNC server": BS * 2 + "fileserver" + BS + "share" + BS + "team docs" + BS + "plan.txt",
-                "file URL": "file:///" + root.as_posix(), "home": home + BS + "Documents", "home posix": Path(home).as_posix() + "/x",
-                "temp": temp + BS + "other dir" + BS + "x.txt", "tilde": "~/projects/app/x.txt",
-                "relative escape": ".." + BS + ".." + BS + "Users" + BS + "someone" + BS + "x.txt",
-                "wsl mount": "/mnt/c/Users/someone/x.txt", "posix home": "/home/someone/my files/x.txt",
-                "posix tmp": "/tmp/build/x", "macos": "/Users/someone/x", "var folders": "/var/folders/ab/x",
-                "media": "/media/usb/x.txt", "env var": "%USERPROFILE%" + BS + "x.txt", "drive no slash": "C:Users" + BS + "someone",
-                "forward drive": "d:/work/app", "double slash host": "see //fileserver/share/x"}
-        if os.name == "nt":
-            rows.update({"root lower": r.lower(), "drive lower": r[0].lower() + r[1:], "mixed separators": r.replace(BS, "/", 2)})
-        return rows
-
-    def test_paths_on_this_machine_are_refused_and_nothing_is_stored(self):
-        """R2-M7, with a positive control: every row is a leak the scanner finds; evidence add refuses each (64)."""
-        from bp.commands import evidence as cmd
-        machine = machine_strings(self.tmp, self.root)
-        for name, path in self.rows().items():
-            text = f"Seen in {path} and then more words."
-            self.assertTrue(cmd.machine_path(self.root, text), name)
-        for ok in ("https://example.test/a/b", "GET /api/users", "/api/home/x", "src/a.js", "../lib/x.js", "a // b",
-                   "http://host/tmp/x", "ratio 3:2", "/etc/passwd", "S-acme", "ev-0123456789abcdef"):
-            self.assertFalse(cmd.machine_path(self.root, ok), ok)
-        for name, path in list(self.rows().items())[:8] + [("posix home", "/home/someone/x")]:
-            base = ["evidence", "add", "--kind", "note.a", "--key", "k", "--basis", "inferred", "--json"]
-            for flag, args in (("--claim", base + ["--claim", f"Seen in {path} now."]),
-                               ("--limitation", base + ["--claim", "A claim.", "--limitation", f"only {path}"])):
-                r = self.cli(*args, extra={})
-                self.assertEqual(r.returncode, 64, f"{name} {flag}: {r.stdout}")
-                self.assertEqual(json.loads(r.stdout)["error"]["code"], "usage")
-        self.assertFalse((self.root / ".blueprint/studies").exists())
-        r = self.cli("evidence", "add", "--kind", "note.a", "--key", "k", "--claim", "GET /api/users moved to src/a.js.",
-                     "--basis", "inferred", "--limitation", "see https://example.test/docs", extra={})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        for name, text in project_text(self.root).items():
-            self.assertEqual(leaks(text, machine), [], name)
-
     def test_by_is_scrubbed(self):
         """m3."""
         key = FT.SECRETS["aws-key"]
@@ -1043,7 +1000,7 @@ class WriteFailureTest(TempProject):
         with self.assertRaises(BlueprintError) as cm:
             evidence.import_bundle(other.root, bundle)
         self.assertEqual(cm.exception.error, "write-failed")
-        self.assertEqual([p.name for p in (other.root / ".blueprint/studies").rglob("*") if p.is_file()], ["S-one"])
+        self.assertEqual([p.name for p in (other.root / ".blueprint/studies").iterdir()], ["S-one"])  # no empty folder
         other2 = TempProject()
         other2.setUp()
         self.addCleanup(other2.doCleanups)
@@ -1064,6 +1021,25 @@ class WriteFailureTest(TempProject):
         self.assertIn("not written: ", msg)
         self.assertNotIn("nothing was written", msg)
         self.assertEqual(list((other2.root / ".blueprint/studies").rglob("*.tmp")), [])
+
+    def test_a_failed_import_leaves_no_folder_and_no_temp_file(self):
+        """Every way to fail before the first file is in place: preparing a file, moving the first one."""
+        BundleTest.make_store(self)
+        bundle = evidence.export_bundle(self.root)
+        for name in ("prepare", "move"):
+            other = TempProject()
+            other.setUp()
+            self.addCleanup(other.doCleanups)
+            studies = other.root / ".blueprint/studies"
+            self.assertFalse(studies.exists())
+            if name == "prepare":
+                patch = mock.patch.object(evidence.secrets, "token_hex", side_effect=OSError(28, "disk full"))
+            else:
+                patch = mock.patch.object(evidence.os, "replace", side_effect=OSError(5, "input/output error"))
+            with patch, self.assertRaises(BlueprintError) as cm:
+                evidence.import_bundle(other.root, bundle)
+            self.assertEqual(cm.exception.error, "write-failed", name)
+            self.assertFalse(studies.exists(), name)
 
     def test_add_says_the_record_is_stored_when_the_count_cannot_be_updated(self):
         """Minor 3."""
@@ -1090,6 +1066,194 @@ def rec_for_tests(key):
     return evidence.make_record("S-notes", "note.x", key, "A claim.", "inferred",
                                 {"artifact": ".", "path": None, "line": None, "offset": None, "digest": None},
                                 by="agent:t")
+
+
+# ------------------------------------------------------------------------------------------------ review round 3
+
+HOME_SEG, USERS_SEG = "/" + "home", "/" + "Users"  # built from pieces: scan-private reads this file
+ACCEPTED = ("GET /api/users returns a list", f"GET {HOME_SEG}/feed renders the feed", "GET /private/messages needs a login",
+            "ASP.NET route /Users/{id} is mapped", "POST /media/upload stores a file",
+            "see https://host/tmp/x and http://host/root/cause", "loads //cdn.example.com/lib.js",
+            "it writes to ~/.cache by default", "the CLI reads $HOME to find its config",
+            "on Windows it uses %USERPROFILE%", "the pattern is \\d+ and \\w in the source", "the line has //TODO in it",
+            "see src/app/main.py and ../lib/x.js", "GET /tmpl/list and /rooted/a", "a ratio of 3:2",
+            "the JSON string holds \\\\d+ and \\\\w")
+
+
+class MachinePathRound3Test(TempProject):
+    """R3-M1 and R3-M2: refusal rests only on facts about this machine. Everything is built under a temp folder; home,
+    temp and the login name are monkeypatched."""
+
+    def setUp(self):
+        super().setUp()
+        from bp.commands import evidence as cmd
+        self.cmd = cmd
+        self.home = self.tmp / "home" / "fakeuser"
+        self.temp = self.tmp / "osTemp" / "Local"
+        for d in (self.home, self.temp):
+            d.mkdir(parents=True)
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home),
+                                                         "TEMP": str(self.temp), "TMP": str(self.temp)}))
+        stack.enter_context(mock.patch.object(tempfile, "tempdir", str(self.temp)))
+        stack.enter_context(mock.patch.object(cmd, "_login_name", lambda: "fakeuser"))
+        self.addCleanup(stack.close)
+
+    def refused(self, text, root=None):
+        return self.cmd.machine_path(root or self.root, text)
+
+    def test_each_rule_refuses_and_routes_are_accepted(self):
+        root, home, temp = self.root, self.home, self.temp
+        rows = {"drive": "C:" + BS + "Users" + BS + "x", "drive forward": "d:/work/app", "one-letter scheme": "a:/b",
+                "unc": BS * 2 + "fileserver" + BS + "share" + BS + "x", "device": BS * 2 + "?" + BS + "C:" + BS + "x",
+                "device dot": BS * 2 + "." + BS + "pipe" + BS + "x",
+                "login after home": HOME_SEG + "/fakeuser/notes.txt", "login after Users": "..\\..\\Users\\FakeUser\\x",
+                "home posix": home.as_posix() + "/not-there.txt", "temp": str(temp) + BS + "other dir",
+                "root quoted": '"' + root.as_posix() + '/src/a b.js"', "root end": "in " + root.as_posix(),
+                "root full stop": "in " + root.as_posix() + ".", "login full stop": HOME_SEG + "/fakeuser.",
+                "login comma": USERS_SEG + "/fakeuser, then"}
+        for name, text in rows.items():
+            self.assertTrue(self.refused(f"Seen in {text} now."), name)
+            self.assertTrue(self.refused(text), name)
+        for ok in ACCEPTED:
+            self.assertFalse(self.refused(ok), ok)
+        self.assertTrue(leaks(rows["drive"]) and leaks(rows["unc"]) and leaks(rows["login after home"]))  # control
+
+    def test_a_known_folder_counts_only_two_segments_below_the_root(self):
+        for short in ("/app", "/tmp", "/api", "/root"):
+            self.assertFalse(self.cmd._deep_enough(short), short)
+        for deep in (HOME_SEG + "/name", "/workspace/proj", str(self.root)):
+            self.assertTrue(self.cmd._deep_enough(deep), deep)
+        self.assertIn(str(self.root), self.cmd._known_folders(self.root))
+        self.assertTrue(self.cmd._known_folder_hit("see " + self.root.as_posix() + "/x.js", [str(self.root)]))
+        self.assertTrue(self.cmd._known_folder_hit("see " + self.root.as_posix(), [str(self.root)]))
+        self.assertFalse(self.cmd._known_folder_hit("see " + self.root.as_posix() + "-data/x", [str(self.root)]))
+        self.assertFalse(self.cmd._known_folder_hit("https://h" + self.root.as_posix() + "/x", [str(self.root)]))
+
+    def test_a_single_segment_root_refuses_only_paths_that_exist(self):
+        """Item 5: under root /app, /app/src/main.py exists and is refused; GET /app/login is accepted."""
+        with mock.patch.object(os.path, "lexists", lambda p: p in ("/app/src/main.py", "/app")):
+            self.assertTrue(self.cmd._existing_absolute("see /app/src/main.py, line 3"))
+            self.assertFalse(self.cmd._existing_absolute("GET /app/login renders the form"))
+            self.assertFalse(self.cmd._existing_absolute("the /app root"))  # one segment: never probed
+        calls = []
+        with mock.patch.object(os.path, "lexists", lambda p: calls.append(p) or False):
+            self.cmd._existing_absolute(" ".join(f"/a{i}/b" for i in range(80)))
+        self.assertEqual(len(calls), 50)
+
+    @unittest.skipIf(os.name == "nt", "a token starting with / that exists is a POSIX path")
+    def test_an_existing_absolute_path_is_refused_through_the_cli(self):
+        real = self.tmp / "srv" / "data.txt"
+        self.put("srv/data.txt", "x", self.tmp)
+        self.assertTrue(self.refused(f"reads {real.as_posix()} at start"))
+
+    def test_key_and_by_are_checked_too(self):
+        base = ["evidence", "add", "--kind", "note.a", "--basis", "inferred", "--json"]
+        env = {"HOME": str(self.home), "USERPROFILE": str(self.home), "TEMP": str(self.temp), "TMP": str(self.temp),
+               "USERNAME": "fakeuser", "USER": "fakeuser", "LOGNAME": "fakeuser"}
+        for args in (base + ["--key", "C:" + BS + "Users" + BS + "x" + BS + "plan.txt", "--claim", "A claim."],
+                     base + ["--key", "k", "--claim", "A claim.", "--by", "C:/Users/x"],
+                     base + ["--key", "k", "--claim", "A claim.", "--limitation", HOME_SEG + "/fakeuser/x"],
+                     base + ["--key", "k", "--claim", "see " + self.root.as_posix() + "/src"]):
+            r = self.cli(*args, extra={}, **env)
+            self.assertEqual(r.returncode, 64, f"{args}: {r.stdout}")
+            self.assertIn("--path", json.loads(r.stdout)["error"]["message"])
+        self.assertFalse((self.root / ".blueprint/studies").exists())
+        for i, ok in enumerate(ACCEPTED):
+            r = self.cli(*base, "--key", f"k{i} {ok}"[:200], "--claim", ok, "--by", "lead", extra={}, **env)
+            self.assertEqual(r.returncode, 0, f"{ok}: {r.stdout}{r.stderr}")
+
+
+class RecordFieldTypesTest(TempProject):
+    """Minor: wrong types at every key of a record that passes the minimum shape never crash show, list, stale or
+    export."""
+
+    def test_every_key_with_wrong_types(self):
+        good = evidence.make_record("S-notes", "note.x", "k", "A claim.", "observed",
+                                    {"artifact": ".", "path": "a.txt", "line": 1, "offset": None,
+                                     "digest": "sha256:" + "a" * 64, "excerpt": "x"}, by="agent:t")
+        evidence.add(self.root, "S-notes", good)
+        lines = []
+        for i, (key, value) in enumerate([(k, v) for k in ("limitations", "links", "data", "by", "at", "coverage",
+                                                           "superseded", "study")
+                                          for v in (5, None, "x", [1, None], {"a": 1}, True)]):
+            lines.append(json.dumps(dict(good, id="ev-%016x" % (i + 1), **{key: value})))
+        for k in ("artifact", "path", "line", "offset", "digest", "excerpt"):
+            for j, v in enumerate((5, ["x"], {"a": 1}, True, -1)):
+                rid = "ev-%016x" % (1000 + j * 10 + len(k))
+                lines.append(json.dumps(dict(good, id=rid, source=dict(good["source"], **{k: v}))))
+        with open(self.root / ".blueprint/studies/S-notes/evidence.jsonl", "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        ids = [json.loads(x)["id"] for x in lines]
+        from bp.commands import evidence as cmd
+        for i in ids:  # every record, in this process
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                cmd._show(argparse.Namespace(id=i, json=False, cmd="evidence"), self.root)
+            self.assertIn(i, out.getvalue())
+            self.assertNotRegex(out.getvalue(), r"(?m) (line|offset) (?![0-9-]+( |$))\S")
+        for args in [["evidence", "show", i] for i in ids[::20]] + [["evidence", "list"], ["evidence", "list", "--stale"],
+                                                                     ["evidence", "stale"],
+                                                                     ["evidence", "export", "--out", self.tmp / "b.json"]]:
+            r = self.cli(*args, extra={})
+            self.assertIn(r.returncode, (0, 1), f"{args}: {r.stderr}")
+            self.assertNotIn("Traceback", r.stderr, args)
+            self.assertNotIn("unexpected error", r.stderr, args)
+
+
+class FreshnessRound3Test(TempProject):
+    def study(self):
+        p = FA.make_apk(self.root / "a.apk", FA.SNAGDESK_MANIFEST, None, None, files={"assets/x.blob": "x"})
+        engine.run_study(self.root, "mobile", p, own=True, lanes=[MOBILE])
+        study = dict(evidence.load_study(self.root, "S-a"))
+        study["target"] = dict(study["target"], digest=None)  # no fast path
+        rec = [r for r in evidence.load(self.root, "S-a") if r["key"] == "assets/x.blob"][0]
+        return study, rec
+
+    def test_a_resolver_that_raises_a_parse_error_makes_the_record_stale(self):
+        study, rec = self.study()
+        nested = dict(rec, source=dict(rec["source"], path="assets/x.blob!/in.txt", digest="sha256:" + "1" * 64))
+
+        def broken(outer, inner, budget):
+            raise ValueError("not a blob")
+        states, unchecked = evidence.freshness_check(self.root, study, [nested], resolvers={".blob": broken})
+        self.assertEqual((states[nested["id"]], unchecked), ("stale", {}))
+
+    def test_a_file_that_cannot_be_read_is_not_checked(self):
+        self.put("src/a.js", "a\n")
+        engine.run_study(self.root, "source", self.root / "src", tracked=True, lanes=[SOURCE])
+        study, recs = evidence.load_study(self.root, "S-src"), evidence.load(self.root, "S-src")
+        with mock.patch.object(evidence._Hashes, "proof_digest", side_effect=PermissionError(13, "denied")):
+            states, unchecked = evidence.freshness_check(self.root, study, recs)
+        self.assertEqual(set(states.values()), {"unknown"})
+        self.assertEqual(set(unchecked.values()), {evidence.UNREADABLE})
+
+
+@unittest.skipIf(os.name == "nt" or not hasattr(os, "mkfifo"), "named pipes are a POSIX thing")
+class FifoAppendTest(TempProject):
+    def test_evidence_add_on_a_fifo_evidence_file_returns(self):
+        evidence.add(self.root, "S-notes", rec_for_tests("k1"))
+        path = self.root / ".blueprint/studies/S-notes/evidence.jsonl"
+        path.unlink()
+        os.mkfifo(path)
+        try:
+            r = subprocess.run([S.PY, str(isolated_launcher({})), "evidence", "add", "--kind", "note.x", "--key", "k2",
+                                "--claim", "C.", "--basis", "inferred", "--root", str(self.root)], cwd=self.root,
+                               capture_output=True, text=True, env=S.tool_env(), timeout=30)
+        except subprocess.TimeoutExpired:
+            self.fail("evidence add blocked on a named pipe")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("not a regular file", r.stderr)
+
+
+class StoredSecretGuardTest(unittest.TestCase):
+    def test_make_record_refuses_a_value_that_still_holds_a_secret(self):
+        """Normalising comes before scrubbing, so no input reaches this guard today; test it directly by making
+        scrubbing a no-op."""
+        with mock.patch.object(safety, "final", lambda t: t):
+            with self.assertRaises(ValueError):
+                evidence.make_record("S-a", "note.x", "k", "Uses " + FT.SECRETS["aws-key"], "observed",
+                                     {"artifact": ".", "path": None, "line": None, "offset": None, "digest": None},
+                                     by="agent:t")
 
 
 TAB = S.SKILL / "assets" / "tab-studies.js"
