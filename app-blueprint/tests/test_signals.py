@@ -251,20 +251,46 @@ class RateLimitTest(Sandbox):
             out, err = p.communicate(timeout=120)
             self.assertEqual((p.returncode, out, err), (0, b"", b""))
 
+    def check_no_line_lost_or_doubled(self):
+        """Under load a writer may give up on the lock and record nothing (allowed). What must hold: every stamped
+        key has its record (no line was overwritten) and no key has two."""
+        got = [f"{r['projectId']}:{next(iter(r['codes']))}" for r in self.lines()]
+        self.assertEqual(len(got), len(set(got)), got)
+        self.assertEqual(sorted(got), sorted(self.stamp()))
+        for rec in self.lines():  # every line whole
+            self.assertEqual(set(rec), FIELDS)
+        return got
+
     def test_parallel_processes_share_one_limit(self):
         for rnd in range(3):
             shutil.rmtree(self.store, ignore_errors=True)
             self._burst(14, [("guard", "guard-unplanned")])
-            self.assertEqual(len(self.lines()), 1, f"round {rnd}")
+            self.assertEqual(len(self.check_no_line_lost_or_doubled()), 1, f"round {rnd}")
 
     def test_parallel_processes_with_several_codes_record_each_code_once(self):
         shutil.rmtree(self.store, ignore_errors=True)
         self._burst(18, ALL)
-        got = sorted(next(iter(r["codes"])) for r in self.lines())
-        self.assertEqual(got, sorted(c for _, c in ALL))
-        self.assertEqual(len(self.stamp()), 6)
-        for rec in self.lines():  # every line whole
-            self.assertEqual(set(rec), FIELDS)
+        self.assertTrue(self.check_no_line_lost_or_doubled())
+        for signal, code in ALL:  # one more command each: whoever gave up under load records now, nobody twice
+            signals.record(self.root, signal, code)
+        got = self.check_no_line_lost_or_doubled()
+        self.assertEqual(sorted(k.split(":")[1] for k in got), sorted(c for _, c in ALL))
+
+    def test_the_record_is_appended_while_the_lock_is_held(self):
+        """Appends are not atomic between processes on Windows (O_APPEND is a seek and then a write)."""
+        real = signals._append_line
+        held = []
+
+        def probe(path, line):
+            other = signals._take_lock(self.store)
+            held.append(other is None)
+            if other is not None:
+                signals._drop_lock(other)
+            return real(path, line)
+
+        with mock.patch.object(signals, "_append_line", probe):
+            self.assertIsNotNone(signals.record(self.root, "guard", "guard-unplanned"))
+        self.assertEqual(held, [True])
 
     def test_a_held_lock_records_nothing_and_does_not_hang(self):
         self.store.mkdir()

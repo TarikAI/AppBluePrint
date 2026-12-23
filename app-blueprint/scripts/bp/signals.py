@@ -13,7 +13,7 @@ Rules this module keeps:
   (`msvcrt` on Windows, `flock` elsewhere: a process that dies never leaves it held). When the lock cannot be taken
   within a fraction of a second, or the stamp cannot be rewritten, nothing is recorded (fail closed).
 - The stamp is written before the record is appended, so a failure in between loses one record rather than letting
-  the limit be bypassed.
+  the limit be bypassed. Both happen under the lock: appends from two processes are not atomic on Windows.
 - Only the store's own files are written, atomically (a unique temp name, then a replace) or as one whole-line
   append, and never through a link.
 
@@ -95,14 +95,14 @@ def _record(root, signal, code):
     if lock is None:
         return None
     try:
-        verdict = _stamp(store, key, now)
+        if _stamp(store, key, now) != "record":
+            return None
+        rec = {"id": secrets.token_hex(6), "at": _iso(now), "tool": TOOL_VERSION, "codes": {code: 1},
+               "signal": signal, "projectId": pid}
+        # under the lock: on Windows O_APPEND is a seek and then a write, so two appends at once can lose a line
+        return rec["id"] if _append_line(store / FRICTION_FILE, json.dumps(rec, ensure_ascii=False)) else None
     finally:
         _drop_lock(lock)
-    if verdict != "record":
-        return None
-    rec = {"id": secrets.token_hex(6), "at": _iso(now), "tool": TOOL_VERSION, "codes": {code: 1}, "signal": signal,
-           "projectId": pid}
-    return rec["id"] if _append_line(store / FRICTION_FILE, json.dumps(rec, ensure_ascii=False)) else None
 
 
 def _iso(t):
