@@ -1316,17 +1316,10 @@ def import_bundle(root, bundle):
 # ------------------------------------------------------------------------------------------------ hooks
 
 def validate_context(root, plan):
-    """evidenceIds for validate (1.4): every evidence id in the store, so unknowns can warn about ids that are not
-    there (unknown-evidence). Without a root nothing is supplied, and the check is skipped. When no unknown cites
-    evidence there is nothing to check, so the store is not read (validate runs before every render)."""
-    if root is None:
-        return {}
-    cites = False
-    for u in plan.get("unknowns") if isinstance(plan, dict) and isinstance(plan.get("unknowns"), list) else []:
-        if isinstance(u, dict) and any(isinstance(u.get(k), list) and u[k] for k in ("evidenceFor", "evidenceAgainst")):
-            cites = True
-            break
-    return {"evidenceIds": all_ids(root) if cites else set()}
+    """evidenceIds (1.4): the set of every evidence id in the store. unknowns warns about cited ids that are not in it
+    (unknown-evidence) and accept --evidence refuses them (evidence-not-found), so it never depends on what the plan
+    cites. Without a root nothing is supplied, and the checks are skipped."""
+    return {} if root is None else {"evidenceIds": all_ids(root)}
 
 
 BEHAVIOURS_SMALL = 1024 * 1024  # the map counts behaviours only from a behaviours.json up to this size

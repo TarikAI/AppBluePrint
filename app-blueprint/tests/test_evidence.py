@@ -548,9 +548,8 @@ class HooksTest(TempProject):
         self.assertEqual(evidence.validate_context(None, {}), {})
         self.assertEqual(evidence.validate_context(self.root, {}), {"evidenceIds": set()})
         r, _ = evidence.add(self.root, "S-notes", rec(study="S-notes"))
-        self.assertEqual(evidence.validate_context(self.root, {}), {"evidenceIds": set()})  # nothing cited: not read
-        cites = {"unknowns": [{"id": "U-a", "evidenceFor": [r["id"]]}]}
-        self.assertEqual(evidence.validate_context(self.root, cites), {"evidenceIds": {r["id"]}})
+        for plan in ({}, None, {"unknowns": [{"id": "U-a", "evidenceFor": [r["id"]]}]}):  # whatever the plan cites
+            self.assertEqual(evidence.validate_context(self.root, plan), {"evidenceIds": {r["id"]}})
         ctx = {"studies": []}
         evidence.context(self.root, {}, {}, ctx)
         self.assertEqual([s["id"] for s in ctx["studies"]], ["S-notes"])
@@ -604,6 +603,38 @@ class HooksTest(TempProject):
         flagged = [w["message"] for w in warnings if w["code"] == "unknown-evidence"]
         self.assertEqual(len(flagged), 1, warnings)
         self.assertIn("ev-" + "f" * 16, flagged[0])
+
+    def test_accept_takes_an_id_of_the_store_and_refuses_an_unknown_one(self):
+        """The real accept (W3-V) reads evidenceIds through validate_context; no unknown of the plan cites evidence."""
+        rels = ("records.py", "features.py", "commands/records.py")
+        if not all((S.PACKAGE / rel).exists() for rel in rels):
+            self.skipTest("the records module (W3-V) is not in this tree")
+        import test_records as R
+        launcher = isolated_launcher({rel: (S.PACKAGE / rel).read_text(encoding="utf-8") for rel in rels})
+        plan = R.base_plan()
+        self.assertEqual(plan["unknowns"], [])
+        (self.root / ".blueprint/blueprint.json").write_text(json.dumps(plan), encoding="utf-8")
+        for rel in R.ALL_FILES:
+            self.put(rel, "x\n")
+
+        def run(*args):
+            return self.cli(*args, launcher=launcher)
+        for args in (["verify", "--run"], ["verify", "--feature", R.FID, "--run", "--by", "evaluator"]):
+            r = run(*args)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = run("evidence", "add", "--kind", "note.seen", "--key", "snag", "--claim", "The snag shows its title.",
+                "--basis", "observed", "--json")
+        real, unknown = json.loads(r.stdout)["data"]["record"]["id"], "ev-" + "f" * 16
+        accept = ["accept", R.FID, "--by", "evaluator", "--mode", "cli", "--result", "C3=pass", "--json", "--evidence"]
+        path = self.root / ".blueprint/verification" / f"{R.FID}.jsonl"
+        before = path.read_bytes()
+        for cited in ([unknown], [real, "--evidence", unknown]):
+            r = run(*accept, *cited)
+            self.assertEqual((r.returncode, json.loads(r.stdout)["error"]["code"]), (1, "evidence-not-found"), r.stdout)
+        self.assertEqual(path.read_bytes(), before)
+        r = run(*accept, real)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout)["data"]["record"]["evidence"], [real])
 
     def test_the_map_carries_the_studies_and_nothing_names_this_machine(self):
         self.put("src/a.js", "a\n" + FT.SECRETS["jwt"] + "\n")
