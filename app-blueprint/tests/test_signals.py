@@ -440,7 +440,7 @@ class LeakTest(Sandbox):
         for form in self.leak_forms():
             with self.subTest(form=form):
                 self.assertTrue(self.scan(f"codes: {form} ok"), form)
-        for text in ("C:\\x\\y", "C:/x/y", "\\\\\\\\server\\\\share", "/home/someone/x", "/Users/a", "/tmp/x"):
+        for text in ("C:\\x\\y", "C:/x/y", "\\\\\\\\server\\\\share", "/home/someone/x", "/Users/a", "/tmp/x"):  # scan-private: allow
             self.assertTrue(self.scan(text), text)
         for clean in ('{"codes": {"guard-unplanned": 1}, "signal": "guard", "projectId": "2d64fd6d2722"}',
                       "https://example.com/a/b", "apps/web/src/Inbox.tsx", "2026-11-21T19:03:03Z", "F-login M1 U-x"):
@@ -464,7 +464,7 @@ class LeakTest(Sandbox):
         if not HAVE_GIT:
             self.skipTest("git is not installed")
         git(self.root, "init", "-q")
-        git(self.root, "remote", "add", "origin", "https://user:tok3n@github.com/acme-zqsecret/private-repo.git")
+        git(self.root, "remote", "add", "origin", "https://user:tok3n@github.com/acme-zqsecret/private-repo.git")  # scan-private: allow
         signals.record(self.root, "guard", "guard-unplanned")
         raw = "".join((self.store / n).read_text(encoding="utf-8") for n in os.listdir(self.store))
         for word in ("acme", "zqsecret", "private-repo", "tok3n", "github"):
@@ -498,8 +498,8 @@ class IdentityTest(Sandbox):
 
     def test_remote_spellings(self):
         git(self.root, "init", "-q")
-        for url in ("https://github.com/Owner/Repo.git", "git@github.com:Owner/Repo.git", "ssh://git@host:2222/o/r.git",
-                    "https://user:secret@Example.COM/o/r/", "file:///x/y", "C:/local/repo", "../relative/repo", "host:o/r"):
+        for url in ("https://github.com/Owner/Repo.git", "git@github.com:Owner/Repo.git", "ssh://git@host:2222/o/r.git",  # scan-private: allow
+                    "https://user:secret@Example.COM/o/r/", "file:///x/y", "C:/local/repo", "../relative/repo", "host:o/r"):  # scan-private: allow
             with self.subTest(url=url):
                 git(self.root, "config", "remote.origin.url", url)
                 self.check(self.root)

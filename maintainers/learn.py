@@ -700,6 +700,10 @@ _SCAN_TOKENS = [
 ]
 
 
+# an incident key (SPEC.md): an exception class name, "@", a Python file name, ":", a function
+_INCIDENT_KEY = re.compile(r"(?<![\w.@-])incident:[A-Za-z_]\w*@\w+\.py:(?=[<A-Za-z_])")
+
+
 def mask(text, keep=2, cap=None):
     """Keep the first `keep` characters, star the rest."""
     stars = max(len(text) - keep, 1)
@@ -720,8 +724,11 @@ def scan_line(line, terms_re=None):
         for m in rx.finditer(line):
             if not _home_placeholder(m.group("name")):
                 hits.append(("home-path", m.group("prefix") + mask(m.group("name"))))
+    keys = [m.span() for m in _INCIDENT_KEY.finditer(line)]
     for m in _SCAN_EMAIL.finditer(line):
         email = m.group(0).lower()
+        if any(a <= m.start() and m.end() <= b for a, b in keys):
+            continue  # the error and file of an incident key, not an address
         if not (email.endswith("@users.noreply.github.com") or email == "noreply@anthropic.com"):
             hits.append(("email", mask(m.group(0))))
     for m in _SCAN_ARTIFACT.finditer(line):
@@ -866,6 +873,11 @@ def build_export(observations, decisions=None, salt="", terms=(), project_names=
             out = names_re.sub("<project>", out)
         return out
 
+    def clean_key(key):
+        # part by part: the error, "@" and the file together read as an email address
+        m = re.fullmatch(r"incident:([^@\s]*)@([^:\s]*\.py):(.*)", _s(key))
+        return f"incident:{clean(m[1])}@{clean(m[2])}:{clean(m[3])}" if m else clean(key)
+
     by_id = {o["id"]: o for o in observations}
     candidates = []
     for c in build_candidates(observations, DEFAULT_MIN_PROJECTS, decisions or {}):
@@ -877,14 +889,14 @@ def build_export(observations, decisions=None, salt="", terms=(), project_names=
             if not o or o.get("source") == "community":
                 continue
             member = {"id": mid, "source": _s(o.get("source")), "kind": _s(o.get("kind")), "part": clean(o.get("part")),
-                      "key": clean(o.get("key")), "summary": truncate(clean(o.get("summary"))),
+                      "key": clean_key(o.get("key")), "summary": truncate(clean(o.get("summary"))),
                       "projectId": resalt(salt, _s(o.get("projectId")))}
             ev = o.get("evidence") if isinstance(o.get("evidence"), dict) else {}
             frames = [clean(f) for f in ev.get("frames") or [] if isinstance(f, str)] if isinstance(ev.get("frames"), list) else []
             if frames:
                 member["evidence"] = {"frames": frames}
             members.append(member)
-        candidates.append({"id": c["id"], "key": clean(c["key"]), "kind": c["kind"], "part": clean(c["part"]),
+        candidates.append({"id": c["id"], "key": clean_key(c["key"]), "kind": c["kind"], "part": clean(c["part"]),
                            "qualifies": True, "reason": c["reason"], "projects": c["projects"], "members": members})
     return {"format": BUNDLE_FORMAT, "exported": now_iso(), "candidates": candidates}
 

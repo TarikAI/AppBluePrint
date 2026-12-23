@@ -821,6 +821,34 @@ class IncidentKeyTests(LearnTestCase):
         self.assertEqual(cands["incident:TypeError@load_plan"]["decision"], "adopt")
 
 
+class KeyShapeTests(LearnTestCase):
+    """`incident:<error>@<file>:<function>` looks like an email address to a pattern: it must not be taken for one."""
+
+    def test_export_keeps_the_new_incident_key(self):
+        self.write_jsonl("incidents.jsonl", [incident2("000000000001", frames=("rules.py:88:validate",))])
+        self.run_learn("harvest")
+        out = self.tmp / "b.json"
+        self.assertEqual(self.run_learn("export", "--out", out)[0], 0)
+        bundle = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual([c["key"] for c in bundle["candidates"]], ["incident:KeyError@rules.py:validate"])
+        self.assertEqual(bundle["candidates"][0]["members"][0]["key"], "incident:KeyError@rules.py:validate")
+        self.assertEqual(self.run_learn("scan-private", out)[0], 0, out.read_text(encoding="utf-8"))
+
+    def test_scan_private_passes_a_key_and_still_finds_an_address(self):
+        self.assertEqual(learn.scan_line("key incident:KeyError@rules.py:validate here"), [])
+        for line in ("mail kestrel@rules.py now",  # scan-private: allow
+                     "incident:kestrel@example.com:x",  # scan-private: allow
+                     "incident:KeyError@rules.py:validate and kestrel@example.com"):  # scan-private: allow
+            with self.subTest(line=line):
+                self.assertEqual([kind for kind, _ in learn.scan_line(line)], ["email"])
+
+    def test_private_terms_still_apply_inside_a_key(self):
+        bundle = learn.build_export([{"id": "inc-1", "source": "incident", "kind": "bug", "part": "command:x",
+                                      "key": "incident:ZorblaxError@zorblax.py:run", "summary": "s", "projectId": "p"}],
+                                    salt="s", terms=["zorblaxerror", "zorblax"])
+        self.assertNotIn("orblax", json.dumps(bundle).lower())
+
+
 class SignalTests(LearnTestCase):
     def test_signal_records_group_by_code_across_projects(self):
         self.write_jsonl("friction.jsonl", [
@@ -1023,7 +1051,7 @@ class AgentTextTests(unittest.TestCase):
         for word in ("path:line", "failing input", "test_version_lines_match", "bp/version.py", "mutation", "template test"):
             self.assertIn(word, reviewer)
         for text in texts.values():
-            self.assertNotRegex(text, r"[A-Za-z]:\\Users|/home/\w|claude\.ai/")
+            self.assertNotRegex(text, r"[A-Za-z]:\\Users|/home/\w|claude\.ai/")  # scan-private: allow
         self.assertIn("Never push to `main`", fixer)
         self.assertIn("never merge", fixer)
         self.assertIn("Never merge", reviewer)
