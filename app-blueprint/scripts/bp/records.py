@@ -10,7 +10,7 @@ its evidence (4.3). Entry and evaluation always agree because both are read from
 The module is fail closed throughout: a line it cannot read is ignored (and counted), an id spelled differently from the
 roster's is not the same id, and a criterion that cannot be told apart from another is never recorded as checked. A
 record file is a log of events: every record carries a nonce that is part of its id, so two events never share one, and
-if a line really is repeated (a hand copy) the last copy holds the position. Among the evaluations that still judge the
+a line that repeats an id already read (a hand copy) is damage: the first keeps its place. Among the evaluations that still judge the
 files and criteria as they are, the latest decides whoever wrote it; its failures always count, its passes only while
 its author is independent. An evaluator can pin what it judged against (`accept --proof`): the files, every criterion,
 and the feature's level, statement and title.
