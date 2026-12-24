@@ -190,6 +190,11 @@ class ScannerTest(unittest.TestCase):
             for i, c in enumerate(text):
                 self.assertEqual(src.in_string(i), c in inside, (text, i)) if c in "Sb" else None
 
+    def test_a_backslash_before_three_quotes(self):
+        for quotes in ("\'" * 3, '"' * 3):
+            self.assertEqual(py(f"x = {quotes}a\\{quotes}\nimport no\n{quotes}\nimport yes"), ["yes"])
+            self.assertEqual(py(f"x = {quotes}a\\\\{quotes}\nimport yes"), ["yes"])
+
     def test_a_stray_quote_ends_with_its_line(self):
         for family in ("js", "python", "go"):
             src = scan("don't\nx 'S'", family)
@@ -288,6 +293,11 @@ class ResolveTest(Base):
                          (["web/src/b.ts", "web/src/deep2/c.ts", "web/src/gen/g.ts"], ["@/none", "exact", "no/x"]))
         self.assertEqual(self.graph["unresolved"]["a.ts"], ["@/b"])
         self.assertEqual(self.cov["skipped"], {})
+
+    def test_an_alias_whose_two_ends_overlap_in_the_specifier(self):
+        self.lane({"tsconfig.json": '{"compilerOptions": {"paths": {"aba*ba": ["src/x"]}}}', "src/x.ts": "", "a.ts": "import 'aba'",
+                   "b.ts": "import 'ababa'"})
+        self.assertEqual((self.graph["imports"], self.graph["unresolved"]), ({"b.ts": ["src/x.ts"]}, {"a.ts": ["aba"]}))
 
     def test_a_tsconfig_of_the_wrong_shape(self):
         for text in ("[]", "5", '{"compilerOptions": 5}', '{"compilerOptions": {"paths": [1], "baseUrl": 3}}',
@@ -445,6 +455,10 @@ class ManifestTest(Base):
             self.lane({"x/AndroidManifest.xml": bad})
             self.assertEqual((self.keys("source.entry"), self.cov["skipped"]), ([], {"malformed": 1}))
             self.note(why)
+
+    def test_an_entity_without_a_doctype_is_refused(self):
+        with self.assertRaisesRegex(safety.Skip, ""):
+            source.launchers("<manifest><!-- <!ENTITY a 'b'> --></manifest>")
 
     def test_deep_json_is_a_skip(self):
         self.lane({"package.json": '{"a":' * 100000, "tsconfig.json": "[" * 100000, "a.js": "app.get('/x', h)"})
@@ -806,6 +820,13 @@ class ProjectRootTest(Base):
             self.lane(target=self.root)
         self.assertEqual(self.cov["stoppedBy"], "file-limit")
 
+    def test_the_graph_is_sorted_whatever_git_says(self):
+        for name in ("b.js", "a.js", "a/b.js"):
+            self.put(name, "")
+        with mock.patch.object(source.core, "git_ls_files", lambda root: ["b.js", "a/b.js", "a.js"]):
+            self.lane(target=self.root)
+        self.assertEqual(self.graph["files"], ["a.js", "a/b.js", "b.js"])
+
     def test_two_paths_with_a_secret_stay_two(self):
         names = [f"{FT.SECRETS['aws-key'][:-1]}{c}.txt" for c in "AB"]
         for name in names:
@@ -994,6 +1015,33 @@ class LeakTest(Base):
             self.assertIn(f"GET /{shown}", self.keys("source.route", "c.js"))
             self.assertIn("ANY /d", self.keys("source.route", "d.py"))
 
+    def test_a_specifier_that_touches_a_secret_is_left_out(self):
+        for secret in ("AIza" + "Sy-FixtureNot_ARealKey-abcdefghijklm"[:35], FT.SECRETS["slack"], FT.SECRETS["aws-key"]):
+            self.lane({"a.py": f"import {secret}\nimport os, {secret}\nfrom {secret} import x\nimport json", "b.js": f"import './{secret}'; import 'react'",
+                       "c.rs": f"mod {secret};\nmod other;"})
+            self.assertEqual(self.graph["unresolved"], {"a.py": ["json", "os"], "b.js": ["react"], "c.rs": ["mod other"]})
+            self.assertNotIn(secret[:7], self.stored())
+            count = 5 if secret.isalnum() else 3  # a '-' ends the name: `from` and `mod` then have no form at all
+            self.note(f"{count} import specifiers hold a credential-like string or a part of one and were left out")
+        self.lane({"a.js": f"import './{secret}'; import 'a'", f"{secret}.js": ""})  # a file of the target keeps its edge
+        self.assertEqual((self.graph["imports"]["a.js"], self.graph["unresolved"]["a.js"]), (["<secret:aws-key>.js"], ["a"]))
+
+    def test_a_path_with_backslashes_only(self):
+        self.person("")
+        path = "\\".join(("", "Users", self.LOGIN, "work", "a.txt"))
+        self.lane({"a.py": f"os.environ['A']  # {path}", "s.prisma": f'model A {{\n  @@map("{path}")\n}}\nmodel B {{\n}}'})
+        self.assertIsNone(self.one("source.env", "A")["source"]["excerpt"])
+        self.assertEqual(self.keys("source.table"), ["b"])
+        self.assertNotIn(self.LOGIN, self.stored())
+
+    def test_a_studied_folder_at_the_top_of_the_disk_is_no_prefix(self):
+        top = Path(os.path.abspath("/fixture-top"))  # every route below /fixture-top would be lost
+        for folder, want in ((top, False), (top / "deep" / "er", True)):
+            study = source._Study(types.SimpleNamespace(path=folder), engine.Emitter(SID, ".", safety.Budget(), "tool:source@0"),
+                                  {"projectRoot": self.root})
+            with mock.patch.object(evidence, "machine_path", lambda *a, **kw: False):
+                self.assertIs(bool(study.local(folder.as_posix() + "/x.js", "x")), want)
+
     def test_the_letters_a_secret_is_masked_with_are_not_in_the_text(self):
         key = FT.SECRETS["aws-key"]
         masked, back = source._masked("\u4e00\u4e01 " + key + " b")
@@ -1098,6 +1146,22 @@ class TraceTest(Base):
                          ["files that use the seed over more than 2 steps were not followed"])
         for bad in (0, 7, -1, True, None):
             self.assertEqual(self.fails("usage", self.trace, "c3.js", bad).code, 64)
+
+    def test_a_test_that_is_the_seed_or_used_by_it_keeps_that_role(self):
+        self.lane({"a.test.js": "import './b.test'", "b.test.js": "", "c.test.js": "import './a.test'"})
+        self.assertEqual([(f["path"], f["role"]) for f in self.trace("a.test.js")["files"]],
+                         [("a.test.js", "seed"), ("b.test.js", "uses"), ("c.test.js", "test")])
+
+    def test_a_graph_whose_list_of_files_is_short(self):
+        self.lane({"a.js": "import './b'", "b.js": "", "c.js": "app.get('/c', h)"})
+        path = evidence.study_dir(self.root, SID) / "graph.json"
+        path.write_text(json.dumps(dict(self.graph, files=[], tests=["t.js"])), encoding="utf-8")
+        for seed in ("a.js", "b.js", "c.js", "t.js"):
+            self.assertEqual(self.trace(seed)["files"][0], {"path": seed, "role": "seed", "depth": 0})
+
+    def test_a_seed_that_is_no_unicode(self):
+        self.lane({"a.js": "x\ufffd"})
+        self.assertEqual(self.trace("x\udce9")["seed"], "x\ufffd")
 
     def test_a_test_two_imports_away(self):
         self.lane({"a.js": "", "h.js": "import './a'", "i.js": "import './h'", "j.js": "import './i'", "t.test.js": "import './j'",
@@ -1369,6 +1433,24 @@ class TraceTest(Base):
         (folder / "evidence.jsonl").mkdir()
         self.fails("write-failed", self.trace, "a.js")
         self.assertFalse((folder / "traces").exists())
+
+    def test_a_link_in_any_place_is_not_written_through(self):
+        self.lane({"a.js": "x"})
+        self.trace("a.js")
+        folder = evidence.study_dir(self.root, SID)
+        for name in ("traces", "evidence.jsonl", "traces/" + named("a.js", "a-js")):
+            place, away = folder / name, self.tmp / "away"
+            before = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+            os.rename(place, away)
+            linked = FA._link(place, away, away.is_dir())
+            with self.subTest(name):
+                if not linked:
+                    self.skipTest("no link of this kind can be made here")
+                self.assertIn(name + " is a link", self.fails("write-failed", self.trace, "a.js").message)
+                self.assertEqual({p: p.read_bytes() for p in before}, before)
+            if linked:
+                os.rmdir(place) if os.name == "nt" and away.is_dir() else os.unlink(place)
+            os.rename(away, place)
 
     def test_a_disk_that_refuses_is_write_failed(self):
         self.lane({"a.js": "x"})

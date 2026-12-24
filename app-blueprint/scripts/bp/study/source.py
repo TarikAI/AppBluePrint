@@ -634,7 +634,7 @@ def py_imports(src):
 
 
 def rust_imports(src):
-    return [(at, "mod " + m.group(1), at, at) for at, m in src.matches(_RUST_MOD)
+    return [(at, "mod " + m.group(1), at, at + len(m.group())) for at, m in src.matches(_RUST_MOD)
             if not src.in_string(at)]
 
 
@@ -1008,6 +1008,7 @@ class _Study:
         self.frameworks = {}                # id -> [manifest paths]
         self.tables = {}                    # table -> its Prisma models
         self.imports, self.unresolved, self.routes, self.tests = {}, {}, {}, []
+        self.secret_specs = 0               # import specifiers left out because they touch a secret
         self.left_out = {}                  # what -> how many texts named a path on this machine
         self._local = {}
         # the studied folder itself, which evidence.machine_path does not know when it lies outside the project
@@ -1157,6 +1158,9 @@ class _Study:
                     limitations=["not every file of the folder was read"] if self.pending else ())
         for what in sorted(self.left_out):
             em.note(f"{self.left_out[what]} {what} name a path on this machine and were left out", force=True)
+        if self.secret_specs:
+            em.note(f"{self.secret_specs} import specifiers hold a credential-like string or a part of one and were left "
+                    "out", force=True)
         if self.entries:
             em.note(f"{len(self.entries)} entry file(s) named by a package.json were not read or are not in the folder",
                     force=True)
@@ -1213,6 +1217,13 @@ class _File:
                 extra = {"line": number, "excerpt": ""}
         self.em.emit(kind, key, claim, path=self.rel, digest=self.digest, data=data, limitations=self.limits,
                      coverage="partial" if self.limits else "complete", **extra)
+
+    def in_secret(self, start, end):
+        """True when text[start:end] touches a secret of the whole text."""
+        prepared = self.em._texts[self.rel]
+        spans = prepared._secret_spans()
+        k = bisect_left(prepared._secret_starts, end) - 1
+        return k >= 0 and spans[k][1] > start
 
     def excerpt(self, col):
         """(the excerpt the emitter will store for col, the same text up to about 1,024 characters): secrets are
@@ -1369,14 +1380,20 @@ class _File:
         study, rel = self.study, self.rel
         read = IMPORTS.get(self.suffix)
         found = read(self.src) if read else []
-        resolved, missing, done = set(), set(), {}
-        for _, spec, _, _ in found:
+        resolved, missing, done, judged = set(), set(), {}, set()
+        for _, spec, start, end in found:
             if spec not in done:
-                done[spec] = files = study.resolve(rel, spec)
-                resolved.update(files)
-                if not files and not study.local(spec, "import specifiers"):
-                    missing.add(spec)
+                done[spec] = study.resolve(rel, spec)
+                resolved.update(done[spec])
                 study.em.budget.check_time()
+            if done[spec] or spec in judged:
+                continue
+            if self.in_secret(start, end):      # a name can end inside a key: no pattern would know the part
+                study.secret_specs += 1
+                continue
+            judged.add(spec)
+            if not study.local(spec, "import specifiers"):
+                missing.add(spec)
         if resolved:
             study.imports[rel] = resolved
         if missing:
