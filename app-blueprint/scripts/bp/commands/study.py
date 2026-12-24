@@ -118,6 +118,9 @@ def cmd_study(args):
     if sub == "capture" and getattr(args, "template", False):
         return _delegate(args, root, sub)  # the procedure needs no project
     require_project(root)
+    if getattr(args, "authorization", None) is not None:
+        from bp.study import engine
+        engine.check_statement(root, args.authorization)
     if sub in LANES:
         return _lane(args, root, sub)
     if sub == "list":

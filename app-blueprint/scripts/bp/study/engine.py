@@ -301,11 +301,22 @@ class Emitter:
 
 # ------------------------------------------------------------------------------------------------ authorization
 
-def authorize(kind, target_is_root, tracked, authorization=None, own=False):
+def check_statement(root, authorization):
+    """Refuse an --authorization statement that names a place on this machine (usage, 64): it is stored in study.json
+    and shown in the map (R4-m4). The commands call it for every subcommand that takes a statement."""
+    if isinstance(authorization, str) and safety.machine_path(root, authorization):
+        raise BlueprintError("usage", "the --authorization statement holds a path on this machine; nothing was stored. "
+                             "State the permission in words", code=64, next=f"{core.AGAIN} with the permission in words")
+
+
+def authorize(kind, target_is_root, tracked, authorization=None, own=False, root=None):
     """The authorization of a study (6.1) as stored, and whether the target is the user's own. Only the source lane
     on the project root, or on a folder inside it that git tracks (`tracked`, decided by the caller), is implicitly
     the user's own. Anything else needs --own or an --authorization statement of at least 15 characters (stored with
-    learn.redact and secrets scrubbed, otherwise verbatim); without one: not-authorized (exit 3)."""
+    learn.redact and secrets scrubbed, otherwise verbatim); without one: not-authorized (exit 3). With a root the
+    statement must not name a place on this machine (check_statement)."""
+    if root is not None:
+        check_statement(root, authorization)
     statement = safety.one_line(authorization) if isinstance(authorization, str) else None
     if statement is not None and len(statement) > STATEMENT_MAX:
         raise BlueprintError("usage", f"the --authorization statement must be at most {STATEMENT_MAX} characters",
@@ -358,7 +369,7 @@ def study_record(sid, kind, target, authorization, own, lanes, limits, coverage,
         try:
             r = os.path.relpath(os.path.realpath(target.path), os.path.realpath(target.root))
             if not (r == ".." or r.startswith(".." + os.sep) or os.path.isabs(r)):
-                rel = r.replace(os.sep, "/")
+                rel = safety.final(safety.clean_text(r.replace(os.sep, "/")))  # as every stored path (R4-m3)
         except ValueError:
             rel = None
     return {"id": sid, "kind": kind,
@@ -451,7 +462,7 @@ def run_study(root, kind, target_path, study_id=None, authorization=None, own=Fa
     if not (0 < t <= safety.LIMITS["timeLimitMax"]):
         raise BlueprintError("usage", f"--time-limit must be a whole number of seconds from 1 to "
                              f"{safety.LIMITS['timeLimitMax']}", code=64, next=f"{core.AGAIN} with another value")
-    auth, mine = authorize(kind, is_root, tracked, authorization, own)
+    auth, mine = authorize(kind, is_root, tracked, authorization, own, root)
     for lane in lanes:
         detect = getattr(lane, "detect", None)
         if callable(detect) and not detect(real):

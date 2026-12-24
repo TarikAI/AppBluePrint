@@ -6,10 +6,14 @@ CLI tests run the launcher of a copy of the skill holding the core and this work
 test names), so they hold whatever sibling modules exist; in-process tests call this workstream's functions directly.
 """
 import argparse
+import ast
 import contextlib
+import copy
+import functools
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,7 +32,7 @@ from bp.core import BlueprintError
 from bp.study import engine, safety
 from bp.version import TOOL_VERSION
 
-from test_study_core import (BS, LANES, MOBILE, SOURCE, STUB_SOURCE, TempProject, isolated_launcher, leaks,
+from test_study_core import (BS, LANES, MOBILE, OWN_SOURCES, SOURCE, STUB_SOURCE, TempProject, isolated_launcher, leaks,
                              machine_strings, project_text)
 
 DIG = "sha256:" + "ab" * 32
@@ -640,7 +644,7 @@ class HooksTest(TempProject):
         self.put("src/a.js", "a\n" + FT.SECRETS["jwt"] + "\n")
         p = FA.make_apk(self.tmp / "vendor.apk", FA.SNAGDESK_MANIFEST, None, None, files={"a.txt": "a"})
         self.assertEqual(self.cli("study", "source", self.root).returncode, 0)
-        r = self.cli("study", "mobile", p, "--authorization", f"Allowed by the vendor licence at {self.tmp}")
+        r = self.cli("study", "mobile", p, "--authorization", "Allowed by the vendor licence of 2026.")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.cli("evidence", "add", "--kind", "note.a", "--key", "a", "--claim", "A note.", "--basis",
                                   "inferred", "--path", "src/a.js", "--line", "2").returncode, 0)
@@ -681,7 +685,7 @@ class PreExistingCommandsTest(TempProject):
     Run with the real launcher, so whichever modules exist answer as they do without studies."""
 
     COMMANDS = (["status"], ["status", "--json"], ["export", "json"], ["render"], ["sync"],
-                ["claim", "Cargo.toml", "--by", "backend-lead"], ["mark", "Cargo.toml", "built", "--by", "backend-lead"],
+                ["claim", "Cargo.toml", "--by", "cto-architect"], ["mark", "Cargo.toml", "built", "--by", "cto-architect"],
                 ["task", "T-domain", "doing", "--by", "owner"], ["validate", "--json"])
 
     def project(self, damaged):
@@ -1117,8 +1121,7 @@ class MachinePathRound3Test(TempProject):
 
     def setUp(self):
         super().setUp()
-        from bp.commands import evidence as cmd
-        self.cmd = cmd
+        self.cmd = cmd = safety
         self.home = self.tmp / "home" / "fakeuser"
         self.temp = self.tmp / "osTemp" / "Local"
         for d in (self.home, self.temp):
@@ -1139,11 +1142,10 @@ class MachinePathRound3Test(TempProject):
         rows = {"drive": "C:" + BS + "Users" + BS + "x", "drive forward": "d:/work/app", "one-letter scheme": "a:/b",
                 "unc": BS * 2 + "fileserver" + BS + "share" + BS + "x", "device": BS * 2 + "?" + BS + "C:" + BS + "x",
                 "device dot": BS * 2 + "." + BS + "pipe" + BS + "x",
-                "login after home": HOME_SEG + "/fakeuser/notes.txt", "login after Users": "..\\..\\Users\\FakeUser\\x",
+                "login after home": HOME_SEG + "/fakeuser/notes.txt", "login after Users": "..\\..\\Users\\fakeuser\\x",
                 "home posix": home.as_posix() + "/not-there.txt", "temp": str(temp) + BS + "other dir",
                 "root quoted": '"' + root.as_posix() + '/src/a b.js"', "root end": "in " + root.as_posix(),
-                "root full stop": "in " + root.as_posix() + ".", "login full stop": HOME_SEG + "/fakeuser.",
-                "login comma": USERS_SEG + "/fakeuser, then"}
+                "root full stop": "in " + root.as_posix() + "."}
         for name, text in rows.items():
             self.assertTrue(self.refused(f"Seen in {text} now."), name)
             self.assertTrue(self.refused(text), name)
@@ -1298,6 +1300,381 @@ class StoredSecretGuardTest(unittest.TestCase):
                 evidence.make_record("S-a", "note.x", "k", "Uses " + FT.SECRETS["aws-key"], "observed",
                                      {"artifact": ".", "path": None, "line": None, "offset": None, "digest": None},
                                      by="agent:t")
+
+
+# ------------------------------------------------------------------------------------------------ review round 4
+
+JSON_VALUES = (None, True, False, 5, -1.5, "x", "", [], ["x"], [{"a": [1]}], {}, {"a": 1}, {"a": {"b": ["x"]}})
+
+
+def keys_read():
+    """Every key this workstream's sources name in a .get("k"), a ["k"], a "k" in x or a dict literal: a new field that
+    any reader uses is in the sweep the day it is written."""
+    out = set()
+    for path in OWN_SOURCES:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            found = []
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+                found = node.args[:1]
+            elif isinstance(node, ast.Subscript):
+                found = [node.slice]
+            elif isinstance(node, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops):
+                found = [node.left]
+            elif isinstance(node, ast.Dict):
+                found = [k for k in node.keys if k is not None]
+            out.update(n.value for n in found if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                       and re.fullmatch(r"[A-Za-z]{2,20}", n.value))
+    return sorted(out)
+
+
+def behaviour_fields():
+    """The fields of a behaviour record as the contract's table (6.11) names them; () when the contract is not in this
+    tree (then the keys the sources read are swept)."""
+    contract = S.SKILL.parent / "maintainers" / "design" / "v2-contract.md"
+    if not contract.is_file():
+        return ()
+    text = contract.read_text(encoding="utf-8").split("### 6.11 ", 1)[1].split("\n### ", 1)[0]
+    return tuple(re.findall(r"(?m)^\| `(\w+)` \|", text))
+
+
+def places(obj, at=()):
+    """Every place in a JSON value: the path of each member and list entry, at any depth."""
+    for k, v in obj.items() if isinstance(obj, dict) else enumerate(obj) if isinstance(obj, list) else ():
+        yield at + (k,)
+        yield from places(v, at + (k,))
+
+
+def damaged(obj, extra=()):
+    """(place, value, copy of obj with value there) for every place of obj, and every key of extra at its top level and
+    in each of its objects, times every JSON value."""
+    spots = set(places(obj))
+    inner = [()] + [p for p in spots if isinstance(functools.reduce(lambda o, k: o[k], p, obj), dict)]
+    spots |= {p + (k,) for p in inner for k in extra}
+    for spot in sorted(spots, key=str):
+        for value in JSON_VALUES:
+            new = copy.deepcopy(obj)
+            holder = functools.reduce(lambda o, k: o[k], spot[:-1], new)
+            holder[spot[-1]] = copy.deepcopy(value)
+            yield spot, value, new
+
+
+class DamageSweepTest(TempProject):
+    """R4-B1: every key of behaviours.json, study.json and an evidence record with every JSON type, through every reader
+    of this workstream and every command that existed before it. The fields come from real objects, the contract's
+    table and the sources, never from a list kept here."""
+
+    @classmethod
+    def setUpClass(cls):
+        extra = keys_read()
+        base = {"artifact": "a.zip", "path": "in.txt", "line": 1, "offset": 3, "digest": "sha256:" + "a" * 64,
+                "excerpt": "x"}
+        rec = evidence.make_record("S-d", "note.x", "k", "A claim.", "observed", base, {"count": 1, "from": ["x"]},
+                                   ["a limit"], links=["ev-" + "1" * 16], by="agent:t", at="2026-01-01T00:00:00Z")
+        rec["superseded"] = False
+        beh = {k: "x" for k in behaviour_fields()}
+        beh.update(id="B-x", status="reviewed", evidence=[rec["id"]], trigger={"kind": "route", "key": "GET /x"},
+                   enforcedAt=[{"path": "a", "line": 1, "symbol": "s"}], test={"path": "a", "name": "t"})
+        study = dict(evidence.notes_study(), id="S-d", kind="source")
+        study["counts"] = {"evidence": 1, "byKind": {"note.x": 1}, "secrets": 0}
+        study["coverage"] = dict(evidence.empty_coverage(), skipped={"binary": 1}, missing=["x"], notes=["n"])
+        cls.study = study
+        cls.records = [r if spot == ("id",) else dict(r, id="ev-%016x" % n)
+                       for n, (spot, _, r) in enumerate(damaged(rec, extra), 1)]
+        cls.behaviours = [b if spot == ("id",) else dict(b, id=f"B-{n}")
+                          for n, (spot, _, b) in enumerate(damaged(beh, extra), 1)]
+        cls.studies = [s if spot == ("id",) else dict(s, id=f"S-d{n}")
+                       for n, (spot, _, s) in enumerate(damaged(study), 1)]  # one folder each: the real places only
+        cls.more_studies = [s for _, _, s in damaged(study, extra)]  # and every key the sources read, in this process
+
+    def damage(self, root):
+        """Every damaged record, behaviour and study in the store of one project. behaviours.json stays under the
+        size up to which the map reads it."""
+        base = root / ".blueprint/studies"
+        base.mkdir(parents=True, exist_ok=True)
+
+        def folder(sid, study):
+            d = base / sid
+            d.mkdir()
+            (d / "study.json").write_text(json.dumps(study), encoding="utf-8")
+            return d
+        for n in range(0, len(self.records), 500):
+            sid = f"S-r{n}"
+            text = "".join(json.dumps(r) + "\n" for r in self.records[n:n + 500])
+            (folder(sid, dict(self.study, id=sid)) / "evidence.jsonl").write_text(text, encoding="utf-8")
+        for n in range(0, len(self.behaviours), 500):
+            sid = f"S-b{n}"
+            path = folder(sid, dict(self.study, id=sid)) / "behaviours.json"
+            path.write_text(json.dumps({"study": sid, "behaviours": self.behaviours[n:n + 500]}), encoding="utf-8")
+            self.assertLess(path.stat().st_size, evidence.BEHAVIOURS_SMALL)
+        for n, value in enumerate(JSON_VALUES):  # the whole file, and each of its two keys
+            for part, obj in (("f", value), ("s", {"study": value, "behaviours": []}), ("l", {"behaviours": value})):
+                sid = f"S-w{part}{n}"
+                (folder(sid, dict(self.study, id=sid)) / "behaviours.json").write_text(json.dumps(obj), encoding="utf-8")
+            (folder(f"S-ws{n}x", value) / "evidence.jsonl").write_text(json.dumps(value) + "\n", encoding="utf-8")
+        for n, s in enumerate(self.studies, 1):
+            folder(f"S-d{n}", s)
+
+    def test_the_fields_are_generated(self):
+        for key in ("status", "evidence", "id", "digest", "coverage", "superseded", "authorization"):
+            self.assertIn(key, keys_read())
+        if behaviour_fields():
+            self.assertGreaterEqual(len(behaviour_fields()), 15)
+            self.assertTrue({"id", "status", "evidence", "trigger"} <= set(behaviour_fields()))
+        self.assertTrue(any(b["status"] == ["x"] for b in self.behaviours))
+        self.assertTrue(any(isinstance(b["id"], dict) for b in self.behaviours))
+
+    def test_every_reader_in_process(self):
+        self.damage(self.root)
+        ctx = {}
+        evidence.context(self.root, {}, {}, ctx)
+        json.dumps(evidence.map_payload(ctx))
+        ids = evidence.validate_context(self.root, {"unknowns": []})["evidenceIds"]
+        self.assertIn(next(r["id"] for r in self.records if evidence.shape_ok(r)), ids)
+        for r in self.records:
+            evidence.validate_record(r), evidence.edited(r), evidence.counts_of([r]), evidence.record_id(r)
+            evidence.freshness_check(self.root, self.study, [r] if evidence.shape_ok(r) else [], target=self.root)
+        for b in self.behaviours:
+            self.assertIn(sum(evidence.behaviour_counts([b]).values()), (0, 1))
+        for s in self.more_studies:
+            evidence.rebuild_study(s)
+            if not evidence._study_problem("S-d", s):
+                json.dumps(evidence.summary(s, []))
+                evidence.freshness_check(self.root, s, [])
+        from bp.commands import evidence as ecmd, study as scmd
+        for r in filter(evidence.shape_ok, self.records):
+            with mock.patch.object(ecmd, "_studies", lambda root, sid: [("S-d", self.study)]), \
+                    mock.patch.object(evidence, "load", lambda root, sid, r=r: [r]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                ecmd._show(argparse.Namespace(id=r["id"], json=False, cmd="evidence show"), self.root)
+        for s in self.more_studies:
+            if not evidence._study_problem("S-d", s):
+                with mock.patch.object(evidence, "load_study", lambda root, sid, s=s: s), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    scmd._show(argparse.Namespace(study=s["id"], json=False, cmd="study show"), self.root)
+
+    def test_import_of_and_into_damage(self):
+        bundle = {"format": evidence.FORMAT, "studies": [self.study] + self.studies,
+                  "records": [dict(r, study="S-d") if isinstance(r.get("study"), str) else r for r in self.records],
+                  "behaviours": [{"study": "S-d", "behaviours": self.behaviours}]
+                  + [{"study": v, "behaviours": v} for v in JSON_VALUES] + list(JSON_VALUES)}
+        evidence.import_bundle(self.root, bundle)
+        path = self.root / ".blueprint/studies/S-d/behaviours.json"
+        path.write_text(json.dumps({"study": "S-d", "behaviours": self.behaviours + list(JSON_VALUES)}), encoding="utf-8")
+        counts = evidence.import_bundle(self.root, dict(bundle, behaviours=[
+            {"study": "S-d", "behaviours": [{"id": "B-new", "status": "candidate"}]}]))
+        self.assertEqual(counts["behaviours"]["added"], 1)
+        evidence.export_bundle(self.root, ["S-d"])
+
+    def test_the_new_commands_on_a_damaged_store(self):
+        self.damage(self.root)
+        self.put("src/a.js", "a\n")
+        for args in (["evidence", "list"], ["evidence", "list", "--stale", "--json"], ["evidence", "stale", "--strict"],
+                     ["evidence", "export", "--study", "S-r0", "--study", "S-b0", "--out", self.tmp / "b.json"],
+                     ["evidence", "add", "--kind", "note.a", "--key", "k", "--claim", "C.", "--basis", "inferred"],
+                     ["study", "list"], ["study", "list", "--json"], ["study", "show", "S-b0"],
+                     ["study", "source", self.root, "--id", "S-r0", "--replace"]):
+            r = self.cli(*args)
+            self.assertIn(r.returncode, (0, 1), f"{args}: {r.stderr[-2000:]}")
+            for text in (r.stdout, r.stderr):
+                self.assertNotIn("Traceback", text[-4000:], args)
+                self.assertNotIn("unexpected error", text[-4000:], args)
+
+    def test_every_earlier_command_answers_as_in_a_clean_twin(self):
+        from test_validate import v2_plan
+        commands = [["status"], ["status", "--json"], ["export", "json"], ["validate", "--json"], ["validate"]]
+        plan, files = v2_plan(), ("Cargo.toml",)
+        if (S.PACKAGE / "records.py").exists():
+            import test_records as R
+            plan, files = R.base_plan(), R.ALL_FILES
+            commands += [["verify", "--run"], ["verify", "--feature", R.FID, "--run", "--by", "evaluator"],
+                         ["accept", R.FID, "--by", "evaluator", "--mode", "cli", "--result", "C3=pass"]]
+        commands += [["claim", "Cargo.toml", "--by", "cto-architect"], ["mark", "Cargo.toml", "built", "--by",
+                     "cto-architect"], ["task", "T-domain", "doing", "--by", "owner"], ["sync"], ["render"], ["status"]]
+        twins = []
+        for name in ("clean", "damaged"):  # names of one length, so nothing is cut or wrapped differently
+            root = self.tmp / f"{name:_<8}"
+            (root / ".blueprint").mkdir(parents=True)
+            (root / ".blueprint/blueprint.json").write_text(json.dumps(plan), encoding="utf-8")
+            for rel in files:
+                self.put(rel, "x\n", root)
+            twins.append(root)
+        self.damage(twins[1])
+
+        def answer(root, args):
+            r = S.run_script(S.LAUNCHER, args + ["--root", root], root, env=S.tool_env())
+            text = r.stdout + "\n--\n" + r.stderr
+            for form in (str(root), root.as_posix(), json.dumps(str(root))[1:-1]):
+                text = text.replace(form, "<root>")
+            text = re.sub(r"\d{4}-\d\d-\d\dT[0-9:.+Z-]+", "<time>", text)
+            return r.returncode, re.sub(r"\b\d+(\.\d+)? ?m?s\b|\b(ve|vr)-[0-9a-f]+|sha256:[0-9a-f]+", "<n>", text)
+        for args in commands:
+            want, got = answer(twins[0], args), answer(twins[1], args)
+            self.assertEqual(want[0], 0, f"{args}: {want[1][-2000:]}")  # the command does its work, not a refusal
+            self.assertEqual(got[0], want[0], f"{args}: {got[1][-2000:]}")
+            self.assertEqual(got[1], want[1], args)
+        self.assertTrue((twins[1] / ".blueprint/map.html").is_file())
+
+
+class LazyIdsTest(TempProject):
+    """R4-m5: the ids are read only when something asks."""
+
+    def test_nothing_is_read_until_it_is_asked(self):
+        r, _ = evidence.add(self.root, "S-notes", rec(study="S-notes"))
+        real, other = evidence.load_info, "ev-" + "f" * 16
+        uses = {"in": lambda x: self.assertTrue(r["id"] in x and other not in x), "len": lambda x: self.assertEqual(len(x), 1),
+                "iter": lambda x: self.assertEqual(list(x), [r["id"]]), "bool": lambda x: self.assertTrue(x),
+                "eq": lambda x: self.assertTrue(x == {r["id"]} and {r["id"]} == x and not x != {r["id"]}),
+                "minus": lambda x: self.assertEqual({r["id"], other} - x, {other}),
+                "and": lambda x: self.assertEqual(x & {r["id"], other}, {r["id"]}),
+                "subset": lambda x: self.assertTrue(x.issuperset([r["id"]]) and {r["id"]} <= x),
+                "copy": lambda x: self.assertEqual(copy.copy(x), {r["id"]}), "repr": lambda x: self.assertIn(r["id"], repr(x))}
+        for name, use in uses.items():
+            with mock.patch.object(evidence, "load_info", side_effect=real) as spy:
+                ids = evidence.validate_context(self.root, {"unknowns": [{"id": "U-a", "evidenceFor": []}]})["evidenceIds"]
+                self.assertIsInstance(ids, set)
+                self.assertEqual(spy.call_count, 0, name)
+                use(ids)
+                use(ids)
+                self.assertEqual(spy.call_count, 1, name)
+
+    def test_a_plan_that_cites_evidence_gets_a_plain_set(self):
+        """unknowns copies the ids with set(ids), which takes a set's own table and calls no method of a subclass: a
+        lazy set would copy as empty and every cited id would be reported missing."""
+        r, _ = evidence.add(self.root, "S-notes", rec(study="S-notes"))
+        for key in ("evidenceFor", "evidenceAgainst"):
+            for cited in ([r["id"]], ["ev-" + "f" * 16], "ev-x", {"a": 1}):
+                ids = evidence.validate_context(self.root, {"unknowns": [5, {"id": "U-a", key: cited}]})["evidenceIds"]
+                self.assertIs(type(ids), set)
+                self.assertEqual(set(ids), {r["id"]})
+
+    def test_the_commands_do_not_open_the_records(self):
+        """A plan that cites nothing: validate, with every module of this tree, never reads evidence.jsonl."""
+        from bp import validate
+        from test_validate import v2_plan
+        evidence.add(self.root, "S-notes", rec(study="S-notes"))
+        plan = v2_plan()
+        for u in plan["unknowns"]:
+            u.pop("evidenceFor", None), u.pop("evidenceAgainst", None)
+        with mock.patch.object(evidence, "load_info", side_effect=AssertionError("read")):
+            validate.validate_findings(plan, root=self.root)
+
+
+class PathRound4Test(TempProject):
+    """R4-m1, m2, m4 and m6."""
+
+    def test_item_5_after_brackets_equals_quotes_and_file_urls(self):
+        with mock.patch.object(os.path, "lexists", lambda p: p == "/srv/data.txt"):
+            for text in ("(/srv/data.txt)", "[/srv/data.txt]", "path=/srv/data.txt", "'/srv/data.txt'", '"/srv/data.txt"',
+                         "`/srv/data.txt`", "file:///srv/data.txt", "FILE:///srv/data.txt.", "see(/srv/data.txt), x"):
+                self.assertTrue(safety._existing_absolute(text), text)
+            for text in ("(/srv/other)", "https://h/srv/data.txt", "https://h/?q=x", "a/srv/data.txt", "GET /srv/{id}"):
+                self.assertFalse(safety._existing_absolute(text), text)
+
+    def test_item_5_never_reaches_another_host(self):
+        def boom(p):
+            raise AssertionError(f"looked up {p!r}")
+        tokens = ["/" + BS + "host" + BS + "share/x", "/" + BS + "host/share/x", "//host/share/x", "/a" + BS + "b/c",
+                  BS * 2 + "host/share/x", "file:////host/share/x", "file://host/share/x", "(//host/share/x)",
+                  "/net/host/share", "/Network/Servers/host/x", "/afs/cell/x"]
+        if os.name == "nt":
+            tokens += ["/??/UNC/host/share/x", "/?/a/b", "/a/b:c", "/a/*/b", "/a|b/c"]
+        with mock.patch.object(os.path, "lexists", boom), mock.patch.object(os, "lstat", boom), \
+                mock.patch.object(os, "stat", boom):
+            for token in tokens:
+                self.assertFalse(safety._existing_absolute(token), token)
+                self.assertFalse(safety._existing_absolute(f"see {token} now"), token)
+
+    def test_item_4_is_a_folder_of_this_user_not_a_route(self):
+        for login in ("me", "admin", "bob"):
+            for ok in ("GET /users/me returns the profile", "/users/admin", "/api/users/admin/posts", "/users/bob/roles",
+                       USERS_SEG + "/" + login, HOME_SEG + "/" + login, HOME_SEG + "/" + login + " x",
+                       HOME_SEG + "/" + login + "/", HOME_SEG + "/" + login + "/ x",
+                       "/my" + HOME_SEG[1:] + "/" + login + "/x", HOME_SEG + "/" + login + "2/x"):
+                self.assertFalse(safety._login_hit(ok, login), (login, ok))
+        for login in ("admin", "bob"):
+            for bad in (HOME_SEG + "/" + login + "/x", "C:" + USERS_SEG + "/" + login + "/x", f"({HOME_SEG}/{login}/x)",
+                        "..{0}..{0}Users{0}{1}{0}x".format(BS, login), "Users{0}{1}{0}x".format(BS * 2, login)):
+                self.assertTrue(safety._login_hit(bad, login), (login, bad))
+        self.assertFalse(safety._login_hit(HOME_SEG + "/me/x", "me"))  # a login name of two characters
+        self.assertFalse(safety._login_hit(HOME_SEG + "//x", None))
+        self.assertEqual(safety._login_hit(HOME_SEG + "/BOB/x", "bob"), os.name == "nt")
+
+    def test_the_authorization_statement_is_checked(self):
+        self.put("src/a.js", "a\n")
+        apk = FA.make_apk(self.root / "a.apk", FA.SNAGDESK_MANIFEST, None, None)
+        share = BS * 2 + "localhost" + BS + "C$" + BS + "My App" + BS + "licence"
+        for text in (f"The licence is at {share}", "The licence is in C:" + BS + "My Docs" + BS + "l.txt",
+                     f"The owner agreed, see {self.root.as_posix()}/l.txt"):
+            for args in (["study", "mobile", apk], ["study", "capture", apk], ["study", "import", apk, "--from", "rea"]):
+                r = self.cli(*args, "--authorization", text, "--json")
+                out = json.loads(r.stdout)["error"]
+                self.assertEqual((r.returncode, out["code"]), (64, "usage"), (args, text, r.stdout))
+                self.assertIn("in words", out["message"])
+            with self.assertRaises(BlueprintError) as cm:
+                engine.run_study(self.root, "mobile", apk, authorization=text, lanes=[MOBILE])
+            self.assertEqual(cm.exception.error, "usage")
+        self.assertFalse((self.root / ".blueprint/studies").exists())
+        self.assertEqual(self.cli("study", "mobile", apk, "--authorization", "The vendor allows it, see /users/me.")
+                         .returncode, 0)
+
+
+class StudyRound4Test(TempProject):
+    def test_a_credential_like_target_path_is_not_stored(self):
+        """R4-m3."""
+        key = FT.SECRETS["aws-key"]
+        self.put(f"src/{key}/a.js", "a\n")
+        s = engine.run_study(self.root, "source", self.root / "src" / key, study_id="S-k", tracked=True, lanes=[SOURCE])
+        self.assertEqual(s["target"]["path"], "src/<secret:aws-key>")
+        for name, text in project_text(self.root).items():
+            self.assertNotIn(key, text, name)
+        records = evidence.load(self.root, "S-k")
+        self.assertTrue(records)
+        states, unchecked = evidence.freshness_check(self.root, s, records)  # the target cannot be located: neutral
+        self.assertEqual((set(states.values()), unchecked), ({"unknown"}, {}))
+        states, _ = evidence.freshness_check(self.root, s, records, target=self.root / "src" / key)
+        self.assertEqual(set(states.values()), {"fresh"})
+        planted = dict(s, target=dict(s["target"], path=f"src/{key}"))
+        self.assertEqual(evidence.rebuild_study(planted)["target"]["path"], "src/<secret:aws-key>")
+
+    def test_every_write_of_a_study_holds_the_lock(self):
+        self.put("src/a.js", "a\n")
+        seen = []
+
+        def watch(owner, name):
+            real = getattr(owner, name)
+
+            def spy(*args, **kw):
+                seen.append((name, bool(core._HELD)))
+                return real(*args, **kw)
+            return mock.patch.object(owner, name, spy)
+        with watch(evidence, "write_records_held"), watch(evidence, "write_study_held"), \
+                watch(evidence, "sharing_held"), watch(evidence, "write_text"), watch(evidence, "append_held"), \
+                watch(evidence.Writes, "commit"):
+            for replace in (False, True):
+                engine.run_study(self.root, "source", self.root / "src", tracked=True, lanes=[SOURCE], replace=replace)
+            evidence.add(self.root, "S-notes", rec(study="S-notes"))
+            evidence.write_study_records(self.root, "S-notes", evidence.load(self.root, "S-notes"))
+            other = TempProject()
+            other.setUp()
+            self.addCleanup(other.doCleanups)
+            evidence.import_bundle(other.root, evidence.export_bundle(self.root))
+        self.assertEqual({n for n, _ in seen}, {"write_records_held", "write_study_held", "sharing_held", "write_text",
+                                                "append_held", "commit"})
+        self.assertEqual([n for n, held in seen if not held], [])
+
+    def test_a_whole_target_that_cannot_be_read_is_not_checked_and_fails_strict(self):
+        apk = FA.make_apk(self.root / "a.apk", FA.SNAGDESK_MANIFEST, None, None, files={"assets/x.blob": "x"})
+        engine.run_study(self.root, "mobile", apk, own=True, lanes=[MOBILE])
+        study, recs = evidence.load_study(self.root, "S-a"), evidence.load(self.root, "S-a")
+        with mock.patch.object(evidence._Hashes, "raw_digest", side_effect=PermissionError(13, "denied")):
+            states, unchecked = evidence.freshness_check(self.root, study, recs)
+            self.assertEqual(set(states.values()), {"unknown"})
+            self.assertEqual(unchecked, {r["id"]: evidence.UNREADABLE for r in recs})
+            from bp.commands import evidence as cmd
+            args = argparse.Namespace(study=None, target=None, strict=True, json=True, cmd="evidence stale")
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                cmd._stale(args, self.root)
+        self.assertEqual(cm.exception.code, 1)
 
 
 TAB = S.SKILL / "assets" / "tab-studies.js"

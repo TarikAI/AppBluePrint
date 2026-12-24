@@ -579,7 +579,7 @@ def behaviour_counts(behaviours):
     counts = {s: 0 for s in BEHAVIOUR_STATUSES}
     for b in behaviours:
         st = b.get("status") if isinstance(b, dict) else None
-        if st in counts:
+        if isinstance(st, str) and st in counts:  # a hand edit can put a list or an object there
             counts[st] += 1
     return counts
 
@@ -903,7 +903,7 @@ def locate(root, study, target=None):
     if not isinstance(t, dict):
         return None
     p = t.get("path")
-    if isinstance(p, str) and p:
+    if isinstance(p, str) and p and "<secret:" not in p:  # a path stored with a placeholder cannot be located
         if p != "." and not _safe_rel(p):
             return None
         return Path(root) if p == "." else Path(root) / p
@@ -1143,7 +1143,7 @@ def rebuild_study(s):
     limits = s.get("limits") if isinstance(s.get("limits"), dict) else {}
     lanes = s.get("lanes") if isinstance(s.get("lanes"), list) else []
     return {"id": sid, "kind": s["kind"],
-            "target": {"name": _short_text(t["name"], 255) or ".", "path": t.get("path"),
+            "target": {"name": _short_text(t["name"], 255) or ".", "path": _scrubbed(t["path"]) if t.get("path") else None,
                        "digest": t.get("digest"), "size": t["size"] if type(t.get("size")) is int else None,
                        "own": t["own"]},
             "authorization": {"statement": _short_text(a.get("statement"), 500) or "",
@@ -1265,7 +1265,7 @@ def import_bundle(root, bundle):
             old, problem = read_behaviours(root, sid) if sid in present else ([], None)
             if problem:
                 raise _bad_study(root, sid, BEHAVIOURS_FILE, problem)
-            have = {b.get("id"): b for b in old if isinstance(b, dict)}
+            have = {b["id"]: b for b in old if isinstance(b, dict) and isinstance(b.get("id"), str)}
             new = []
             for b in items:
                 if b["id"] in have:
@@ -1315,11 +1315,63 @@ def import_bundle(root, bundle):
 
 # ------------------------------------------------------------------------------------------------ hooks
 
+class LazyIds(set):
+    """The evidence ids of a store, read on first use (R4-m5): membership, iteration, length, a comparison or an
+    operation fills the set, once. Beware: set(ids) and frozenset(ids) copy a set's own table without calling any
+    method, so a copy made before the first use is empty. validate_context gives this only when the plan cites no
+    evidence, where such a copy has nothing to answer."""
+
+    def __init__(self, root):
+        super().__init__()
+        self._root = root
+
+    def _fill(self):
+        root, self._root = self._root, None
+        if root is not None:
+            set.update(self, all_ids(root))
+        return self
+
+    def __reduce__(self):
+        return set, (list(self),)
+
+    def copy(self):
+        return set(self._fill())
+
+    __copy__ = copy
+    __hash__ = None
+
+
+def _filled_first(name):
+    method = getattr(set, name)
+
+    def call(self, *args):
+        return method(self._fill(), *(a._fill() if isinstance(a, LazyIds) else a for a in args))
+    call.__name__ = name
+    return call
+
+
+for _name in ("__contains__", "__iter__", "__len__", "__repr__", "__eq__", "__ne__", "__lt__", "__le__", "__gt__",
+              "__ge__", "__and__", "__rand__", "__or__", "__ror__", "__sub__", "__rsub__", "__xor__", "__rxor__",
+              "union", "intersection", "difference", "symmetric_difference", "issubset", "issuperset", "isdisjoint"):
+    setattr(LazyIds, _name, _filled_first(_name))
+del _name
+
+
+def _cites_evidence(plan):
+    """True when an unknown of the plan holds anything in evidenceFor or evidenceAgainst, whatever its shape."""
+    unknowns = plan.get("unknowns") if isinstance(plan, dict) else None
+    return any(isinstance(u, dict) and (u.get("evidenceFor") or u.get("evidenceAgainst"))
+               for u in (unknowns if isinstance(unknowns, list) else []))
+
+
 def validate_context(root, plan):
     """evidenceIds (1.4): the set of every evidence id in the store. unknowns warns about cited ids that are not in it
     (unknown-evidence) and accept --evidence refuses them (evidence-not-found), so it never depends on what the plan
-    cites. Without a root nothing is supplied, and the checks are skipped."""
-    return {} if root is None else {"evidenceIds": all_ids(root)}
+    cites. Without a root nothing is supplied, and the checks are skipped. When the plan cites evidence the set is
+    read now (unknowns copies it with set(), see LazyIds); when it does not, only when something asks (accept)."""
+    if root is None:
+        return {}
+    return {"evidenceIds": all_ids(root) if _cites_evidence(plan) else LazyIds(root)}
 
 
 BEHAVIOURS_SMALL = 1024 * 1024  # the map counts behaviours only from a behaviours.json up to this size
