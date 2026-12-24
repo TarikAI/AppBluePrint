@@ -4,6 +4,7 @@ determinism, a damaged graph.json, and the time of every regular expression and 
 """
 import contextlib
 import functools
+import hashlib
 import io
 import json
 import os
@@ -78,6 +79,11 @@ def scan(text, family="js"):
 
 def specs(fn, text, family):
     return [x[1] for x in fn(scan(text, family))]
+
+
+def named(seed, slug):
+    """The file a trace of seed is stored in."""
+    return f"{slug}-{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:8]}.json"
 
 
 js = functools.partial(specs, source.js_imports, family="js")
@@ -200,6 +206,12 @@ class ScannerTest(unittest.TestCase):
 
     def test_code_after_an_unclosed_template_is_still_read(self):
         self.assertEqual(js("<p>it`s</p>\nimport a from './a'\n// import b from './b'"), ["./a"])
+
+    def test_a_regular_expression_with_a_quote_after_a_condition(self):
+        for quote in "'\"`":
+            text = f"if (x) /[{quote}]/.test(y);\nimport 'a';\nif (x) /{quote}/g.exec(y)\nq(`z`); import 'b'"
+            self.assertEqual(js(text), ["a", "b"], quote)
+        self.assertEqual(js("x = (a) / b / c.test(d); import 'a'; y = (a) / 'x'.length; import 'b'"), ["a", "b"])
 
     def test_division_and_jsx_are_not_regular_expressions(self):
         for text in ("a = b / 2; import('x') / 3", "a = (b) / 2; import('x') / 3", "<a></a>; import('x'); </b>",
@@ -508,6 +520,12 @@ class FilesTest(Base):
         self.assertEqual(self.graph["routes"], {"a.js": ["GET /<secret:aws-key>"]})
         self.assertNotIn(key, "".join(TC.project_text(self.root).values()))
 
+    def test_a_secret_in_a_comment_counts(self):
+        key = FT.SECRETS["aws-key"]
+        self.lane({"a.js": f"// {key}\n/* {key} */", "b.py": f"# {key}"})
+        self.assertEqual({r["key"]: r["data"]["count"] for r in self.recs if r["kind"] == "secret.embedded"},
+                         {"aws-key" + "@a.js": 2, "aws-key" + "@b.py": 1})
+
 
 # ------------------------------------------------------------------------------------------------ limits
 
@@ -558,6 +576,126 @@ class LimitsTest(Base):
             self.lane({"a.js": "".join(f"app.get('/r{i}', h)\n" for i in range(500))})
         self.assertGreater(len(calls), 500)
 
+    def test_the_time_limit_ends_every_long_loop(self):
+        """The clock jumps at the first turn of a loop: there is no second one."""
+        now, turns = [0], []
+
+        def turn(fn=lambda *a, **kw: None):
+            def spy(*a, **kw):
+                now[0] = 1e9
+                turns.append(1)
+                return fn(*a, **kw)
+            return spy
+        emit = engine.Emitter.emit
+
+        def emit_env(em, kind, *a, **kw):
+            return (turn(emit) if kind == "source.env" else emit)(em, kind, *a, **kw)
+        many = range(400)
+        sql = "".join(f"create table t{i} (a int);" for i in range(9))
+        for what, owner, name, spy, files in (
+                ("env", engine.Emitter, "emit", emit_env, {"a.js": "\n".join(f"process.env.K{i}" for i in many)}),
+                ("imports", source._Study, "resolve", turn(lambda *a: []), {"a.js": "\n".join(f"import 'k{i}'" for i in many)}),
+                ("uses", data_scan, "code_refs", turn(), {"a.sql": sql, "b.js": " ".join(f"t{i}" for i in range(9))}),
+                ("schema", source._Study, "local", turn(lambda *a: True), {"a.sql": sql}),
+                ("routes", source.keys, "route_key", turn(lambda m, p: "GET " + p),
+                 {"a.js": "\n".join(f"app.get('/k{i}', h)" for i in many)}),
+                ("entries", source._Study, "resolve_js", turn(lambda *a: []),
+                 {"package.json": json.dumps({"bin": {str(i): f"k{i}.js" for i in many}})})):
+            now[0] = 0
+            turns.clear()
+            shutil.rmtree(self.repo)
+            self.repo.mkdir()
+            with mock.patch.object(owner, name, spy):
+                self.lane(files, clock=lambda: now[0])
+            self.assertEqual((what, len(turns), self.cov["stoppedBy"]), (what, 1, "time-limit"))
+
+    def test_files_the_plan_ignores_cost_time_too(self):
+        seen = []
+
+        def kept(path):
+            seen.append(path)
+            return False
+        with mock.patch.object(source.core, "git_ls_files", lambda root: [f"n/{i}.js" for i in range(500)]), \
+                mock.patch.object(source, "_ignore_filter", lambda root: kept):
+            self.lane(target=self.root, clock=Clock(50))
+        self.assertEqual(self.cov["stoppedBy"], "time-limit")
+        self.assertLess(len(seen), 50)
+
+    def test_the_readers_are_given_the_clock_of_the_study(self):
+        calls, real = [], safety.Budget.check_time
+        with mock.patch.object(safety.Budget, "check_time", lambda b: calls.append(1) or real(b)):
+            self.lane({"a.js": "x.get('no route');" * 256 * 100})
+        self.assertGreater(len(calls), 100)
+
+    def test_every_reader_looks_at_the_time(self):
+        n = 2000
+        for fn, family, text in (
+                (source.js_imports, "js", "import 'a';" * n), (source.py_imports, "python", "import a\n" * n),
+                (source.py_imports, "python", "import a" + ",a" * n), (source.go_imports, "go", 'import "a"\n' * n),
+                (source.go_imports, "go", 'import (' + '"a"\n' * n), (source.rust_imports, "rust", "mod a;" * n),
+                (source.js_routes, "js", "app.get('/a', h);" * n), (lambda s: source.py_routes(s, "a.py"), "python", "@a.get('/a')\n" * n),
+                (lambda s: source.py_routes(s, "urls.py"), "python", "path('a', b)\n" * n),
+                (lambda s: source.py_routes(s, "a.py"), "python", "@a.route('/a', methods=[" + "'get'," * n + "])"),
+                (source.rust_routes, "rust", '.route("/a", get(b))' * n),
+                (lambda s: source.ruby_routes(s, "config/routes.rb"), "hash", "get '/a'\n" * n),
+                (source.next_exports, "js", "export const GET;" * n), (source.prisma_tables, "c", "model A {\n}\n" * n),
+                (source.sql_tables, "sql", "create table a (b int);" * n), (source.cargo_frameworks, "hash", "a = 1\n" * n),
+                (lambda s: source.python_frameworks("pyproject.toml", s), "hash", "a = 1\n" * n),
+                (lambda s: source.python_frameworks("requirements.txt", s), None, "a\n" * n),
+                (lambda s: source.line_frameworks("Gemfile", s), None, "a\n" * n),
+                (lambda s: s.close_of(0), "js", "()" * n)):
+            src, looks = source._scan(text, family), []
+            src.check = lambda looks=looks: looks.append(1)
+            fn(src)
+            self.assertGreaterEqual(len(looks), n // 256, text[:20])
+        for family in list(source._FAMILIES) + ["js"]:
+            looks = []
+            source._scan("'a' /* */ # \n -- \n" * 40000, family, lambda looks=looks: looks.append(1))
+            self.assertGreater(len(looks), 8, family)
+
+    def test_the_bounds_on_names(self):
+        for fn, text in ((js, "import '%s'"), (js, "import('%s')"), (py, "import %s"), (py, "from %s import b"), (go, 'import "%s"')):
+            self.assertEqual([len(x) for x in fn(text % ("a" * 2048))], [2048], text)
+            self.assertEqual(fn(text % ("a" * 2049)), [], text)
+        routes = lambda fn, text, family, *a: [x[1:] for x in fn(scan(text, family), *a)]  # noqa: E731
+        for pad, want in ((512, 1), (513, 0)):  # the type arguments of app.get<...>(
+            self.assertEqual(len(routes(source.js_routes, f"app.get<{'T' * (pad - 2)}>('/x', h)", "js")), want, pad)
+        for blanks, want in ((255, 1), (256, 1), (257, 0)):
+            self.assertEqual(len(routes(source.js_routes, f"app{' ' * blanks}.get('/x', h)", "js")), want, blanks)
+        self.assertEqual(source._receiver("a" * 100 + ".", 100), "a" * 64)
+        for size, want in ((200, 1), (201, 0)):
+            self.assertEqual(len(routes(source.py_routes, f"@{'a' * size}.get('/x')", "python", "a.py")), want, size)
+        for size, want in ((100, "a" * 100), (101, None)):
+            self.assertEqual(source._requirement("a" * size), want)
+        # methods= is looked for in the first 4,096 characters after the path; behind that nothing is claimed
+        for gap, want in ((0, "PUT"), (1, "ANY")):
+            pad = "," + "a" * (4096 - 1 - len(",methods") + gap) + ","
+            text = f"@app.route('/x'{pad}methods=['PUT'])"
+            self.assertEqual(text.index("methods") + 7 - text.index("'/x'") - 4, 4096 + gap)
+            self.assertEqual(routes(source.py_routes, text, "python", "a.py"), [(want, "/x")], gap)
+
+    def test_the_bounds_on_aliases(self):
+        def seen(paths):
+            self.lane({"tsconfig.json": json.dumps({"compilerOptions": {"paths": paths}}), "src/x.ts": "",
+                       "a.ts": "import '@/x'; import 'k999/x'; import 'k1000/x'; import '" + "p" * 2047 + "x'"})
+            return self.graph["imports"].get("a.ts", [])
+        self.assertEqual(seen({"@/*": ["no/*"] * 19 + ["src/*"]}), ["src/x.ts"])
+        self.assertEqual(seen({"@/*": ["no/*"] * 20 + ["src/*"]}), [])
+        self.assertEqual(seen({"@/*": ["./" * 1021 + "src/*" + "/"]}), ["src/x.ts"])   # 2,048 characters
+        self.assertEqual(seen({"@/*": ["./" * 1022 + "src/*"]}), [])                   # 2,049
+        self.assertEqual(seen({"p" * 2047 + "*": ["src/*"]}), ["src/x.ts"])
+        self.assertEqual(seen({"p" * 2047 + "x*": ["src/x*"]}), [])                    # 2,049, and the import has its 2,048
+        self.assertEqual(seen({f"k{i}/*": ["src/*"] for i in range(1000)}), ["src/x.ts"])
+        self.assertFalse([n for n in self.cov["notes"] if "path aliases" in n])
+        self.assertEqual(seen({f"k{i}/*": ["src/*"] for i in range(1000, -1, -1)} | {"@/*": ["src/*"]}), ["src/x.ts"])
+        self.note("only the first 1000 path aliases were read")
+
+    def test_a_table_name_no_database_takes_is_left_out(self):
+        self.lane({"a.prisma": f'model A {{\n  @@map("{"a" * 2049}")\n}}\nmodel B {{\n  @@map("{"b" * 2048}")\n}}\nmodel {"C" * 2049} {{\n'
+                               '  @@map("c")\n}'})
+        self.assertEqual([k[:1] for k in self.keys("source.table")], ["b"])
+        self.note("a.prisma: table names longer than 2048 characters were left out")
+
     def test_a_file_over_the_text_limit_is_a_skip(self):
         self.lane({"big.js": "x" * (5 * 1024 * 1024 + 1), "a.js": "import './big'"})
         self.assertEqual(self.cov["skipped"], {"too-large": 1})
@@ -579,10 +717,15 @@ class LimitsTest(Base):
 # ------------------------------------------------------------------------------------------------ the project root
 
 class ProjectRootTest(Base):
+    def setUp(self):
+        super().setUp()  # neither the user's git configuration nor the machine's: a global excludesFile hides files
+        env = mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        env.start()
+        self.addCleanup(env.stop)
+
     def git(self, *args):
-        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         subprocess.run([GIT, "-c", "user.name=t", "-c", "user.email=none", *args], cwd=self.root, check=True,
-                       capture_output=True, env=env)
+                       capture_output=True)
 
     def fill(self):
         self.put(".blueprint/blueprint.json", json.dumps({
@@ -626,6 +769,20 @@ class ProjectRootTest(Base):
         self.note(source.GIT_GONE)
         self.assertNotIn("a.js", self.graph["files"])
         self.assertEqual(self.cov["skipped"], {"error": 1})
+
+    @unittest.skipUnless(GIT, "git is not installed")
+    def test_version_control_folders_are_never_read(self):
+        self.put(".svn/pristine/x.js", "app.get('/svn', h)")
+        self.put(".hg/store/y.js", "app.get('/hg', h)")
+        self.put("a.js", "app.get('/a', h)")
+        self.git("init", "-q")
+        self.assertIn(".svn/pristine/x.js", core.git_ls_files(self.root))
+        for listed in (core.git_ls_files(self.root), ["a.js", "sub/.git/z.js", ".git", ".hg/store/y.js"], None):
+            with mock.patch.object(source.core, "git_ls_files", lambda root, listed=listed: listed):
+                self.lane(target=self.root)
+            self.assertEqual((self.graph["files"], self.graph["routes"]), (["a.js"], {"a.js": ["GET /a"]}))
+            self.note(safety.VCS_NOTE)
+            self.assertEqual(self.cov["filesSkipped"], 0)
 
     def test_git_that_lists_nothing(self):
         self.fill()
@@ -746,6 +903,104 @@ class LeakTest(Base):
                     self.assertNotIn(part[i:i + 7], stored, (at, part))
         self.assertIn(body[0][5:12], "\n".join(lines))  # positive control
 
+    LOGIN = "fixturelogin"
+
+    def person(self, tail):
+        """A path in this user's home folder (the login name is a made-up one)."""
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.object(evidence, "_login_name", lambda: self.LOGIN).start()
+        return "/".join(("", "home", self.LOGIN, tail))
+
+    def stored(self):
+        return "".join(TC.project_text(self.root).values())
+
+    def test_a_long_secret_does_not_hide_a_path_behind_it(self):
+        jwt = "eyJ" + "a" * 1200 + ".eyJ" + "b" * 40 + "." + "c" * 40
+        for secret, name in ((jwt, "jwt"), ("Bearer " + "t" * 1500, "bearer")):
+            for path in (self.person("work/private.txt"), self.root.as_posix() + "/private.txt"):
+                self.lane({"a.js": f"app.get('/x', h) // {secret} {path}", "b.js": f"app.get('/y', h) // {secret} docs/a.txt"})
+                self.assertIsNone(self.one("source.route", "GET /x")["source"]["excerpt"])
+                self.assertEqual(self.one("source.route", "GET /y")["source"]["excerpt"],
+                                 f"app.get('/y', h) // <secret:{name}> docs/a.txt")
+                self.assertNotIn(path, self.stored())
+                self.note("1 excerpts of lines that name a path on this machine and were left out")
+
+    def test_a_path_cut_by_the_end_of_an_excerpt(self):
+        path = self.person("work/private.txt")
+        self.lane({f"a{n}.js": f"app.get('/r{n}', h) // {'a' * n} {path}" for n in range(105, 140)})
+        for n in range(105, 140):
+            self.assertIsNone(self.one("source.route", f"GET /r{n}")["source"]["excerpt"], n)
+        self.assertNotIn(path[:9], self.stored())
+
+    def test_which_part_of_a_line_counts(self):
+        path = self.person("work/private.txt")
+        far = "x" * 120
+        self.lane({"before.js": f"/* {path} */ {far}; app.get('/before', h)", "after.js": f"/* {far} */ app.get('/after', h) // {path}",
+                   "near.js": f"/* {path} */ app.get('/near', h)", "next.js": f"app.get('/next', h)\n// {path}"})
+        got = {k: self.one("source.route", f"GET /{k}")["source"]["excerpt"] for k in ("before", "after", "near", "next")}
+        self.assertEqual(got, {"before": ".get('/before', h)", "after": None, "near": None, "next": "app.get('/next', h)"})
+        self.assertNotIn(path, self.stored())
+
+    def test_a_route_that_names_a_path_once_it_is_a_key(self):
+        self.person("")
+        me = self.LOGIN
+        self.lane({"a.js": f"app.get('/home/(g)/{me}/(g)/proj', h)\napp.get('/home//////{me}//////proj', h)\napp.get('/ok', h)\n"
+                           f"app.get('/file?of=/home/{me}/proj', h)",
+                   f"app/home/(g)/{me}/(g)/proj/page.tsx": "", "app/homes/(g)/other/page.tsx": ""})
+        self.assertEqual(self.keys("source.route"), ["GET /homes/other", "GET /ok"])
+        self.assertEqual(sorted(k for v in self.graph["routes"].values() for k in v), ["GET /homes/other", "GET /ok"])
+        self.note("4 route paths name a path on this machine and were left out")
+
+    def test_a_table_name_is_checked_before_it_is_lower_cased(self):
+        with mock.patch.object(evidence, "machine_path", lambda root, text: "/Home/Some" in text), \
+                mock.patch.object(source, "_whole_path", lambda text: False, create=True):
+            self.lane({"s.prisma": 'model A {\n  @@map("/Home/Some/x")\n}\nmodel B {\n}'})
+        self.assertEqual(self.keys("source.table"), ["b"])
+
+    def test_every_secret_in_every_place_a_name_stands(self):
+        body = "FIXTURENOTAKEYBODY0123"
+        secrets = dict(FT.SECRETS, **{"private-key": FT.SECRETS["private-key"].split("\n")[0] + body})
+        secrets = list(secrets.items()) + [("google-api-key", "AIza" + "Sy-FixtureNot_ARealKey-abcdefghijklm"[:35]),
+                                           ("google-api-key", "AIza" + "FixtureNotARealKeyOnlyLettersAbcdefgh"[:35])]
+        self.assertEqual({n for n, _ in secrets}, set(safety.SECRET_PATTERNS))
+        for name, secret in secrets:
+            sole = body if name == "private-key" else FT.TOKEN if name == "bearer" else secret
+            pieces = [sole[i:i + 10].lower() for i in range(0, len(sole) - 9)]
+            files = {
+                "a.sql": f'create table "{secret}" (id int);\ncreate table s."{secret}" (id int);\ncreate table t1 (a int);\n'
+                         f'alter table t1 rename to "{secret}";\ncreate view x_{secret} as select 1;\ncreate table t2 (a int);',
+                "b.prisma": f'model A {{\n  @@map("{secret}")\n}}\nmodel M{secret} {{\n}}\nmodel Last {{\n}}',
+                "c.js": f"app.get('/{secret}', h); app.get('/:{secret}', h); app.get('/a/[{secret}]/b', h); app.get('/{{{secret}}}', h)\n"
+                        f"import '{secret}'; import './x/{secret}'; process.env.{secret}",
+                "d.py": f'@app.route("/<{secret}>", methods=["{secret}"])\n' f'@app.route("/d", methods=["{secret}"])\ndef {secret}(): pass\n'
+                        f'import {secret}', "e.rs": f'mod {secret};\n.route("/:{secret}", get(a))',
+                "AndroidManifest.xml": '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application>'
+                f'<activity android:name=".{secret}"><intent-filter><action android:name="android.intent.action.MAIN"/><category '
+                'android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application></manifest>'}
+            self.lane(files)
+            with contextlib.suppress(BlueprintError):
+                self.trace(secret)
+            with contextlib.suppress(BlueprintError):
+                self.trace(f"GET /:{secret}")
+            text = self.stored().lower() + " ".join(TC.project_text(self.root)).lower()
+            self.assertEqual([p for p in pieces if p in text], [], name)
+            self.assertTrue(all(p in files["b.prisma"].lower() for p in pieces))  # positive control
+            shown = f"<secret:{name}>"
+            self.assertIn(shown, self.keys("source.table", "b.prisma"))
+            self.assertIn("last", self.keys("source.table", "b.prisma"))
+            self.assertEqual(self.one("source.table", "t2")["source"]["line"], 6)
+            if name != "bearer":  # a blank ends a name in SQL
+                self.assertIn(shown, self.keys("source.table", "a.sql"))
+            self.assertIn(f"GET /{shown}", self.keys("source.route", "c.js"))
+            self.assertIn("ANY /d", self.keys("source.route", "d.py"))
+
+    def test_the_letters_a_secret_is_masked_with_are_not_in_the_text(self):
+        key = FT.SECRETS["aws-key"]
+        masked, back = source._masked("\u4e00\u4e01 " + key + " b")
+        self.assertEqual(masked, "\u4e00\u4e01 " + "\u4e02" * len(key) + " b")
+        self.assertEqual(back(masked), "\u4e00\u4e01 <secret:aws-key> b")
+        self.assertEqual(source._masked("Bearer\n" + "t" * 20)[0], "\u4e00" * 6 + "\n" + "\u4e00" * 20)
+
     def test_two_runs_give_the_same_bytes(self):
         FT.make_repo(self.repo)
         folder = evidence.study_dir(self.root, SID)
@@ -753,7 +1008,7 @@ class LeakTest(Base):
         def stored():
             self.lane()
             trace.trace(self.root, "GET /items", SID)
-            shutil.copyfile(folder / "traces" / "get-items.json", folder / "t.json")
+            shutil.copyfile(folder / "traces" / named("GET /items", "get-items"), folder / "t.json")
             shutil.rmtree(folder / "traces")
             return [(folder / n).read_bytes() for n in ("evidence.jsonl", "graph.json", "t.json")]
         first = stored()
@@ -802,7 +1057,7 @@ class TraceTest(Base):
             got = self.trace(seed)
             self.assertEqual({k: got[k] for k in ("files", "env", "tables")}, {k: want[k] for k in ("files", "env", "tables")})
             self.assertEqual(got["seed"], seed)
-            stored = json.loads((evidence.study_dir(self.root, SID) / "traces" / "get-items.json").read_text("utf-8"))
+            stored = json.loads((evidence.study_dir(self.root, SID) / "traces" / named(seed, core.slug(seed))).read_text("utf-8"))
             self.assertEqual(stored, got)
             self.assertEqual(set(stored), {"seed", "files", "env", "tables", "limitations"})
 
@@ -985,9 +1240,88 @@ class TraceTest(Base):
         self.assertNotIn(key, "".join(TC.project_text(self.root).values()))
         self.assertNotIn(key.lower(), " ".join(TC.project_text(self.root)))
 
-    def test_device_names(self):
-        for seed, want in (("con", "x-con.json"), ("LPT1", "x-lpt1.json"), ("console", "console.json"), ("é", "x.json")):
-            self.assertEqual(trace._file_name(seed), want)
+    def test_the_file_name_holds_a_hash_of_the_seed(self):
+        for seed, slug in (("con", "con"), ("console", "console"), ("\u00e9", "x"), ("GET /items", "get-items")):
+            self.assertEqual(trace._file_name(seed), named(seed, slug))
+        long = "apps/web/src/components/settings/profile/"
+        self.lane({long + "a.js": "", long + "b.js": "", "c.js": f"x = '{FT.SECRETS['aws-key']}'"})
+        folder = evidence.study_dir(self.root, SID) / "traces"
+        for name in "ab":
+            self.trace(f"  {long}{name}.js ")
+        slug = "apps-web-src-components-settings-profile"
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted(named(f"{long}{n}.js", slug) for n in "ab"))
+        shutil.rmtree(folder)
+        self.trace(FT.SECRETS["aws-key"])  # the hash of the text as stored, never of the secret
+        self.assertEqual([p.name for p in folder.iterdir()], [named("<secret:aws-key>", "secret-aws-key")])
+
+    def test_a_walk_that_runs_out_of_time(self):
+        self.chain()
+        whole = self.trace("c3.js")["files"]
+        for step, stopped in ((0, "the reading of the import graph was"), (1, "the walk over the import graph was")):
+            sizes = set()
+            for n in range(1, 40):
+                budgets, real = [], safety.Budget
+
+                def budget(*a, n=n, **kw):
+                    budgets.append(1)
+                    return real(clock=Clock(n + 1)) if len(budgets) == step + 1 else real()
+                with mock.patch.object(safety, "Budget", budget):
+                    try:
+                        got = self.trace("c3.js")
+                    except BlueprintError as e:
+                        self.assertEqual((e.error, step), ("seed-not-found", 0))
+                        self.assertIn(stopped, e.message)
+                        continue
+                sizes.add(len(got["files"]))
+                self.assertIn("c3.js", [f["path"] for f in got["files"]])
+                if any(stopped in x and "time-limit" in x for x in got["limitations"]):
+                    continue
+                self.assertEqual(got["files"], whole)
+                break
+            else:
+                self.fail("it always ran out of time")
+            self.assertGreater(len(sizes), step)
+
+    def test_every_loop_over_the_graph_looks_at_the_time(self):
+        budget, names = mock.Mock(), [f"n{i}" for i in range(300)]
+        self.assertIs(trace._reach({}, names, lambda p: [p + "x"] if p[-1] != "x" else [p[:-1]], 1, budget), False)
+        self.assertEqual(budget.check_time.call_count, 600)  # the step, and the look beyond it
+        looks, real = [], safety.Budget.check_time
+        with mock.patch.object(safety.Budget, "check_time", lambda b: looks.append(1) or real(b)):
+            trace._walk(types.SimpleNamespace(imports={n: [] for n in names}, tests=set()), ["s"], 3, [])
+            self.assertGreaterEqual(len(looks), 300)
+            self.lane({"a.js": ""})
+            path = evidence.study_dir(self.root, SID) / "graph.json"
+            path.write_text(json.dumps(dict(self.graph, files=names)), encoding="utf-8")
+            looks.clear()
+            trace._Graph(self.root, SID)
+            self.assertGreaterEqual(len(looks), 300)
+
+    def test_the_lock_is_held_while_the_trace_is_written(self):
+        self.lane({"a.js": "x"})
+        real, held = evidence.write_text, []
+
+        def write(path, text):
+            held.append((path.parent.name, core._holding(self.root)))
+            return real(path, text)
+        with mock.patch.object(evidence, "write_text", write):
+            self.trace("a.js")
+        self.assertIn(("traces", True), held)
+        self.assertNotIn(False, [h for _, h in held])
+
+    def test_a_trace_that_cannot_be_put_in_place_leaves_the_old_one(self):
+        self.lane({"a.js": "import './b'", "b.js": ""})
+        self.trace("a.js")
+        folder = evidence.study_dir(self.root, SID) / "traces"
+        file, = folder.iterdir()
+        old = file.read_bytes()
+        self.lane({"a.js": "import './b'; import './c'", "c.js": ""})
+        with mock.patch.object(core, "_retry_windows", side_effect=PermissionError(13, "Permission denied")):
+            self.fails("write-failed", self.trace, "a.js")
+        if folder.exists():
+            self.assertIn([p.read_bytes() for p in folder.iterdir()], ([old], []))
+        self.trace("a.js")
+        self.assertNotEqual(file.read_bytes(), old)  # positive control
 
     def test_error_identifiers(self):
         self.fails("study-not-found", self.trace, "x", 3, "S-none")
@@ -1027,7 +1361,7 @@ class TraceTest(Base):
         (folder / "traces").write_text("x")
         self.fails("write-failed", self.trace, "a.js")
         (folder / "traces").unlink()
-        (folder / "traces" / "a-js.json").mkdir(parents=True)
+        (folder / "traces" / named("a.js", "a-js")).mkdir(parents=True)
         self.fails("write-failed", self.trace, "a.js")
         self.assertEqual((folder / "evidence.jsonl").read_bytes(), good)
         shutil.rmtree(folder / "traces")
@@ -1061,7 +1395,7 @@ class TraceTest(Base):
         done = S.run_script(S.LAUNCHER, ["study", "trace", "GET /items", "--study", SID, "--root", self.root], self.root)
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         for want in (f"Trace of GET /items in {SID}: 9 files.", "seed:\n  src/routes/items.js", "used-by:\n  src/server.js\n    bin/cli.js",
-                     "tables: items, users", f"Written to .blueprint/studies/{SID}/traces/get-items.json."):
+                     "tables: items, users", f"Written to .blueprint/studies/{SID}/traces/{named('GET /items', 'get-items')}."):
             self.assertIn(want, done.stdout)
         done = S.run_script(S.LAUNCHER, ["study", "trace", "GET /items", "--study", SID, "--json", "--root", self.root], self.root)
         got = json.loads(done.stdout)
@@ -1262,7 +1596,7 @@ REGEX_CASES = {
     r"\bif\s*(?:\(\s*)?__name__\s*==\s*[\"']__main__[\"']": ("scan", "if ", " ", "__name__"),
     r"\bfn\s+main\s*\(": ("scan", "fn main", " ", "("), r"\bfunc\s+main\s*\(": ("scan", "func main", " ", "("),
     r"(?:([A-Za-z]{1,10})[ \t]{1,20})?(/\S{0,500})": ("match", "GET ", "/", " "),
-    r"\{[^{}/*]{0,500}(\*?)\}": ("scan", "{", "a", "}"), r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])": ("match", "com", "1", ""),
+    r"\{[^{}/*]{0,500}(\*?)\}": ("scan", "{", "a", "}"), r"/[^/\n*][^/\n]{0,200}/[dgimsuvy]{0,8}\s{0,20}\.\s{0,20}(?:test|exec)\s{0,20}\(": ("scan", "/a", "'", "/.test("),
 }
 
 
@@ -1292,7 +1626,7 @@ class LinearTest(Base):
 
     SHORT = 1024 * 1024  # the readers written by hand take a few seconds at 5 MiB: a quadratic one shows here as well
 
-    SCANS = (("js", ("`${", "'", '"', "`", "/*", "//", "= /", "= /[", "{", "`${`", "\\'", "'\\\n", "</", "/", "a/b", "// a\n", "/**/", "a ")),
+    SCANS = (("js", ("`${", "'", '"', "`", "/*", "//", "= /", "= /[", ")/'", "{", "`${`", "\\'", "'\\\n", "</", "/", "a/b", "// a\n", "/**/", "a ")),
              ("python", ("'''", "'", '"\\', "#", "'''\\'''", '""""')), ("rust", ("/*", 'r#"', "'", 'r###"', '"', "#", '"#')),
              ("go", ("`", "/*", "'")), ("nested", ("/*", "/**/", '"""')), ("sql", ("--", "/*", "'")), ("php", ("#", "/*", "#[")),
              ("c", ("/*", "/", '"""')), ("hash", ("#", "'")))
@@ -1323,6 +1657,16 @@ class LinearTest(Base):
             for start in starts:
                 for text in TC.worst_cases(start, "a", start)[:1] + TC.worst_cases(start, " ", start)[1:2]:
                     self.timed((start, family), lambda t: list(fn(source._scan(t, family))), text[:self.SHORT])
+
+    def test_the_time_limit_holds_on_one_hostile_file(self):
+        started = time.monotonic()
+        self.lane({"a.js": "\n".join(f"process.env.K{i}" for i in range(250000))}, time_limit=1)
+        self.assertEqual(self.cov["stoppedBy"], "time-limit")
+        self.assertLess(time.monotonic() - started, self.BOUND)
+        started = time.monotonic()
+        name = "a ba b" * 800000
+        self.lane({"a.js": "x", "s.prisma": f'model A {{\n  @@map("{name}")\n}}', "b.js": name}, time_limit=1)
+        self.assertLess(time.monotonic() - started, self.BOUND)
 
     def test_hostile_manifests(self):
         for text in ("," * 5000000, "{" + ",\n" * 2000000, "/*" * 2000000, '"' * 5000000):

@@ -4,9 +4,11 @@ environment variables and tables they touch.
 
 graph.json, study.json and evidence.jsonl are files a user can edit or damage, so every value read here is type-checked
 (1.8 rule 10): a graph that is no JSON object is bad-study, a wrong type inside it is read as empty and said in the
-limitations. Everything is computed first; then one hold of core.state_lock checks that the graph is still the one that
-was read and writes traces/<slug>.json, the new trace.file records, the counts of the study and the log line.
+limitations. Reading the graph, looking for the seed and walking the graph each stop at the time limit of 6.2, with a
+limitation. Everything is computed first; then one hold of core.state_lock checks that the graph is still the one that
+was read and writes traces/<slug>-<hash>.json, the new trace.file records, the counts of the study and the log line.
 """
+import hashlib
 import os
 import re
 import stat
@@ -35,7 +37,6 @@ TEXT_EXT = CODE_EXT + (".json", ".toml", ".yaml", ".yml", ".gradle", ".kts", ".x
 TEXT_NAMES = ("Gemfile", "go.mod", "pubspec.yaml")
 _ROUTE = re.compile(r"(?:([A-Za-z]{1,10})[ \t]{1,20})?(/\S{0,500})")
 _PARAMETER = re.compile(r"\{[^{}/*]{0,500}(\*?)\}")
-_DEVICE = re.compile(r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])")  # names Windows keeps for devices, whatever the suffix
 
 
 def command(sub, args, root):
@@ -45,7 +46,7 @@ def command(sub, args, root):
 
 
 def trace(root, seed, sid, depth=3):
-    """(the object of traces/<slug>.json, the lines to print); writes the trace."""
+    """(the object of traces/<slug>-<hash>.json, the lines to print); writes the trace."""
     if isinstance(depth, bool) or not isinstance(depth, int) or not 1 <= depth <= DEPTH_MAX:
         raise _usage(f"--depth must be a whole number from 1 to {DEPTH_MAX}")
     seed = safety.clean_text(seed).strip() if isinstance(seed, str) else ""
@@ -122,15 +123,22 @@ class _Graph:
                                       "is not valid JSON") from None
         if not isinstance(obj, dict):
             raise evidence._bad_study(root, sid, GRAPH, "is not a JSON object")
-        self.damaged = False
-        self._good = {}
+        self.damaged, self._good, self._budget, stopped = False, {}, safety.Budget(), []
+        self.imports, self.routes, self.unresolved, self.tests, self.files = {}, {}, {}, set(), set()
+        try:
+            self._fill(obj)
+        except safety.Stop as e:
+            stopped.append(f"the reading of the import graph was stopped by the {e.stoppedBy}")
+        self.files.update(self.imports, self.routes, self.tests, *self.imports.values())
+        self.limits = stopped + (["parts of graph.json have a wrong type and were read as empty"] if self.damaged
+                                 else [])
+
+    def _fill(self, obj):
         self.imports = self._map(obj.get("imports"), self._path)
         self.routes = self._map(obj.get("routes"), self._text)
-        self.unresolved = {p: len(v) for p, v in self._map(obj.get("unresolved"), self._text).items()}
         self.tests = set(self._list(obj.get("tests"), self._path))
+        self.unresolved = {p: len(v) for p, v in self._map(obj.get("unresolved"), self._text).items()}
         self.files = set(self._list(obj.get("files"), self._path))
-        self.files.update(self.imports, self.routes, self.tests, *self.imports.values())
-        self.limits = ["parts of graph.json have a wrong type and were read as empty"] if self.damaged else []
 
     def _text(self, v):
         return isinstance(v, str)
@@ -139,6 +147,7 @@ class _Graph:
         if not isinstance(v, str) or len(v) > PATH_MAX:
             return False
         if v not in self._good:
+            self._budget.check_time()
             self._good[v] = (evidence._safe_rel(v) and v != "." and not evidence._DRIVE_PATH.search(v)
                              and safety.final(safety.clean_text(v)) == v)
         return self._good[v]
@@ -255,31 +264,43 @@ def _search(root, study, graph, seed, digests, limits):
 
 # ------------------------------------------------------------------------------------------------ the walk
 
-def _reach(starts, step, depth):
-    """{path: distance} of what step leads to from starts, breadth first, at most depth steps; and True when more lies
-    beyond."""
-    seen, edge = dict.fromkeys(starts, 0), sorted(starts)
+def _reach(seen, starts, step, depth, budget):
+    """Fill seen with {path: distance} of what step leads to from starts, breadth first, at most depth steps; True when
+    more lies beyond. When the time is up, seen holds what was reached so far."""
+    edge = sorted(starts)
+    seen.update(dict.fromkeys(edge, 0))
     for distance in range(1, depth + 1):
-        edge = sorted({n for p in edge for n in step(p) if n not in seen})
+        found = set()
+        for p in edge:
+            budget.check_time()
+            found.update(n for n in step(p) if n not in seen)
+        edge = sorted(found)
         seen.update(dict.fromkeys(edge, distance))
-    return seen, any(n not in seen for p in edge for n in step(p))
+    for p in edge:
+        budget.check_time()
+        if any(n not in seen for n in step(p)):
+            return True
+    return False
 
 
 def _walk(graph, seeds, depth, limits):
-    importers = {}
-    for path, found in graph.imports.items():
-        for to in found:
-            importers.setdefault(to, []).append(path)
-    uses, cut = _reach(seeds, lambda p: graph.imports.get(p, ()), depth)
-    if cut:
-        limits.append(f"imports deeper than {depth} steps were not followed")
-    used_by, cut = _reach(seeds, lambda p: [x for x in importers.get(p, ()) if x not in graph.tests], USED_BY_DEPTH)
-    if cut:
-        limits.append(f"files that use the seed over more than {USED_BY_DEPTH} steps were not followed")
+    budget, importers, uses, used_by, reached = safety.Budget(), {}, dict.fromkeys(seeds, 0), {}, {}
+    try:
+        if _reach(uses, seeds, lambda p: graph.imports.get(p, ()), depth, budget):
+            limits.append(f"imports deeper than {depth} steps were not followed")
+        for path, found in graph.imports.items():
+            budget.check_time()
+            for to in found:
+                importers.setdefault(to, []).append(path)
+        if _reach(used_by, seeds, lambda p: [x for x in importers.get(p, ()) if x not in graph.tests], USED_BY_DEPTH,
+                  budget):
+            limits.append(f"files that use the seed over more than {USED_BY_DEPTH} steps were not followed")
+        _reach(reached, sorted({*uses, *used_by}), lambda p: importers.get(p, ()), TEST_DEPTH, budget)
+    except safety.Stop as e:
+        limits.append(f"the walk over the import graph was stopped by the {e.stoppedBy}")
     roles = {p: ("used-by", d) for p, d in used_by.items()}
     roles.update({p: ("uses", d) for p, d in uses.items()})
     roles.update({p: ("seed", 0) for p in seeds})
-    reached, _ = _reach(list(roles), lambda p: importers.get(p, ()), TEST_DEPTH)
     roles.update({p: ("test", d) for p, d in reached.items() if p in graph.tests and p not in roles})
     order = sorted(roles, key=lambda p: (ROLES.index(roles[p][0]), roles[p][1], p))
     return [{"path": p, "role": roles[p][0], "depth": roles[p][1]} for p in order]
@@ -335,8 +356,9 @@ def _records(sid, seed, files, records, route_keys, limits, cut):
 # ------------------------------------------------------------------------------------------------ writing
 
 def _file_name(seed):
-    name = core.slug(seed)
-    return ("x-" if _DEVICE.fullmatch(name) else "") + name + ".json"
+    """<slug>-<8 hex>.json: a slug alone is cut at 40 characters, so two long paths would share one file. seed is the
+    text as stored: trimmed, and with its secrets replaced (not even a hash of one is kept)."""
+    return f"{core.slug(seed)}-{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:8]}.json"
 
 
 def _refuse(sid, name):

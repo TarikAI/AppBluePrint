@@ -45,6 +45,7 @@ MANIFEST_EXT = (".json", ".toml", ".yaml", ".yml", ".gradle", ".kts", ".xml", ".
 MANIFEST_NAMES = ("Gemfile", "go.mod", "pubspec.yaml")
 JS_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")   # also the order extensions are tried in (6.4)
 UNCLOSED = "input ends inside an unclosed block"          # reading rule 2
+VCS = frozenset(safety.VCS_FOLDERS)
 LITERAL_MAX = 2048                                        # reading rule 7
 CALL_MAX = 4096        # how far into a call its methods= argument is looked for
 ALIAS_MAX = 1000       # tsconfig path aliases read per file
@@ -69,6 +70,7 @@ _STRING_STOP = {'"': re.compile(r"[\"\\\n]"), "'": re.compile(r"['\\\n]")}
 _TEMPLATE_STOP = re.compile(r"[`\\$]")
 _REGEX_STOP = re.compile(r"[/\\\n\[\]]")
 _BLOCK_EDGE = re.compile(r"/\*|\*/")
+_TESTED = re.compile(r"/[^/\n*][^/\n]{0,200}/[dgimsuvy]{0,8}\s{0,20}\.\s{0,20}(?:test|exec)\s{0,20}\(")
 _REGEX_WORDS = ("return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "else", "do", "instanceof",
                 "yield", "await")
 
@@ -92,13 +94,25 @@ _FAMILY_OF = {".py": "python", ".rb": "hash", ".ex": "hash", ".exs": "hash", ".t
 class _Code:
     """A text with its comments blanked (same length, same lines) and the places of its string literals."""
 
-    def __init__(self, text):
+    def __init__(self, text, check=None):
         self.text = text
         self.code = text
+        self.check = check or (lambda: None)     # Budget.check_time: raises Stop when the time is up
         self.starts, self.ends = array("q"), array("q")
         self.unclosed = False     # it ends inside a block comment or a string that may hold line breaks
         self._parts, self._last = [], 0
         self._lines = self._opens = self._closes = None
+
+    def ticks(self, items):
+        """items, with a look at the time limit every 256 of them: one file can hold a million matches."""
+        for n, item in enumerate(items):
+            if not n & 255:
+                self.check()
+            yield item
+
+    def matches(self, rx):
+        """safety.finditer over the code, inside the time limit."""
+        return self.ticks(safety.finditer(rx, self.code))
 
     def string(self, start, end):
         self.starts.append(start)
@@ -135,7 +149,7 @@ class _Code:
         """The offset of the parenthesis that closes the one at offset, or None. All pairs are found once."""
         if self._opens is None:
             self._opens, self._closes, stack, k = array("q"), array("q"), [], 0
-            for m in _PAREN.finditer(self.code):
+            for m in self.ticks(_PAREN.finditer(self.code)):
                 at = m.start()
                 while k < len(self.ends) and self.ends[k] <= at:
                     k += 1
@@ -186,21 +200,25 @@ def _block_end(text, start, nested):
     return None
 
 
-def _scan(text, family):
-    """The _Code of a text. family is a key of _FAMILIES, "js", or None (nothing is known: the text as it is)."""
-    out = _Code(text)
+def _scan(text, family, check=None):
+    """The _Code of a text. family is a key of _FAMILIES, "js", or None (nothing is known: the text as it is). check
+    looks at the time limit; it is called about every 64 KiB."""
+    out = _Code(text, check)
     if family is None:
         return out
     if family == "js":
         return _scan_js(out)
     hot, marks, block, triple, raw_back, rust, escapes, breaks = _FAMILIES[family]
-    pos, n, dead = 0, len(text), {}
+    pos, n, dead, looked = 0, len(text), {}, 0
     while True:
         m = hot.search(text, pos)
         if m is None:
             return out.done()
         i, c = m.start(), m.group()
         pos = i + 1
+        if i >= looked:
+            looked = i + safety.WINDOW
+            out.check()
         if c in "\"'`":
             if i < dead.get(c, 0):
                 continue
@@ -283,8 +301,10 @@ def _regex_here(text, i, before, carry):
         return True
     if c == ">":
         return text.startswith("=>", end - 2) and end - 2 >= before  # an arrow's body; another '>' ends a JSX tag
+    if c == ")":  # `if (x) /["']/.test(y)`: no division reads like that. Any other '/' after ')' is taken as one
+        return _TESTED.match(text, i) is not None
     if not c.isalpha():
-        return False  # ')', a digit, '<' of a closing JSX tag
+        return False  # a digit, '<' of a closing JSX tag
     k = end
     while k > before and end - k < 12 and _word(text[k - 1]):
         k -= 1
@@ -313,7 +333,7 @@ def _scan_js(out):
     """JavaScript and TypeScript: comments, strings, regular expressions, and templates whose ${...} parts are code. A
     template that never closes is read once more as code from after its back quote (a stray one in JSX text)."""
     text, n = out.text, len(out.text)
-    pos, last, dead, stack, first, templates = 0, 0, {}, [], None, True
+    pos, last, dead, stack, first, templates, looked = 0, 0, {}, [], None, True, 0
     carry = True  # whether a '/' at `last` opens a regular expression: not right after a string or a template
 
     def template(start, i):
@@ -342,6 +362,9 @@ def _scan_js(out):
         else:
             i, c = m.start(), m.group()
             end = pos = i + 1
+            if i >= looked:
+                looked = i + safety.WINDOW
+                out.check()
         if c == "{":
             stack[-1] += 1
             continue
@@ -419,6 +442,38 @@ def _literal(code, pos, quotes="\"'`"):
     if "\\" in value or "\n" in value or (c == "`" and "${" in value):
         return None
     return value, end + 1
+
+
+def _masked(text):
+    """(text with every secret written as letters of one kind, a function that writes <secret:NAME> in their place).
+    For a text that is changed before it is stored: the patterns of safety no longer know a key once a name is
+    lower-cased, or a route parameter in it is put in braces. The length and the lines stay; the letters have no case,
+    count as \\w and do not occur in the text. Of a private key only the BEGIN line is a pattern, so everything after it
+    goes when the name is written back."""
+    if not safety.scrub(text)[1]:
+        return text, lambda name: name
+    used, marks = set(text), []
+    letters = (chr(c) for c in range(0x4E00, 0x9FA6) if chr(c) not in used)
+    for name in safety.SECRET_PATTERNS:
+        parts, last, letter = [], 0, None
+        for start, end in safety._spans(name, text):
+            letter = letter or next(letters, chr(0x4E00))
+            end = safety._PEM_HEAD.match(text, start).end() if name == "private-key" else end
+            parts += [text[last:start], "\n".join(letter * len(x) for x in text[start:end].split("\n"))]
+            last = end
+        if letter:
+            text = "".join(parts) + text[last:]
+            marks.append((letter, name))
+
+    def back(name):
+        for letter, secret in marks:
+            head, found, _ = name.partition(letter)
+            if found and secret == "private-key":
+                name = f"{head}<secret:{secret}>"
+            elif found:
+                name = re.sub(letter + "+", f"<secret:{secret}>", name)
+        return name
+    return text, back
 
 
 def _py_literal(code, pos):
@@ -516,7 +571,7 @@ def js_imports(src):
     """[(offset, specifier, offset and end of its literal)] of a JavaScript or TypeScript text."""
     code, out = src.code, []
     clause_end = clause_text = 0  # one run of clause characters is measured once, however many words it holds
-    for at, m in safety.finditer(_JS_IMPORT, code):
+    for at, m in src.matches(_JS_IMPORT):
         word, end = m.group(1), at + len(m.group(1))
         before = code[max(0, at - 3):at]
         if src.in_string(at) or before.endswith("$") or (before.endswith(".") and before != "..."):
@@ -549,7 +604,7 @@ def js_imports(src):
 def py_imports(src):
     """[(offset, module as written, start and end of the statement's module part)] of a Python text."""
     code, out = src.code, []
-    for at, m in safety.finditer(_PY_IMPORT, code):
+    for at, m in src.matches(_PY_IMPORT):
         if src.in_string(at) or _before(code, at) not in ("", "\n", ";", ":"):
             continue
         if m.group(1) == "from":
@@ -566,6 +621,8 @@ def py_imports(src):
                 break
             if len(n.group()) <= LITERAL_MAX:
                 out.append((at, n.group(), pos, n.end()))
+            if not len(out) & 255:
+                src.check()
             pos = _INLINE.match(code, n.end()).end()
             if code.startswith("as", pos) and not _word(code[pos + 2:pos + 3] or " "):
                 alias = _NAMES.match(code, _INLINE.match(code, pos + 2).end())
@@ -577,7 +634,7 @@ def py_imports(src):
 
 
 def rust_imports(src):
-    return [(at, "mod " + m.group(1), at, at) for at, m in safety.finditer(_RUST_MOD, src.code)
+    return [(at, "mod " + m.group(1), at, at) for at, m in src.matches(_RUST_MOD)
             if not src.in_string(at)]
 
 
@@ -592,9 +649,11 @@ def go_imports(src):
         got = _literal(code, pos, "\"`")
         if got and got[0]:
             out.append((pos, got[0], pos, got[1]))
+            if not len(out) & 255:
+                src.check()
         return got[1] if got else None
 
-    for at, m in safety.finditer(_GO_IMPORT, code):
+    for at, m in src.matches(_GO_IMPORT):
         if src.in_string(at) or _before(code, at) not in ("", "\n", ";"):
             continue
         pos = _skip_space(code, at + 6)
@@ -641,7 +700,7 @@ def js_routes(src):
     """Express and Fastify: app.get("/x", ...), router.post(...). The receiver is app, server, fastify or a name that
     ends in "router", and a second argument follows (app.get("name") alone reads a setting)."""
     code, out = src.code, []
-    for at, m in safety.finditer(_JS_ROUTE, code):
+    for at, m in src.matches(_JS_ROUTE):
         pos = at + len(m.group())
         if m.group().endswith("<"):  # fastify's app.get<{ Params: P }>("/x", ...)
             close = code.find(">(", pos, pos + 512)
@@ -660,13 +719,14 @@ def js_routes(src):
 
 
 def _flask_methods(src, start, close):
-    """The methods= argument of a call: the names, [] when there is none, None when it is not a list of literals."""
+    """The methods= argument of a call: the names, [] when there is none, None when it is not a list of literals or the
+    call is too long to say."""
     code, pos = src.code, start
     limit = min(close, start + CALL_MAX)
     while True:
         pos = code.find("methods", pos, limit)
         if pos < 0:
-            return []
+            return [] if limit == close else None
         m = None if src.in_string(pos) or _word(code[pos - 1]) else _METHODS.match(code, pos)
         if m is None:
             pos += 7
@@ -683,6 +743,8 @@ def _flask_methods(src, start, close):
             if got is None or not got[0].isalpha():
                 return None
             names.append(got[0])
+            if not len(names) & 255:
+                src.check()
             pos = _skip_space(code, got[1])
             pos += code.startswith(",", pos)
 
@@ -697,7 +759,7 @@ def py_routes(src, rel):
         got = _py_literal(code, named.end() if named else pos)
         return got if got and code.startswith((",", ")"), _skip_space(code, got[1])) else None
 
-    for at, m in safety.finditer(_PY_ROUTE, code):
+    for at, m in src.matches(_PY_ROUTE):
         got = path_at(at + len(m.group()))
         if got is None or not (got[0] == "" or got[0].startswith("/")) or _before(code, at) not in ("", "\n") \
                 or src.in_string(at):
@@ -709,7 +771,7 @@ def py_routes(src, rel):
         names = _flask_methods(src, got[1], close) if close is not None else None
         out += [(at, name, got[0]) for name in (["GET"] if names == [] else names or ["ANY"])]
     if "django" in code or rel.rpartition("/")[2] == "urls.py":
-        for at, m in safety.finditer(_DJANGO_PATH, code):
+        for at, m in src.matches(_DJANGO_PATH):
             got = path_at(at + len(m.group()))
             if got and code.startswith(",", _skip_space(code, got[1])) and code[at - 1:at] != "." \
                     and not src.in_string(at):
@@ -720,7 +782,7 @@ def py_routes(src, rel):
 def rust_routes(src):
     """Axum: .route("/x", get(a).post(b)); ANY when the second argument names no method."""
     code, out = src.code, []
-    for at, m in safety.finditer(_AXUM_ROUTE, code):
+    for at, m in src.matches(_AXUM_ROUTE):
         got = _literal(code, _skip_space(code, at + len(m.group())), '"')
         if got is None or not (got[0] == "" or got[0].startswith("/")) or src.in_string(at):
             continue
@@ -742,7 +804,7 @@ def ruby_routes(src, rel):
     code, out = src.code, []
     if not (rel.endswith("config/routes.rb") or "config/routes/" in rel or "routes.draw" in code):
         return out
-    for at, m in safety.finditer(_RAILS_ROUTE, code):
+    for at, m in src.matches(_RAILS_ROUTE):
         pos = _skip_space(code, at + len(m.group()))
         pos = _skip_space(code, pos + 1) if code.startswith("(", pos) else pos
         got = _literal(code, pos, "\"'")
@@ -752,7 +814,7 @@ def ruby_routes(src, rel):
 
 
 def next_exports(src):
-    return [(at, m.group(1)) for at, m in safety.finditer(_NEXT_EXPORT, src.code) if not src.in_string(at)]
+    return [(at, m.group(1)) for at, m in src.matches(_NEXT_EXPORT) if not src.in_string(at)]
 
 
 # ------------------------------------------------------------------------------------------------ manifests
@@ -783,10 +845,10 @@ def python_frameworks(name, src):
     """The framework ids a requirements file or a pyproject.toml names, line by line."""
     found = set()
     if name.endswith(".txt"):
-        found = {_requirement(line.strip()) for line in src.text.split("\n")}
+        found = {_requirement(line.strip()) for line in src.ticks(src.text.split("\n"))}
         return [f for f in PY_FRAMEWORKS if f in found]
     section, key, at, k = "", "", 0, 0
-    for line in src.code.split("\n"):
+    for line in src.ticks(src.code.split("\n")):
         stripped = line.strip()
         m = _TOML_KEY.match(stripped)
         if stripped.startswith("["):
@@ -807,7 +869,7 @@ def python_frameworks(name, src):
 
 def cargo_frameworks(src):
     found, section = set(), ""
-    for line in src.code.split("\n"):
+    for line in src.ticks(src.code.split("\n")):
         stripped = line.strip()
         if stripped.startswith("["):
             section = stripped.strip("[] ")
@@ -826,7 +888,7 @@ def line_frameworks(name, src):
     if name.startswith("build.gradle"):
         return ["android"] if "com.android.application" in src.code else []
     found = set()
-    for line in src.text.split("\n"):
+    for line in src.ticks(src.text.split("\n")):
         line = line.strip()
         if name == "go.mod":
             m = _GO_REQUIRE.match(line)
@@ -869,9 +931,11 @@ _PRISMA_HEAD = re.compile(r"(?:model|view)\s+\w+\s*\{")
 
 def prisma_tables(src):
     """data.parse_prisma_tables, one model at a time and without blank lines, so it stays linear:
-    ({table: (info, line)}, True when the last model never closes)."""
+    ({table: (info, line)}, True when the last model never closes). info["written"] is the name before it was
+    lower-cased."""
     found, block, first = {}, [], 0
-    for number, line in enumerate(src.code.split("\n"), 1):
+    code, back = _masked(src.code)
+    for number, line in enumerate(src.ticks(code.split("\n")), 1):
         line = line.strip()
         if not block:
             if _PRISMA_HEAD.match(line):
@@ -879,17 +943,21 @@ def prisma_tables(src):
         elif line:
             block.append(line)
         if block and line.startswith("}"):
-            for name, info in data_scan.parse_prisma_tables("\n".join(block), "").items():
-                found[name] = (info, first)
+            body = "\n".join(block)
+            for name, info in data_scan.parse_prisma_tables(body, "").items():
+                named = data_scan._PRISMA_MAP.search(body)
+                model = back(info["model"])
+                found[back(name)] = (dict(info, model=model, written=back(named.group(1)) if named else model), first)
             block = []
     return found, bool(block)
 
 
 def sql_tables(src):
     """data.parse_sql_tables with the line of each table's last CREATE: {table: (info, line)}."""
+    code, back = _masked(src.code)
     lines = {data_scan.bare_name(m.group(2)): src.line_start(m.start())[0]
-             for m in data_scan._SQL_CREATE.finditer(src.code)}
-    return {name: (info, lines.get(name)) for name, info in data_scan.parse_sql_tables(src.code, "").items() if name}
+             for m in src.ticks(data_scan._SQL_CREATE.finditer(code))}
+    return {back(name): (info, lines.get(name)) for name, info in data_scan.parse_sql_tables(code, "").items() if name}
 
 
 # ------------------------------------------------------------------------------------------------ the lane
@@ -955,6 +1023,10 @@ class _Study:
             if names == []:
                 em.note(GIT_EMPTY)
         for rel in names or target.files():
+            em.budget.check_time()
+            if set(rel.split("/")) & VCS:       # target.files leaves them out already, git may list them (6.1)
+                em.note(safety.VCS_NOTE)
+                continue
             if self.kept is not None and not self.kept(rel):
                 continue
             language = keys.language_of(rel)
@@ -1111,7 +1183,7 @@ class _File:
         self.limits = [safety.UTF8_NOTE] if replaced else []
         family = "js" if self.suffix in JS_EXT else "c" if name.startswith("build.gradle") \
             else _FAMILY_OF.get(self.suffix)
-        self.src = _scan(text, family)
+        self.src = _scan(text, family, study.em.budget.check_time)
         if self.src.unclosed:
             self.cut_short()
         self.is_code = self.suffix in data_scan.SCAN_EXT
@@ -1127,6 +1199,7 @@ class _File:
         if (kind, key) in self.seen:
             return
         self.seen.add((kind, key))
+        self.em.budget.check_time()
         extra = {}
         if line is not None:
             at = self.line_offset(line)
@@ -1134,10 +1207,37 @@ class _File:
             number, start = self.src.line_start(at)
             col = start if at - start < 100 else at
             extra = {"line": number, "col": col}
-            if self.study.local(self.text[col:col + 1024].split("\n")[0], "excerpts of lines that"):
+            excerpt, more = self.excerpt(col)
+            what = "excerpts of lines that"
+            if self.study.local(excerpt, what) or self.study.local(more, what):
                 extra = {"line": number, "excerpt": ""}
         self.em.emit(kind, key, claim, path=self.rel, digest=self.digest, data=data, limitations=self.limits,
                      coverage="partial" if self.limits else "complete", **extra)
+
+    def excerpt(self, col):
+        """(the excerpt the emitter will store for col, the same text up to about 1,024 characters): secrets are
+        replaced in both, so a long one does not hide what stands behind it. The second shows what an excerpt cut in
+        the middle of a path was cut from."""
+        prepared = self.em._texts[self.rel]
+        excerpt = prepared.at(col)
+        end = self.text.find("\n", col)
+        end = len(self.text) if end < 0 else end
+        if end - col < safety.LIMITS["excerpt"] or excerpt == safety.PLACEHOLDER:
+            return excerpt, excerpt
+        parts, pos, room, spans = [], col, 1024, prepared._secret_spans()
+        k = max(0, bisect_right(prepared._secret_starts, col) - 1)
+        while pos < end and room > 0:
+            while k < len(spans) and spans[k][1] <= pos:
+                k += 1
+            start, stop, name = spans[k] if k < len(spans) and spans[k][0] < end else (end, end, "")
+            if start > pos:
+                parts.append(self.text[pos:min(start, pos + room)])
+                room -= start - pos
+            if name and room > 0:
+                parts.append(f"<secret:{name}>")
+                room -= len(name) + 9
+            pos = stop
+        return excerpt, "".join(parts)
 
     def line_offset(self, number):
         self.src.line_start(0)
@@ -1221,6 +1321,7 @@ class _File:
                 named.append(("scripts.start", token.strip("\"'")))
                 break
         for via, path in named:
+            study.em.budget.check_time()
             for found in study.resolve_js(folder, path) or [_join(folder, path) or path]:
                 study.entries.setdefault(found, via)
         return [NPM_FRAMEWORKS[n] for n in NPM_FRAMEWORKS if n in names]
@@ -1251,7 +1352,11 @@ class _File:
             self.cut_short()
         for name in sorted(tables):
             info, line = tables[name]
-            if self.study.local(name, "table names"):
+            self.em.budget.check_time()
+            if max(len(name), len(info.get("model") or "")) > LITERAL_MAX:  # reading rule 7; every use is a regex
+                self.em.note(f"{self.rel}: table names longer than {LITERAL_MAX} characters were left out")
+                continue
+            if self.study.local(name, "table names") or self.study.local(info.get("written") or "", "table names"):
                 continue
             models = self.study.tables.setdefault(name, [])
             if info.get("model") and info["model"] not in models:
@@ -1283,8 +1388,10 @@ class _File:
         return [(start, end) for _, _, start, end in found]
 
     def route(self, method, path, at=None):
-        key = keys.route_key(method, path)
-        if self.study.local(path, "route paths"):
+        masked, back = _masked(path)
+        key = back(keys.route_key(safety.final(method), masked))
+        # the key too: a route group or a double slash inside a path is gone in it
+        if self.study.local(path, "route paths") or self.study.local(key.partition(" ")[2], "route paths"):
             return
         self.study.routes.setdefault(self.rel, set()).add(key)
         self.emit("source.route", key, f"{self.shown} declares the route {key}.", {}, at=at)
@@ -1330,7 +1437,7 @@ class _File:
                          ".go": (_GO_MAIN, "go-main", "has the Go function main")}.get(self.suffix, (None, None, None))
         if rx is None:
             return
-        at = next((at for at, _ in safety.finditer(rx, self.src.code) if not self.src.in_string(at)), None)
+        at = next((at for at, _ in self.src.matches(rx) if not self.src.in_string(at)), None)
         if at is not None:
             self.emit("source.entry", self.shown, f"{self.shown} {text}.", {"via": via}, at=at)
 
@@ -1338,7 +1445,7 @@ class _File:
         code = self.src.code
         if "env" not in code and "ENV" not in code:
             return
-        found = sorted((at, m.group(1)) for rx in data_scan._ENV_USE for at, m in safety.finditer(rx, code))
+        found = sorted((at, m.group(1)) for rx in data_scan._ENV_USE for at, m in self.src.matches(rx))
         for at, name in found:
             self.emit("source.env", name, f"{self.shown} reads the environment variable {name}.", {}, at=at)
 
@@ -1353,10 +1460,11 @@ class _File:
                 parts += [code[last:start], " " * (end - start)]
                 last = end
         code = "".join(parts) + code[last:]
-        words = {m.group() for _, m in safety.finditer(_WORDS, code)}
+        words = {m.group() for _, m in self.src.ticks(safety.finditer(_WORDS, code))}
         lower = {w.lower() for w in words}
         folded = None
         for table in sorted(self.study.tables):
+            self.em.budget.check_time()
             models = [m for m in self.study.tables[table] if m[:1].lower() + m[1:] in words]
             named = table in lower
             if not named and not _WORDS.fullmatch(table):  # @@map("odd name")
@@ -1367,7 +1475,6 @@ class _File:
                 if access:
                     self.emit("source.table", table, f"{self.shown} {access}s the table {table}." if access == "read"
                               else f"{self.shown} writes the table {table}.", {"access": access})
-                self.em.budget.check_time()
 
 
 _PY_MAIN = re.compile(r"\bif\s*(?:\(\s*)?__name__\s*==\s*[\"']__main__[\"']")
