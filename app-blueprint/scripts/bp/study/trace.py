@@ -51,7 +51,8 @@ def trace(root, seed, sid, depth=3):
     seed = safety.clean_text(seed).strip() if isinstance(seed, str) else ""
     if not seed or len(seed) > SEED_LEN or evidence._CONTROL.search(seed):
         raise _usage(f"the seed must be one line of 1 to {SEED_LEN} characters: a route, a path, a symbol or a text")
-    if evidence.machine_path(root, seed):
+    # a whole path too: evidence.machine_path reads a sentence, and takes a path only up to a space
+    if evidence.machine_path(root, seed) or (evidence._local_token(seed) and os.path.lexists(seed)):
         raise _usage("the seed names a path on this machine; give a path relative to the studied folder")
     study = evidence.load_study(root, sid)
     graph = _Graph(root, sid)

@@ -17,6 +17,7 @@ resolved the moment it is seen. run() never catches Stop: the work after a limit
 and hands over the graph of the files read, with a study note that says how many were not.
 """
 import json
+import os
 import re
 import xml.etree.ElementTree as ET
 from array import array
@@ -913,6 +914,12 @@ def _ignore_filter(root):
     return kept
 
 
+def _whole_path(text):
+    """True when the whole text is an absolute path that exists here. evidence.machine_path reads a sentence, so it
+    takes a path only up to a space; its rules about what may be looked up (never another host) hold here too."""
+    return evidence._local_token(text) and os.path.lexists(text)
+
+
 class _Study:
     """One run of the lane."""
 
@@ -935,6 +942,8 @@ class _Study:
         self.imports, self.unresolved, self.routes, self.tests = {}, {}, {}, []
         self.left_out = {}                  # what -> how many texts named a path on this machine
         self._local = {}
+        # the studied folder itself, which evidence.machine_path does not know when it lies outside the project
+        self.here = [str(target.path)] if evidence._deep_enough(target.path) else []
 
     # ---- listing
 
@@ -996,13 +1005,14 @@ class _Study:
     # ---- what files share
 
     def local(self, text, what):
-        """True for a text that names a place on this machine (evidence.machine_path): it is not stored, and counted
-        under what."""
+        """True for a text that names a place on this machine (evidence.machine_path, the studied folder, or a whole
+        path that exists here): it is not stored, and counted under what."""
         if "/" not in text and "\\" not in text:
             return False
         if text not in self._local:
             self.em.budget.check_time()     # the check asks the file system: about half a millisecond each
-            self._local[text] = evidence.machine_path(self.root, text)
+            self._local[text] = evidence.machine_path(self.root, text) or _whole_path(text) \
+                or evidence._known_folder_hit(text, self.here)
         if self._local[text]:
             self.left_out[what] = self.left_out.get(what, 0) + 1
         return self._local[text]

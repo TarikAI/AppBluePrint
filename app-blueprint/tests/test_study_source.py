@@ -707,6 +707,13 @@ class LeakTest(Base):
         self.assertFalse([m for m in machine if m in stored])
         self.assertTrue([m for m in machine if m in json.dumps({"x": here})])  # positive control
 
+    @unittest.skipIf(os.name == "nt", "an absolute path without a drive is a POSIX thing")
+    def test_a_path_with_a_space_is_a_path(self):
+        other = self.put("b.js", "", self.tmp / "an other").as_posix()
+        self.lane({"a.js": f"import '{other}'; import '{other}.no'"})
+        self.assertEqual(self.graph["unresolved"], {"a.js": [other + ".no"]})  # nothing there: some other machine's path
+        self.fails("usage", self.trace, other)
+
     def test_nothing_of_the_machine_or_a_secret_is_stored(self):
         for name in ("a repo", "ünï code"):
             repo = self.tmp / name
