@@ -1474,7 +1474,7 @@ class LiteralPathspecTest(TempProject):
 # ------------------------------------------------------------------------------------------------ review round 2
 
 def _r2_patterns():
-    cmd = safety
+    cmd = evidence
     return {
         safety._PEM_HEAD.pattern: ("search", "-----BEGIN ", "A", "PRIVATE KEY-----"),
         safety._PEM_END.pattern: ("search", "-----END ", "A", "PRIVATE KEY-----"),
@@ -1495,7 +1495,7 @@ SECRET_CASES["private-key"] += [("-----BEGIN PGP PRIVATE KEY BLOCK-----", "A", "
 
 class MachinePatternTest(unittest.TestCase):
     def test_the_machine_path_pattern_is_linear(self):
-        cmd = safety
+        cmd = evidence
         root = Path(tempfile.gettempdir()) / "probe" / "proj"
         for prefix, filler, term in (("C:", "a", "!"), ("//", "a", " "), ("/home", "a", "/"), ("/a/", "b/", "c"),
                                      ("/users/", "x/", "y"), ("x:", "a", BS), (BS, BS, "a"), (BS * 2, "a", BS),

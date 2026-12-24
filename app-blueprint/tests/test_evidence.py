@@ -1121,7 +1121,7 @@ class MachinePathRound3Test(TempProject):
 
     def setUp(self):
         super().setUp()
-        self.cmd = cmd = safety
+        self.cmd = cmd = evidence
         self.home = self.tmp / "home" / "fakeuser"
         self.temp = self.tmp / "osTemp" / "Local"
         for d in (self.home, self.temp):
@@ -1566,9 +1566,9 @@ class PathRound4Test(TempProject):
         with mock.patch.object(os.path, "lexists", lambda p: p == "/srv/data.txt"):
             for text in ("(/srv/data.txt)", "[/srv/data.txt]", "path=/srv/data.txt", "'/srv/data.txt'", '"/srv/data.txt"',
                          "`/srv/data.txt`", "file:///srv/data.txt", "FILE:///srv/data.txt.", "see(/srv/data.txt), x"):
-                self.assertTrue(safety._existing_absolute(text), text)
+                self.assertTrue(evidence._existing_absolute(text), text)
             for text in ("(/srv/other)", "https://h/srv/data.txt", "https://h/?q=x", "a/srv/data.txt", "GET /srv/{id}"):
-                self.assertFalse(safety._existing_absolute(text), text)
+                self.assertFalse(evidence._existing_absolute(text), text)
 
     def test_item_5_never_reaches_another_host(self):
         def boom(p):
@@ -1581,8 +1581,8 @@ class PathRound4Test(TempProject):
         with mock.patch.object(os.path, "lexists", boom), mock.patch.object(os, "lstat", boom), \
                 mock.patch.object(os, "stat", boom):
             for token in tokens:
-                self.assertFalse(safety._existing_absolute(token), token)
-                self.assertFalse(safety._existing_absolute(f"see {token} now"), token)
+                self.assertFalse(evidence._existing_absolute(token), token)
+                self.assertFalse(evidence._existing_absolute(f"see {token} now"), token)
 
     def test_item_4_is_a_folder_of_this_user_not_a_route(self):
         for login in ("me", "admin", "bob"):
@@ -1590,14 +1590,14 @@ class PathRound4Test(TempProject):
                        USERS_SEG + "/" + login, HOME_SEG + "/" + login, HOME_SEG + "/" + login + " x",
                        HOME_SEG + "/" + login + "/", HOME_SEG + "/" + login + "/ x",
                        "/my" + HOME_SEG[1:] + "/" + login + "/x", HOME_SEG + "/" + login + "2/x"):
-                self.assertFalse(safety._login_hit(ok, login), (login, ok))
+                self.assertFalse(evidence._login_hit(ok, login), (login, ok))
         for login in ("admin", "bob"):
             for bad in (HOME_SEG + "/" + login + "/x", "C:" + USERS_SEG + "/" + login + "/x", f"({HOME_SEG}/{login}/x)",
                         "..{0}..{0}Users{0}{1}{0}x".format(BS, login), "Users{0}{1}{0}x".format(BS * 2, login)):
-                self.assertTrue(safety._login_hit(bad, login), (login, bad))
-        self.assertFalse(safety._login_hit(HOME_SEG + "/me/x", "me"))  # a login name of two characters
-        self.assertFalse(safety._login_hit(HOME_SEG + "//x", None))
-        self.assertEqual(safety._login_hit(HOME_SEG + "/BOB/x", "bob"), os.name == "nt")
+                self.assertTrue(evidence._login_hit(bad, login), (login, bad))
+        self.assertFalse(evidence._login_hit(HOME_SEG + "/me/x", "me"))  # a login name of two characters
+        self.assertFalse(evidence._login_hit(HOME_SEG + "//x", None))
+        self.assertEqual(evidence._login_hit(HOME_SEG + "/BOB/x", "bob"), os.name == "nt")
 
     def test_the_authorization_statement_is_checked(self):
         self.put("src/a.js", "a\n")

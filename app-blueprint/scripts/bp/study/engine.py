@@ -304,7 +304,7 @@ class Emitter:
 def check_statement(root, authorization):
     """Refuse an --authorization statement that names a place on this machine (usage, 64): it is stored in study.json
     and shown in the map (R4-m4). The commands call it for every subcommand that takes a statement."""
-    if isinstance(authorization, str) and safety.machine_path(root, authorization):
+    if isinstance(authorization, str) and evidence.machine_path(root, authorization):
         raise BlueprintError("usage", "the --authorization statement holds a path on this machine; nothing was stored. "
                              "State the permission in words", code=64, next=f"{core.AGAIN} with the permission in words")
 

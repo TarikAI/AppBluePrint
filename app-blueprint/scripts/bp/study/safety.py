@@ -6,7 +6,7 @@ characters of any target text, and never store a credential-like value (not even
 Imports the standard library and nothing of bp (contract 1.2: core only; it needs none of it). Public names:
 LIMITS, SKIP_REASONS, STOP_REASONS, Skip, Stop, Budget, scan_windows, finditer, SafeZip, walk, scrub,
 SECRET_PATTERNS, excerpt, one_line, clean_text, decode_text, read_file, is_link, PARSE_ERRORS, UTF8_NOTE, deeper_note,
-MISSING, ZIP_MAGIC, ZIP_SUFFIXES, machine_path (is a place on this machine named in typed text?).
+MISSING, ZIP_MAGIC, ZIP_SUFFIXES.
 """
 import bisect
 import io
@@ -22,7 +22,6 @@ import xml.etree.ElementTree
 import xml.parsers.expat
 import zipfile
 import zlib
-from pathlib import Path
 
 MIB = 1024 * 1024
 
@@ -801,145 +800,3 @@ def walk(root, budget, skip=None, prune=(), note=None):
     yield from sorted(found)
     if stop is not None:
         raise stop
-
-
-# ------------------------------------------------------------------------------------------------ paths on this machine in typed text
-
-def _short_name(path):
-    """The 8.3 short form of an existing path on Windows (what some programs and CI runners type), else None."""
-    if os.name != "nt":
-        return None
-    try:
-        import ctypes
-        buf = ctypes.create_unicode_buffer(32768)
-        n = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, 32768)
-        return buf.value if 0 < n < 32768 else None
-    except (OSError, AttributeError, ValueError):
-        return None
-
-
-def _spellings(path):
-    """Every way a folder can be typed: as given, absolute, resolved (long names), its 8.3 short form, each with
-    either separator and without a trailing separator. Very short forms (a drive, '/') are left out."""
-    forms = set()
-    for form in (str(path), os.path.abspath(str(path)), os.path.realpath(str(path)), _short_name(path)):
-        if form:
-            for f in (form, form.replace("\\", "/"), form.replace("/", "\\")):
-                f = f.rstrip("\\/")
-                if len(f) > 3:
-                    forms.add(f)
-    return forms
-
-
-_DRIVE_PATH = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]")       # 1. a Windows drive path, C:\ or C:/
-_UNC_PATH = re.compile(r"\\\\(?:[?.]\\|[A-Za-z0-9_.$-]{1,255}\\[A-Za-z0-9_.$-])")   # 2. \\host\share, \\?\, \\.\
-_TOKEN_SPLIT = re.compile(r"(?i:file://)|[\s\"'`(\[=]+")   # what a path in a sentence can follow
-_TOKEN_TRIM = ".,;:!?)]}>"
-_ENDS = re.compile(r"(?=[\s\"'`,;:!?)\]}>]|$|\.(?:\s|$))")   # where a path written in a sentence can end
-_MAX_PROBES = 50
-_NETWORK_FOLDERS = ("net", "Network", "afs")   # looking inside them can contact another host
-_LOGIN_MIN = 3
-
-
-def _login_name():
-    """The current user's login name, or None (monkeypatched by the tests)."""
-    import getpass
-    try:
-        return getpass.getuser() or None
-    except Exception:  # noqa: BLE001 - no login name to look for
-        return None
-
-
-def _deep_enough(folder):
-    """True when a folder lies at least two segments below the filesystem root (/workspace/proj; not /app or
-    /tmp)."""
-    return len(Path(os.path.abspath(folder)).parts) >= 3
-
-
-def _known_folders(root):
-    """The folders of this machine that typed text must not name: the project root, the home folder and the temp
-    folder, each only when it lies at least two segments below the filesystem root (/workspace/proj; not /app,
-    /tmp, /root)."""
-    import tempfile
-    out = []
-    for folder in (str(root), os.path.expanduser("~"), tempfile.gettempdir(), os.environ.get("TEMP"),
-                   os.environ.get("TMP")):
-        if folder and os.path.isabs(folder) and _deep_enough(folder) and folder not in out:
-            out.append(folder)
-    return out
-
-
-def _known_folder_hit(text, folders):
-    """Item 3: a known folder in any spelling (either separator, any case on Windows, 8.3 short and long forms) as a
-    whole-path prefix: not after a letter, digit, dot, '_', '~', '/', '\\' or '-' (a file:// URL is such a path too), and
-    followed by a separator, the end of the text, whitespace, a quote or closing punctuation."""
-    norm = str(text).replace("\\", "/")
-    if os.name == "nt":
-        norm = norm.lower()
-    for folder in folders:
-        for form in _spellings(folder):
-            form = form.replace("\\", "/")
-            form = form.lower() if os.name == "nt" else form
-            i = norm.find(form)
-            while i >= 0:
-                before = norm[i - 1] if i else " "
-                j = i + len(form)
-                starts = not (before.isalnum() or before in "._~/-") or norm[max(0, i - 7):i].lower() == "file://"
-                if starts and (norm[j:j + 1] == "/" or _ENDS.match(norm, j)):
-                    return True
-                i = norm.find(form, i + 1)
-    return False
-
-
-def _login_hit(text, login):
-    """Item 4: the login name (three characters or more) as the segment after a segment that is exactly Users or
-    exactly home, with at least one more segment after it: a folder of this user, not a route such as /users/me. The
-    login name is compared in any case on Windows, exactly elsewhere."""
-    if not login or len(login) < _LOGIN_MIN:
-        return False
-    name = f"(?i:{re.escape(login)})" if os.name == "nt" else re.escape(login)
-    return re.search(r"(?<![\w.~-])(?:Users|home)[\\/]{1,4}" + name + r"[\\/]{1,4}[^\s\"'`\\/]", str(text)) is not None
-
-
-def _local_token(token):
-    """True when a token may be looked up in the file system: it starts with one '/', has two segments or more, and
-    nothing in it can lead to another host. A backslash, a leading '//', anything Windows reads as a drive, UNC or
-    device path, and the network folders (/net, /Network, /afs) are never looked up."""
-    parts = [p for p in token.split("/") if p]
-    if not token.startswith("/") or token.startswith("//") or "\\" in token or len(parts) < 2:
-        return False
-    if parts[0] in _NETWORK_FOLDERS or os.path.splitdrive(token)[0] or os.path.splitdrive(os.path.normpath(token))[0]:
-        return False
-    return os.name != "nt" or not any(c in token for c in '<>:"|?*')  # no file name there holds one of these
-
-
-def _existing_absolute(text):
-    """Item 5: a token that looks like an absolute POSIX path (starts with '/', two segments or more) and exists on
-    this machine (os.path.lexists: never read, and never another host, see _local_token). A token starts after
-    whitespace, a quote, '(', '[', '=' or file://. At most the first 50 such tokens are looked at."""
-    probes = 0
-    for token in _TOKEN_SPLIT.split(str(text)):
-        token = token.rstrip(_TOKEN_TRIM)
-        if not _local_token(token):
-            continue
-        probes += 1
-        if probes > _MAX_PROBES:
-            return False
-        try:
-            if os.path.lexists(token):
-                return True
-        except (OSError, ValueError):
-            continue
-    return False
-
-
-def machine_path(root, text):
-    """True when typed text names a place on THIS machine (the R3 rule): 1. a Windows drive path; 2. a backslash UNC
-    or device path (\\\\host\\share, \\\\?\\, \\\\.\\); 3. this machine's project root, home folder or temp folder in
-    any spelling as a whole-path prefix, when it lies at least two segments below the filesystem root; 4. a folder
-    of this user: the login name after a Users or home segment, with more after it; 5. an absolute POSIX path of two segments or more that exists here.
-    Routes and URL paths (/api/users, /media/upload, //cdn.example.com/x.js), ~/.cache, $HOME, %USERPROFILE%, regex text
-    such as \\\\d+, //TODO and relative paths are not machine paths."""
-    s = str(text)
-    return bool(_DRIVE_PATH.search(s) or _UNC_PATH.search(s) or _known_folder_hit(s, _known_folders(root))
-                or _login_hit(s, _login_name()) or _existing_absolute(s))
