@@ -237,6 +237,9 @@ class RateLimitTest(Sandbox):
                 self.store.mkdir()
                 (self.store / signals.STAMP_FILE).write_text(json.dumps({key: bad}), encoding="utf-8")
                 self.assertIsNotNone(signals.record(self.root, "guard", "guard-wrong-owner"))
+                repaired = signals._parse_at(self.stamp()[key])  # already repaired, before its own code is recorded
+                self.assertIsNotNone(repaired)
+                self.assertLessEqual(repaired, time.time() + 5)
                 self.assertIsNone(signals.record(self.root, "guard", "guard-unplanned"))
                 self.assertEqual([list(r["codes"]) for r in self.lines()], [["guard-wrong-owner"]])
                 healed = signals._parse_at(self.stamp()[key])

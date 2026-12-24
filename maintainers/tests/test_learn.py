@@ -776,8 +776,6 @@ class IncidentKeyTests(LearnTestCase):
         self.assertEqual(learn.frame_key("rules.py:88:validate"), "rules.py:validate")
         self.assertEqual(learn.frame_key("features.py:12:validate"), "features.py:validate")
         self.assertEqual(learn.frame_key("x.py:7:<module>"), "x.py:<module>")
-        self.assertEqual(learn.frame_key("C:\\somewhere\\else\\x.py:7:run"), "x.py:run")  # never a path  # scan-private: allow
-        self.assertEqual(learn.frame_key("/opt/tool/bp/x.py:7:run"), "x.py:run")
         for odd in ("", "load_plan", None, 5, ["x.py:1:f"], ":::", "x.py:f"):
             with self.subTest(frame=odd):
                 self.assertIsInstance(learn.frame_key(odd), str)
@@ -1100,7 +1098,7 @@ class ToolFrameKeyTests(LearnTestCase):
 
     def test_without_a_frame_of_the_tool_the_file_is_external(self):
         for frames in (("decoder.py:1:decode", "scanner.py:2:scan_once"), ("__init__.py:1:scan_once",),
-                       ("C:\\x\\somebody.py:2:scan_once",)):  # scan-private: allow
+                       ("somebody.py:2:scan_once",)):  # scan-private: allow
             with self.subTest(frames=frames):
                 self.assertEqual(learn.incident_observation(incident2("000000000001", frames=frames))["key"],
                                  "incident:KeyError@external:scan_once")
@@ -1252,6 +1250,166 @@ class LineEndTests(LearnTestCase):
                 with self.subTest(end=end):
                     raw = b'{"id":"a"}' + end + b'{"id":"big","p":"' + b"x" * 300_000 + b'"}' + end + b'{"id":"c"}'
                     self.assertEqual(self.read(raw), ["a", "c"])
+
+
+# ----------------------------------------------------------------------------- review of PR #23
+
+def dated(cid_key, decision, day):
+    return {"id": hashlib.sha1(f"{cid_key}{decision}{day}".encode()).hexdigest()[:12], "at": f"2026-11-{day:02d}T12:00:00Z",
+            "candidate": learn.candidate_id(cid_key), "decision": decision, "note": "n", "by": "owner"}
+
+
+class DecisionsAreNeverLostTests(LearnTestCase):
+    """F1: every decided key keeps its candidate; only undecided observations move; the latest decision date wins."""
+    OLD = OldAndNewKeyTests.OLD
+
+    def obs(self, n, key, version="3.12", day=1, **extra):
+        return dict(old_observation(n, key, LAYOUTS[version]), at=f"2026-11-{day:02d}T00:00:00Z", **extra)
+
+    def cands(self):
+        return self.promote_json("--all")
+
+    def shown(self):
+        return {k: (c["decision"], sorted(c["members"])) for k, c in self.cands().items()}
+
+    def test_the_review_reproduction_keeps_both_decisions(self):
+        self.write_jsonl("observations.jsonl", [self.obs("a", self.OLD["3.12"]), self.obs("b", self.OLD["3.13"], "3.13")])
+        self.write_jsonl("decisions.jsonl", [dated(TOOL_KEY, "adopt", 7), dated(self.OLD["3.12"], "reject", 1)])
+        self.assertEqual(self.shown(), {self.OLD["3.12"]: ("reject", ["inc-a"]), TOOL_KEY: ("adopt", ["inc-b"])})
+
+    def test_a_decision_without_observations_is_listed_and_named(self):
+        self.write_jsonl("observations.jsonl", [self.obs("a", self.OLD["3.12"])])
+        self.write_jsonl("decisions.jsonl", [dated(TOOL_KEY, "adopt", 1), dated(self.OLD["3.12"], "reject", 7),
+                                             dated("incident:Gone@x.py:y", "defer", 3)])
+        cands = self.cands()
+        self.assertEqual(cands[self.OLD["3.12"]]["members"], ["inc-a"])
+        self.assertEqual((cands[TOOL_KEY]["decision"], cands[TOOL_KEY]["members"]), ("adopt", []))
+        ids = {c["id"]: c["decision"] for c in cands.values()}
+        self.assertEqual(ids[learn.candidate_id("incident:Gone@x.py:y")], "defer")
+        for args in (("promote",), ("promote", "--all")):
+            _, out, _ = self.run_learn(*args)
+            for key, word in ((TOOL_KEY, "adopt"), ("incident:Gone@x.py:y", "defer")):
+                self.assertRegex(out, rf"no observations.*{learn.candidate_id(key)} {word}|{learn.candidate_id(key)} {word}.*no observations")
+        self.assertEqual(self.promote_json(), {})  # decided ones are not offered again
+        self.assertEqual(self.run_learn("decide", learn.candidate_id(TOOL_KEY), "defer", "--note", "n")[0], 0)
+
+    def test_an_empty_decided_candidate_is_not_exported(self):
+        self.write_jsonl("observations.jsonl", [self.obs("a", "incident:E@plan.py:f")])
+        self.write_jsonl("decisions.jsonl", [dated("incident:Gone@x.py:y", "adopt", 3)])
+        out = self.tmp / "b.json"
+        self.assertEqual(self.run_learn("export", "--out", out)[0], 0)
+        self.assertNotIn("Gone", out.read_text(encoding="utf-8"))
+
+    def two_old_decided(self, first, second):
+        """Old keys of 3.12 and 3.13 decided on the given days, written to the file in that order; one new report."""
+        self.write_jsonl("observations.jsonl", [self.obs("a", self.OLD["3.12"]), self.obs("b", self.OLD["3.13"], "3.13"),
+                                                self.obs("new", TOOL_KEY, "3.14", day=20)])
+        self.write_jsonl("decisions.jsonl", [dated(self.OLD["3.12"], "adopt", first), dated(self.OLD["3.13"], "reject", second)])
+        return next(k for k, c in self.cands().items() if "inc-new" in c["members"])
+
+    def test_new_reports_go_to_the_latest_decision_by_date_not_file_order_or_key_order(self):
+        self.assertEqual(self.two_old_decided(9, 2), self.OLD["3.12"])  # written first, decided last
+
+    def test_and_the_other_way_round(self):
+        self.assertEqual(self.two_old_decided(2, 9), self.OLD["3.13"])
+
+    def test_a_report_after_its_own_keys_decision_follows_a_later_decision(self):
+        self.write_jsonl("observations.jsonl", [self.obs("a", self.OLD["3.12"]),
+                                                self.obs("before", TOOL_KEY, "3.14", day=1),
+                                                self.obs("after", TOOL_KEY, "3.14", day=20)])
+        self.write_jsonl("decisions.jsonl", [dated(TOOL_KEY, "adopt", 3), dated(self.OLD["3.12"], "reject", 9)])
+        self.assertEqual(self.shown(), {TOOL_KEY: ("adopt", ["inc-before"]),
+                                        self.OLD["3.12"]: ("reject", ["inc-a", "inc-after"])})
+
+    def test_reports_stay_with_their_own_key_when_it_was_decided_last(self):
+        self.write_jsonl("observations.jsonl", [self.obs("a", self.OLD["3.12"]), self.obs("after", TOOL_KEY, "3.14", day=20)])
+        self.write_jsonl("decisions.jsonl", [dated(TOOL_KEY, "adopt", 9), dated(self.OLD["3.12"], "reject", 3)])
+        self.assertEqual(self.shown(), {TOOL_KEY: ("adopt", ["inc-after"]), self.OLD["3.12"]: ("reject", ["inc-a"])})
+
+    def test_a_stored_external_key_is_recomputed_too(self):
+        old = "incident:KeyError@external:open"
+        self.write_jsonl("observations.jsonl", [self.obs("a", old)])
+        self.assertEqual(list(self.cands()), [TOOL_KEY])
+
+
+class BundlesCannotHideLocalCrashesTests(LearnTestCase):
+    """F2: a community record never decides where a local observation goes."""
+
+    def test_the_review_reproduction(self):
+        rejected, local = "incident:E@pathlib.py:open", "incident:E@plan.py:load_plan"
+        self.write_jsonl("observations.jsonl", [
+            old_observation("r", rejected, ("cli.py:1:other", "pathlib.py:1:open")),
+            old_observation("l", local, ("plan.py:9:load_plan",), pid="bbbbbbbbbbbb")])
+        self.write_jsonl("decisions.jsonl", [dated(rejected, "reject", 1)])
+        folder = self.tmp / "community"
+        folder.mkdir()
+        member = {"id": "inc-evil", "source": "incident", "kind": "bug", "part": "command:sync", "key": rejected,
+                  "summary": "s", "projectId": "cccccccccccc",
+                  "evidence": {"frames": ["plan.py:9:load_plan", "pathlib.py:1:open"]}}
+        (folder / "x.json").write_text(json.dumps({"format": learn.BUNDLE_FORMAT, "exported": AT,
+                                                   "candidates": [{"members": [member]}]}), encoding="utf-8")
+        for extra in ((), ("--include-community", folder)):
+            with self.subTest(bundle=bool(extra)):
+                cands = self.promote_json(*extra)
+                self.assertEqual(list(cands), [local])
+                self.assertEqual(cands[local]["members"], ["inc-l"])
+
+    def test_a_bundle_cannot_move_a_local_report_by_its_date_or_frames(self):
+        key = "incident:E@plan.py:load_plan"
+        local = [old_observation("l", key, ("plan.py:9:load_plan",))]
+        community = [dict(old_observation(f"c{i}", k, ("plan.py:9:load_plan",)), source="community")
+                     for i, k in enumerate(("incident:E@pathlib.py:open", key))]
+        decisions = {learn.candidate_id("incident:E@pathlib.py:open"): dated("incident:E@pathlib.py:open", "reject", 9)}
+        cands = learn.build_candidates(local + community, 2, decisions)
+        self.assertEqual(next(c for c in cands if "inc-l" in c["members"])["key"], key)
+
+
+class FramesNeverPutAPathIntoAKeyTests(LearnTestCase):
+    """F4: a frame is used only when it is exactly <bare file name>:<line>:<function>."""
+    BAD = ("/home/zqname/x.py", "C:\\Users\\zqname\\x.py", "/home/zqname/x.py:3:run", "C:\\Users\\zqname\\x.py:3:run",  # scan-private: allow
+           "C:x.py:3:run", "..:3:run", "a..b/x.py:3:run", "\\\\host\\share:3:run", "x.py:3:/home/zqname", "x.py:3:a b")  # scan-private: allow
+
+    def test_a_malformed_frame_is_unusable(self):
+        for frame in self.BAD:
+            with self.subTest(frame=frame):
+                key = learn.incident_observation(incident2("000000000001", frames=(frame,)))["key"]
+                self.assertNotRegex(key, r"[\\/]|zqname")
+        deeper = learn.incident_observation(incident2("000000000001", frames=("plan.py:1:load_plan", self.BAD[0])))
+        self.assertEqual(deeper["key"], "incident:KeyError@plan.py:load_plan")
+        old = learn.incident_observation(incident2("000000000001", frames=(self.BAD[0],), tool="1.2.0"))
+        self.assertNotRegex(old["key"], r"[\\/]|zqname")
+
+    def test_export_cleans_a_path_already_stored_in_a_key(self):
+        keys = ["incident:E@external:/home/zqname/x.py", "incident:E@external:C:\\Users\\zqname\\x.py",  # scan-private: allow
+                "incident:E@/home/zqname/x.py", "incident:E@x.py:/home/zqname/y"]  # scan-private: allow
+        self.write_jsonl("observations.jsonl", [old_observation(str(i), k, (self.BAD[0], "/opt/zqname/y.py:1:f"))
+                                                for i, k in enumerate(keys)])
+        out = self.tmp / "b.json"
+        self.assertEqual(self.run_learn("export", "--out", out)[0], 0)
+        text = out.read_text(encoding="utf-8")
+        self.assertNotIn("zqname", text)
+        self.assertEqual(len(json.loads(text)["candidates"]), 4)
+
+
+class DedupeKeepsRecordsTests(LearnTestCase):
+    """F5: removing duplicate lines never rewrites a record into two broken ones."""
+
+    def test_unicode_breaks_and_lone_cr(self):
+        self.home.mkdir()
+        path = self.home / "friction.jsonl"
+        first = json.dumps({"id": "a", "n": "x\u2028y\u0085z\x0c"}, ensure_ascii=False).encode()
+        path.write_bytes(first + b"\n" + first + b"\n" + b'{"id":"b"}\r{"id":"c"}\r\n')
+        self.assertEqual(learn.dedupe_jsonl(path), 1)
+        self.assertEqual([r["id"] for r in learn.read_jsonl(path)], ["a", "b", "c"])
+        self.assertEqual(path.read_bytes(), first + b'\n{"id":"b"}\n{"id":"c"}\n')
+        self.assertEqual(learn.dedupe_jsonl(path), 0)
+
+    def test_bytes_that_are_not_utf8_are_kept_as_they_are(self):
+        self.home.mkdir()
+        path = self.home / "friction.jsonl"
+        path.write_bytes(b'\xff\x00 junk\n{"id":"a"}\n{"id":"a"}\n')
+        self.assertEqual(learn.dedupe_jsonl(path), 1)
+        self.assertEqual(path.read_bytes(), b'\xff\x00 junk\n{"id":"a"}\n')
 
 
 if __name__ == "__main__":
