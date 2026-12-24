@@ -1700,5 +1700,340 @@ class ExcerptRoutesRound3Test(unittest.TestCase):
         self.assertNotIn("excerpt=first", STUB_SOURCE)
 
 
+# ------------------------------------------------------------------------------------------------ engine additions
+
+GRAPH = {"files": ["src/a.js", "src/b.js"], "imports": {"src/a.js": ["src/b.js"]}, "unresolved": {"src/a.js": ["left-pad"]},
+         "routes": {"src/a.js": ["GET /items/{id}"]}, "tests": ["src/b.js"]}
+
+
+def lane_of(run, name="source"):
+    """A stand-in lane around one run function."""
+    mod = type(sys)("lane_of_" + name)
+    mod.LANE, mod.KINDS, mod.detect, mod.run = name, {}, lambda path: True, run
+    return mod
+
+
+class LaneFileTest(TempProject):
+    """G1: Emitter.file."""
+
+    def study(self, run, sid="S-g", name="source", replace=False):
+        self.put("src/a.js", "a\n")
+        return engine.run_study(self.root, name, self.root / "src", study_id=sid, own=True, replace=replace,
+                                lanes=[lane_of(run, name)])
+
+    def path(self, sid="S-g"):
+        return self.root / ".blueprint/studies" / sid / "graph.json"
+
+    def give(self, data=None, record=True):
+        def run(target, em, opts):
+            if record:
+                em.emit("stub.file", "a", "A file.", path="a.js", digest=None)
+            self.assertIs(em.file("graph.json", GRAPH if data is None else data), True)
+        return run
+
+    def test_it_is_stored_beside_the_records_in_the_locked_step(self):
+        order = []
+
+        def watch(owner, name, label=None):
+            real = getattr(owner, name)
+
+            def spy(*args, **kw):
+                order.append((label(args) if label else name, bool(core._HELD)))
+                return real(*args, **kw)
+            return mock.patch.object(owner, name, spy)
+        with watch(evidence, "write_text", lambda a: a[0].name), watch(core, "append_log"):
+            self.study(self.give())
+        self.assertEqual(order, [("evidence.jsonl", True), ("graph.json", True), ("study.json", True), ("append_log", True)])
+        self.assertEqual(self.path().read_bytes(), evidence.dump_json(GRAPH).encode("utf-8"))
+        self.assertEqual([p.name for p in self.path().parent.iterdir() if p.suffix == ".tmp"], [])
+
+    def test_a_study_that_is_not_own_keeps_it_out_of_git(self):
+        self.put("src/a.js", "a\n")
+        engine.run_study(self.root, "source", self.root / "src", study_id="S-g", authorization="The owner allowed this.",
+                         lanes=[lane_of(self.give())])
+        self.assertEqual((self.path().parent / ".gitignore").read_text(encoding="utf-8"), "*\n")
+
+    def test_every_string_is_scrubbed_and_a_path_is_named_as_the_records_name_it(self):
+        k1, k2 = FT.SECRETS["aws-key"], FT.SECRETS["aws-key"][:-1] + "Q"
+        for k in (k1, k2):
+            self.put(f"src/{k}/x.js", "x\n")
+            self.put(f"src/{k}/only-listed.js", "x\n")
+        shown = {}
+
+        def run(target, em, opts):
+            files = list(target.files())
+            for rel in files:
+                if "only-listed" not in rel:
+                    rid = em.emit("stub.file", rel, "A file.", path=rel, digest=None)
+                    shown[rel] = em.records[rid]["source"]["path"]
+            em.file("graph.json", {"files": files, "imports": {rel: [rel] for rel in files},
+                                   "unresolved": {files[0]: ["./" + k1, "Bearer " + "\x01" + "abcdefghijklmnopqrstuvwx"]},
+                                   "routes": {files[0]: [f"GET /{k1}", f"GET /{k2}"]}, "tests": []})
+        self.study(run)
+        text = self.path().read_text(encoding="utf-8")
+        for k in (k1, k2, "abcdefghijklmnopqrstuvwx"):
+            self.assertNotIn(k, text)
+        got = json.loads(text)
+        self.assertEqual(len(set(got["files"])), 5)  # no two files collapse into one name
+        self.assertEqual(set(got["imports"]), set(got["files"]))
+        self.assertEqual({k: v[0] for k, v in got["imports"].items()}, {k: k for k in got["files"]})
+        self.assertTrue(set(shown.values()) <= set(got["files"]))
+        self.assertIn("<secret:aws-key>~2/x.js", got["files"])
+        self.assertEqual(got["routes"]["a.js" if "a.js" in got["routes"] else next(iter(got["routes"]))],
+                         ["GET /<secret:aws-key>"] * 2)  # not paths: scrubbed as a record's key is
+        for name, body in project_text(self.root).items():
+            self.assertNotIn(k1, body, name)
+
+    def test_two_keys_that_scrub_to_one_text_are_both_kept(self):
+        key = FT.SECRETS["aws-key"]
+        self.study(self.give({"m": {f"GET /{key}": 1, f"GET /{key[:-1]}Q": 2}}))
+        self.assertEqual(sorted(json.loads(self.path().read_text(encoding="utf-8"))["m"].values()), [1, 2])
+
+    def test_a_wrong_name_lane_time_or_value_is_a_lane_bug(self):
+        cyclic = {}
+        cyclic["a"] = cyclic
+        cases = {"off the list": lambda em: em.file("notes.json", {}), "a path": lambda em: em.file("../graph.json", {}),
+                 "other case": lambda em: em.file("Graph.json", {}), "study.json": lambda em: em.file("study.json", {}),
+                 "not text": lambda em: em.file(["graph.json"], {}),
+                 "twice": lambda em: (em.file("graph.json", {}), em.file("graph.json", {})),
+                 "a list": lambda em: em.file("graph.json", []), "bytes": lambda em: em.file("graph.json", {"a": b"x"}),
+                 "a set": lambda em: em.file("graph.json", {"a": {1}}), "a key": lambda em: em.file("graph.json", {1: 2}),
+                 "cyclic": lambda em: em.file("graph.json", cyclic)}
+        for n, (name, call) in enumerate(cases.items()):
+            with self.assertRaises(RuntimeError, msg=name) as cm:
+                self.study(lambda target, em, opts, call=call: call(em), sid=f"S-g{n}")
+            self.assertNotIsInstance(cm.exception, RecursionError, name)  # that one is a parse error, and swallowed
+            self.assertFalse((self.root / f".blueprint/studies/S-g{n}").exists(), name)
+        with self.assertRaises(RuntimeError):
+            self.study(self.give(), sid="S-web", name="web")
+
+    def test_over_the_cap_nothing_of_it_is_stored(self):
+        answers = []
+
+        def run(target, em, opts):
+            em.emit("stub.file", "a", "A file.", path="a.js", digest=None)
+            answers.append(em.file("graph.json", data))
+        note = "graph.json is larger than 32 MiB and was not stored"
+        self.assertEqual(safety.LIMITS["laneFileBytes"], 32 * 1024 * 1024)
+        data = {"files": ["x" * 1024 * 1024] * 33}
+        s = self.study(run)
+        self.assertEqual((answers, s["coverage"]["notes"]), ([False], [note]))
+        self.assertFalse(self.path().exists())
+        self.assertEqual(s["counts"]["evidence"], 1)
+        exact = {"files": ["\u00e9" * 100, "b"]}
+        size = len(evidence.dump_json(exact).encode("utf-8"))
+        for cap, want in ((size, True), (size - 1, False)):  # bytes of the file, not characters
+            with mock.patch.dict(safety.LIMITS, {"laneFileBytes": cap}):
+                data, answers[:] = exact, []
+                self.study(run, replace=True)
+            self.assertEqual((answers, self.path().exists()), ([want], want))
+
+    def test_replace_removes_a_graph_this_run_did_not_give(self):
+        self.study(self.give())
+        self.assertTrue(self.path().is_file())
+        self.study(lambda target, em, opts: None, replace=True)
+        self.assertFalse(self.path().exists())
+        self.study(self.give({"files": ["new"]}), replace=True)
+        self.assertEqual(json.loads(self.path().read_text(encoding="utf-8")), {"files": ["new"]})
+        self.study(lambda target, em, opts: em.file("graph.json", {"files": ["x" * 40 * 1024 * 1024]}), replace=True)
+        self.assertFalse(self.path().exists())  # too large to store: the old one still goes
+
+    def test_a_study_stopped_by_a_lane_bug_keeps_the_old_graph(self):
+        self.study(self.give())
+        before = project_text(self.root)
+        with self.assertRaises(RuntimeError):
+            self.study(lambda target, em, opts: em.file("x.json", {}), replace=True)
+        self.assertEqual(project_text(self.root), before)
+
+    def test_what_is_in_its_place(self):
+        """A folder is refused before anything is written; a link or a named pipe is replaced or removed, never opened."""
+        self.study(self.give())
+        outside = self.put("outside.json", "keep\n", self.tmp)
+        for give in (True, False):
+            run = self.give({"files": ["new"]}) if give else (lambda target, em, opts: None)
+            self.path().unlink(missing_ok=True)
+            self.path().mkdir()
+            before = project_text(self.root)
+            with self.assertRaises(BlueprintError) as cm:
+                self.study(run, replace=True)
+            self.assertEqual(cm.exception.error, "write-failed")
+            self.assertIn("nothing was written", cm.exception.message)
+            self.assertEqual(project_text(self.root), before)
+            self.path().rmdir()
+            kinds = [lambda p: os.symlink(outside, p), lambda p: os.symlink(self.tmp, p, target_is_directory=True)]
+            if hasattr(os, "mkfifo"):
+                kinds.append(os.mkfifo)
+            if os.name == "nt":  # a junction needs no right, and a file cannot replace one in one step
+                import _winapi
+                kinds.append(lambda p: _winapi.CreateJunction(str(self.tmp), str(p)))
+            for n, make in enumerate(kinds):
+                try:
+                    make(self.path())
+                except OSError:
+                    continue  # links need a right this Windows account may not have
+                self.study(run, replace=True)
+                self.assertEqual(os.path.lexists(self.path()), give, n)
+                if give:
+                    self.assertFalse(safety.is_link(self.path()))
+                    self.assertEqual(json.loads(self.path().read_text(encoding="utf-8")), {"files": ["new"]})
+                    self.path().unlink()
+                self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
+                self.assertTrue(self.tmp.is_dir())
+
+    def test_commit_takes_only_names_of_the_list(self):
+        s = self.study(self.give())
+        with self.assertRaises(RuntimeError):
+            engine.commit(self.root, s, [], replace=True, files={"study.json": "{}"})
+        self.assertTrue(self.path().is_file())
+
+    def test_a_bundle_does_not_carry_it(self):
+        self.study(self.give())
+        self.assertNotIn("left-pad", json.dumps(evidence.export_bundle(self.root)))
+
+
+class HeadTest(TempProject):
+    """G2: Target.head and Target.size_of."""
+
+    def target(self, path=None, **limits):
+        return engine.Target(path or self.root / "src", safety.Budget(limits or None), root=self.root)
+
+    def test_head_and_size(self):
+        self.put("src/a.bin", bytes(range(256)) * 1024)  # 256 KiB
+        self.put("src/empty", b"")
+        t = self.target()
+        self.assertEqual(safety.LIMITS["headBytes"], 65536)
+        self.assertEqual(t.head("a.bin", 4), b"\x00\x01\x02\x03")
+        self.assertEqual(t.budget.bytes_read, 4)
+        self.assertEqual(len(t.head("a.bin", 10 ** 9)), 65536)
+        self.assertEqual(t.budget.bytes_read, 4 + 65536)
+        self.assertEqual((t.head("a.bin", 0), t.head("a.bin", -5), t.head("empty", 9)), (b"", b"", b""))
+        self.assertEqual((t.size_of("a.bin"), t.size_of("empty")), (262144, 0))
+        self.assertEqual((t.budget.bytes_read, t.budget.files_seen, t.budget.files_scanned, t.budget.hardlinks),
+                         (4 + 65536, 0, 0, 0))
+        t.read("a.bin", 1 << 20)
+        self.assertEqual((t.budget.bytes_read, t.budget.files_scanned), (4 + 65536 + 262144, 1))
+
+    def test_size_of_opens_nothing(self):
+        self.put("src/a.txt", "abc")
+        boom = mock.Mock(side_effect=AssertionError("opened"))
+        with mock.patch.object(safety, "_open_no_follow", boom), mock.patch.object(safety.os, "open", boom):
+            self.assertEqual(self.target().size_of("a.txt"), 3)
+
+    def test_a_file_target(self):
+        p = self.put("one.har", "0123456789")
+        t = self.target(p)
+        self.assertEqual((t.head(".", 3), t.size_of(".")), (b"012", 10))
+        for call in (lambda: t.head("one.har", 3), lambda: t.size_of("one.har")):
+            with self.assertRaises(safety.Skip) as cm:
+                call()
+            self.assertEqual(cm.exception.reason, safety.MISSING)
+
+    def test_the_same_refusals_as_read(self):
+        self.put("src/a.txt", "abc")
+        self.put("src/sub/b.txt", "abc")
+        self.put("outside/c.txt", "abc")
+        rels = ["", ".", "..", "../outside/c.txt", "/etc/hosts", "C:/x", "a" + BS + "b", "sub", "none.txt", "sub/none.txt",
+                "a.txt/x", "a\x00b", None, 5]
+        for name, to in (("link.txt", self.root / "src/a.txt"), ("out.txt", self.root / "outside/c.txt"),
+                         ("outdir", self.root / "outside")):
+            try:
+                os.symlink(to, self.root / "src" / name, target_is_directory=to.is_dir())
+            except OSError:
+                continue
+            rels += [name, name + "/c.txt"]
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.root / "src/pipe")
+            rels.append("pipe")
+        t = self.target()
+
+        def reason(call):
+            with self.assertRaises(safety.Skip) as cm:
+                call()
+            return cm.exception.reason
+        for rel in rels:
+            want = reason(lambda: t.read(rel, 100))
+            self.assertEqual(reason(lambda: t.head(rel, 10)), want, rel)
+            self.assertEqual(reason(lambda: t.size_of(rel)), want, rel)
+        self.assertEqual((t.budget.bytes_read, t.budget.files_scanned), (0, 0))
+
+    def test_the_limits_stop_them(self):
+        self.put("src/a.txt", "abcdef")
+        now = [0]
+        for path, rel in ((self.root / "src", "a.txt"), (self.root / "src/a.txt", ".")):
+            now[0] = 0
+            t = engine.Target(path, safety.Budget(clock=lambda: now[0]), root=self.root)
+            now[0] = 10 ** 6
+            for call in (lambda: t.head(rel, 1), lambda: t.size_of(rel)):
+                with self.assertRaises(safety.Stop) as cm:
+                    call()
+                self.assertEqual(cm.exception.stoppedBy, "time-limit")
+        t = self.target(totalBytes=3)
+        with self.assertRaises(safety.Stop) as cm:
+            t.head("a.txt", 4)
+        self.assertEqual(cm.exception.stoppedBy, "byte-limit")
+
+
+class ArtifactTest(TempProject):
+    """G3: Emitter.emit(artifact=)."""
+
+    def emitter(self):
+        return engine.Emitter("S-i", "bundle.json", safety.Budget(), "import:rea")
+
+    def emit(self, em, artifact, key="k"):
+        return em.emit("rea.unknown", key, "A question.", path=None, digest=None, artifact=artifact)
+
+    def test_it_replaces_the_targets_name_and_is_part_of_the_id(self):
+        em = self.emitter()
+        ids = [self.emit(em, a) for a in (None, "libfoo.so", "Other App.exe")]
+        self.assertEqual(len(set(ids)), 3)
+        self.assertEqual([em.records[i]["source"]["artifact"] for i in ids], ["bundle.json", "libfoo.so", "Other App.exe"])
+        want = evidence.make_record("S-i", "rea.unknown", "k", "A question.", "observed", {
+            "artifact": "libfoo.so", "path": None, "line": None, "offset": None, "digest": None, "excerpt": None},
+            by="import:rea")
+        self.assertEqual(ids[1], want["id"])
+
+    def test_it_is_scrubbed(self):
+        em = self.emitter()
+        key = FT.SECRETS["aws-key"]
+        rid = self.emit(em, f"app-{key}.apk")
+        self.assertEqual(em.records[rid]["source"]["artifact"], "app-<secret:aws-key>.apk")
+        self.assertNotIn(key, json.dumps(em.records) + json.dumps(em.coverage))
+
+    def test_a_path_or_no_name_is_refused_never_cut(self):
+        em = self.emitter()
+        bad = ["/opt/app/lib.so", "a/b", "a/", "C:" + BS + "app" + BS + "x.exe", BS * 2 + "host" + BS + "x", "", "a\nb", 5, ["x"], "n" * 256]
+        for value in bad:
+            self.assertIsNone(self.emit(em, value), value)
+        self.assertEqual((em.records, em.coverage["skipped"]), ({}, {"malformed": len(bad)}))
+        self.assertNotIn("lib.so", json.dumps(em.coverage))
+        self.assertIsNotNone(self.emit(em, "n" * 255))
+
+
+class ResolversTest(TempProject):
+    """G4: args.resolvers for the delegated subcommands, and study compare --replace."""
+
+    ECHO = ("def command(sub, args, root):\n    from bp import core\n    core.emit(args, args.cmd, {'resolvers': "
+            "{k: v.__module__ for k, v in args.resolvers.items()}, 'replace': getattr(args, 'replace', None)}, [])\n")
+    ASAR = "def resolve(outer, inner, budget):\n    return b''\n"
+    CALLS = (["trace", "x", "--study", "S-a"], ["compare", "S-a", "S-b"], ["capture", "--template"],
+             ["import", "x", "--from", "rea", "--own"], ["synth", "S-a"], ["check", "S-a"], ["adopt", "S-a", "--owner", "o"])
+
+    def test_every_delegated_subcommand_gets_the_readers(self):
+        from bp.commands import study as cmd
+        modules = {f"study/{name}.py": self.ECHO for name in set(cmd.DELEGATED.values())}
+        self.assertEqual({c[0] for c in self.CALLS}, set(cmd.DELEGATED))
+        for extra, want in ((modules, {}), (dict(modules, **{"study/asar.py": self.ASAR}), {".asar": "bp.study.asar"})):
+            for call in self.CALLS:
+                r = self.cli("study", *call, "--json", extra=extra)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(json.loads(r.stdout)["data"]["resolvers"], want, call)
+
+    def test_compare_takes_replace(self):
+        extra = {"study/compare.py": self.ECHO}
+        for flags, want in (([], False), (["--replace"], True), (["--id", "S-c", "--replace"], True)):
+            r = self.cli("study", "compare", "S-a", "S-b", *flags, "--json", extra=extra)
+            self.assertIs(json.loads(r.stdout)["data"]["replace"], want)
+
+
 if __name__ == "__main__":
     unittest.main()

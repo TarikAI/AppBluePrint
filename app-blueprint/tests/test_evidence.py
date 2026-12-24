@@ -1416,6 +1416,19 @@ class DamageSweepTest(TempProject):
             (folder(f"S-ws{n}x", value) / "evidence.jsonl").write_text(json.dumps(value) + "\n", encoding="utf-8")
         for n, s in enumerate(self.studies, 1):
             folder(f"S-d{n}", s)
+        graph = {"files": ["a"], "imports": {"a": ["b"]}, "unresolved": {"a": ["c"]}, "routes": {"a": ["GET /"]},
+                 "tests": ["a"]}  # the shape of 6.4: every value at every place, and files that are no JSON
+        bodies = [json.dumps(v) for v in JSON_VALUES] + [json.dumps(g) for _, _, g in damaged(graph)]
+        bodies += ["", "{nope", "[" * 100000, "\ufeff{}", '{"files": NaN}', "\x00\x01"]
+        for n, body in enumerate(bodies):
+            (folder(f"S-g{n}", dict(self.study, id=f"S-g{n}")) / "graph.json").write_text(body, encoding="utf-8")
+        (folder("S-gdir", dict(self.study, id="S-gdir")) / "graph.json").mkdir()
+        odd = [lambda p: os.symlink(root / "nowhere", p)] + ([os.mkfifo] if hasattr(os, "mkfifo") else [])
+        for n, make in enumerate(odd):
+            try:
+                make(folder(f"S-godd{n}", dict(self.study, id=f"S-godd{n}")) / "graph.json")
+            except OSError:
+                pass  # links need a right this Windows account may not have
 
     def test_the_fields_are_generated(self):
         for key in ("status", "evidence", "id", "digest", "coverage", "superseded", "authorization"):
@@ -1475,7 +1488,10 @@ class DamageSweepTest(TempProject):
                      ["evidence", "export", "--study", "S-r0", "--study", "S-b0", "--out", self.tmp / "b.json"],
                      ["evidence", "add", "--kind", "note.a", "--key", "k", "--claim", "C.", "--basis", "inferred"],
                      ["study", "list"], ["study", "list", "--json"], ["study", "show", "S-b0"],
-                     ["study", "source", self.root, "--id", "S-r0", "--replace"]):
+                     ["study", "show", "S-g0"], ["study", "show", "S-gdir"],
+                     ["study", "source", self.root, "--id", "S-r0", "--replace"],
+                     ["study", "source", self.root, "--id", "S-g0", "--replace"],
+                     ["study", "source", self.root, "--id", "S-gdir", "--replace"]):
             r = self.cli(*args)
             self.assertIn(r.returncode, (0, 1), f"{args}: {r.stderr[-2000:]}")
             for text in (r.stdout, r.stderr):
