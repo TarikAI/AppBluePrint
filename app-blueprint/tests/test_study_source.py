@@ -1,0 +1,1289 @@
+"""W2-S: the source lane (contract 6.4) and `study trace`: every kind from the repo fixture, the import graph, the
+readers of each language on text that tries to fool them, the project root with and without git, limits, leaks,
+determinism, a damaged graph.json, and the time of every regular expression and scanner on its worst input.
+"""
+import contextlib
+import functools
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import support as S
+
+import fixtures_archives as FA
+import fixtures_text as FT
+import test_evidence as TE
+import test_study_core as TC
+from bp import core, data as data_scan, evidence, plan
+from bp.core import BlueprintError
+from bp.study import engine, safety, source, trace
+
+SID = "S-repo"
+OWN_SOURCES = (S.PACKAGE / "study" / "source.py", S.PACKAGE / "study" / "trace.py")
+GIT = shutil.which("git")
+
+
+class Base(TC.TempProject):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+
+    def lane(self, files=None, target=None, sid=SID, **kw):
+        """Study a folder of {path: text}; self.recs, self.graph and self.cov hold what was stored."""
+        for rel, text in (files or {}).items():
+            self.put(rel, text, target or self.repo)
+        kw.setdefault("own", True)
+        study = self.study(target=target or self.repo, lanes=[source], study_id=sid, replace=True, **kw)
+        self.recs = evidence.load(self.root, sid)
+        self.cov = study["coverage"]
+        path = evidence.study_dir(self.root, sid) / "graph.json"
+        self.graph = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+        return self.recs
+
+    def keys(self, kind, path=None):
+        return sorted(r["key"] for r in self.recs if r["kind"] == kind and path in (None, r["source"]["path"]))
+
+    def one(self, kind, key):
+        found = [r for r in self.recs if r["kind"] == kind and r["key"] == key]
+        self.assertEqual(len(found), 1, (kind, key))
+        return found[0]
+
+    def trace(self, seed, depth=3, sid=SID):
+        return trace.trace(self.root, seed, sid, depth)[0]
+
+    def fails(self, error, fn, *args, **kw):
+        with self.assertRaises(BlueprintError) as caught:
+            fn(*args, **kw)
+        self.assertEqual(caught.exception.error, error, caught.exception.message)
+        return caught.exception
+
+    def note(self, text):
+        self.assertTrue(any(text in n for n in self.cov["notes"]), (text, self.cov["notes"]))
+
+
+def scan(text, family="js"):
+    return source._scan(text, family)
+
+
+def specs(fn, text, family):
+    return [x[1] for x in fn(scan(text, family))]
+
+
+js = functools.partial(specs, source.js_imports, family="js")
+py = functools.partial(specs, source.py_imports, family="python")
+go = functools.partial(specs, source.go_imports, family="go")
+rust = functools.partial(specs, source.rust_imports, family="rust")
+
+
+# ------------------------------------------------------------------------------------------------ the fixture
+
+class FixtureTest(Base):
+    def test_every_record_of_the_repo_fixture_and_no_other(self):
+        _, facts = FT.make_repo(self.repo)
+        self.lane()
+        want = {(path, kind, key): data for path, kinds in facts["records_by_path"].items()
+                for kind, found in kinds.items() for key, data in found.items()}
+        want.update({(None, kind, key): data for kind in ("source.language", "source.framework")
+                     for key, data in facts["kinds"][kind].items()})
+        got = {(r["source"]["path"], r["kind"], r["key"]): r["data"] for r in self.recs}
+        self.assertEqual(len(got), len(self.recs))
+        self.assertEqual(got, want)
+        self.assertEqual({r["kind"] for r in self.recs}, set(source.KINDS))
+        self.assertEqual(self.graph["files"], facts["files"])
+        self.assertEqual(self.graph["tests"], sorted(facts["graph"]["tests"]))
+        for part in ("imports", "unresolved", "routes"):
+            self.assertEqual(self.graph[part], {k: sorted(v) for k, v in facts["graph"][part].items()}, part)
+        self.assertFalse(set(facts["no_route_files"]) & set(self.graph["routes"]))
+        self.assertEqual(self.cov["filesSeen"], len(facts["files"]))
+        self.assertEqual(self.cov["filesSkipped"], 0)
+        self.assertFalse(self.cov["truncated"])
+        for r in self.recs:
+            self.assertEqual((r["basis"], r["coverage"], r["limitations"]), ("observed", "complete", []))
+            self.assertEqual(r["source"]["digest"] is None, r["source"]["path"] is None)
+
+    def test_records_name_the_line_they_were_read_from(self):
+        FT.make_repo(self.repo)
+        self.lane()
+        for kind, key, line, excerpt in (
+                ("source.route", "GET /health", 10, 'app.get("/health", (req, res) => res.json({ ok: true }));'),
+                ("source.route", "DELETE /flask/items/{item_id}", 13,
+                 '@app.route("/flask/items/<int:item_id>", methods=["DELETE"])'),
+                ("source.env", "STRICT_VALIDATION", 2, None),
+                ("source.entry", "services/rust/src/main.rs", 6, "fn main() {"),
+                ("source.table", "notes", 1, "model Note {")):
+            src = self.one(kind, key)["source"]
+            self.assertEqual(src["line"], line, key)
+            if excerpt:
+                self.assertEqual(src["excerpt"], excerpt)
+
+    def test_malformed_repository(self):
+        _, facts = FT.make_repo(self.repo, "malformed")
+        self.lane()
+        self.assertEqual(self.cov["skipped"], {"binary": 1, "malformed": 2})
+        for rel in facts["skips"]:
+            self.note(rel)
+        for rel in facts["no_skip_files"]:
+            self.assertFalse(any(rel in n for n in self.cov["notes"]))
+        self.assertEqual(self.graph["imports"], facts["graph"]["imports"])
+        for key in facts["kinds"]["source.route"]:
+            self.one("source.route", key)
+        bad = self.one("source.route", "GET /after-bad-bytes")
+        self.assertEqual((bad["coverage"], bad["limitations"]), ("partial", [safety.UTF8_NOTE]))
+        self.assertIn("/end-of-line", self.one("source.route", "GET /end-of-line")["source"]["excerpt"])
+
+    def test_empty_repository_and_empty_folder(self):
+        self.lane()
+        self.assertEqual((self.recs, self.graph["files"]), ([], []))
+        FT.make_repo(self.repo, "empty")
+        self.lane()
+        self.assertEqual((self.recs, self.graph["files"]), ([], ["README.md"]))
+
+    def test_a_file_is_not_a_target_of_this_lane(self):
+        p = self.put("a.js", "x", self.tmp)
+        self.fails("target-unsupported", self.study, target=p, lanes=[source], own=True)
+
+
+# ------------------------------------------------------------------------------------------------ reading text
+
+class ScannerTest(unittest.TestCase):
+    def test_comments_are_blanked_and_nothing_moves(self):
+        for family, text, gone, kept in (
+                ("js", "a /* x\ny */ b // z\nc", "xyz", "abc"), ("python", "a # x\nb", "x", "ab"),
+                ("rust", "a /* x /* y */ z */ b", "xyz", "ab"), ("go", "a // x\nb /* y */", "xy", "ab"),
+                ("php", "a # x\n#[b] // y", "xy", "ab"), ("sql", "a -- x\nb /* y */", "xy", "ab"),
+                ("c", "a /* x /* y */ b", "xy", "ab"), ("nested", "a /* x /* y */ z */ b", "xyz", "ab")):
+            code = scan(text, family).code
+            self.assertEqual(len(code), len(text), family)
+            self.assertEqual([i for i, c in enumerate(code) if c == "\n"], [i for i, c in enumerate(text) if c == "\n"])
+            self.assertFalse(set(gone) & set(code), (family, code))
+            self.assertTrue(set(kept) <= set(code), (family, code))
+
+    def test_a_comment_mark_in_a_string_is_text(self):
+        for family, text in (("js", 'a("//x"); b("/*"); c'), ("js", "`//${d /* no */}`; c"), ("python", "a('#'); c"),
+                             ("go", "a(`//`); c"), ("rust", 'r#"//"#; \'"\'; c'), ("sql", "'--'; c"),
+                             ("js", "/[/*]/.test(x); c"), ("js", "x = a\n  .replace(/\\/\\//g, 1); c"),
+                             ("python", '"""\n# " \' \n"""; c')):
+            self.assertTrue(scan(text, family).code.rstrip().endswith("c"), text)
+
+    def test_strings_are_known(self):
+        for family, text, inside in (("js", "a 'S' b", "S"), ("js", "`S${b}S`", "S"), ("js", "a = /S/", "S"),
+                                     ("python", "'''\nS\n'''", "S"), ("rust", 'r"S\\"; b', "S"), ("sql", "'S''S'", "S"),
+                                     ("go", "`\nS\n` b", "S")):
+            src = scan(text, family)
+            for i, c in enumerate(text):
+                self.assertEqual(src.in_string(i), c in inside, (text, i)) if c in "Sb" else None
+
+    def test_a_stray_quote_ends_with_its_line(self):
+        for family in ("js", "python", "go"):
+            src = scan("don't\nx 'S'", family)
+            self.assertFalse(src.in_string(6))
+            self.assertTrue(src.in_string(9))
+            self.assertFalse(src.unclosed)
+
+    def test_an_unclosed_block_is_said(self):
+        for family, text in (("js", "a /* b"), ("js", "a `b"), ("python", "a '''b"), ("go", "a `b"), ("rust", 'r#"b"'),
+                             ("rust", 'a "b'), ("sql", "a /* b"), ("nested", "/* /* */")):
+            self.assertTrue(scan(text, family).unclosed, text)
+        for family, text in (("js", "a /* b */ `c`"), ("rust", "fn a<'x>(b: &'x str) {}"), ("python", "''''a'''")):
+            self.assertFalse(scan(text, family).unclosed, text)
+
+    def test_code_after_an_unclosed_template_is_still_read(self):
+        self.assertEqual(js("<p>it`s</p>\nimport a from './a'\n// import b from './b'"), ["./a"])
+
+    def test_division_and_jsx_are_not_regular_expressions(self):
+        for text in ("a = b / 2; import('x') / 3", "a = (b) / 2; import('x') / 3", "<a></a>; import('x'); </b>",
+                     "<br/>; import('x'); '/'", "x.return / 1; import('x'); 1 / 2", "'a' / 2; import('x'); 1 / 2",
+                     "a /* c */ / 2; import('x'); 1 / 2", "`a` / 2; import('x'); 1 / 2", "`${a}` / 2; import('x'); 1 / 2",
+                     "/a/ / 2; import('x'); 1 / 2"):
+            self.assertEqual(js(text), ["x"], text)
+        for text in ("return /import('x')/", "a = /[/]import('x')/", "x => /import('x')/", "/import('x')/",
+                     "a = // c\n /import('x')/", "/* c */ /import('x')/", "`${/import('x')/}`", "`${a}${/import('x')/}`"):
+            self.assertEqual(js(text), [], text)
+
+
+class ImportsTest(unittest.TestCase):
+    def test_javascript(self):
+        for text, want in (
+                ("import a from 'x'", ["x"]), ('import a, { b as c } from "x"', ["x"]), ("import * as a from 'x'", ["x"]),
+                ("import type { A } from './t'", ["./t"]), ("import {\n a,\n // no\n b\n} from 'x'", ["x"]),
+                ("import 'x'", ["x"]), ('import"x"', ["x"]), ("export * from 'x'", ["x"]), ("export {a} from'x'", ["x"]),
+                ("import('x')", ["x"]), ("import( /* chunk */ `x` )", ["x"]), ("require('x').y", ["x"]),
+                ("const {...a} = {...require('x')}", ["x"]), ("import('x', { with: {} })", ["x"]),
+                ("a.require('x')", []), ("$import('x')", []), ("$require('x')", []), ("import(`x${1}`)", []),
+                ("require('x' + y)", []), ("import(name)", []), ("export const a = 'x'", []), ("export 'x'", []),
+                ("// import a from 'x'", []), ("/* require('x') */", []), ("'import(\"x\")'", []),
+                ("import afrom 'x'", []), ("import { from } from 'x'", ["x"]), ("import from from 'x'", ["x"]),
+                ("import ''", []), ("import.meta.env; x = 'y'", []), ("import a from 'x\ny'", []),
+                ("export function f() {}\nimport a from 'x'", ["x"])):
+            self.assertEqual(js(text), want, text)
+
+    def test_python(self):
+        for text, want in (
+                ("import a", ["a"]), ("import a.b as c, d", ["a.b", "d"]), ("import a, \\\n  b", ["a", "b"]),
+                ("from a.b import c", ["a.b"]), ("from .x import y", [".x"]), ("from . import y", ["."]),
+                ("from ... import y", ["..."]), ("from .import y", ["."]), ("from ..a.b import (\n c,\n)", ["..a.b"]),
+                ("if a: import b", ["b"]), ("a = 1; import b", ["b"]), ("    import b", ["b"]),
+                ("# import a", []), ("'''\nimport a\n'''", []), ("yield from a.b", []), ("raise X from import_", []),
+                ("ximport a", []), ("import_a = 1", []), ("import assets", ["assets"]), ("import .a", []),
+                ("import a # b, c", ["a"])):
+            self.assertEqual(py(text), want, text)
+
+    def test_go_and_rust(self):
+        for text, want in (
+                ('import "fmt"', ["fmt"]), ('import f "fmt"', ["fmt"]), ('import . "fmt"', ["fmt"]),
+                ('import (\n\t"a"\n\t_ "b" // c\n\t// "no"\n\tx "d"; "e"\n)\n"f"', ["a", "b", "d", "e"]), ("import ()", []),
+                ('// import "a"', []), ('x := `\nimport "a"\n`', []), ("import `a`", ["a"])):
+            self.assertEqual(go(text), want, text)
+        for text, want in (("mod a;", ["mod a"]), ("pub(crate) mod a ;", ["mod a"]), ("mod a { }", []),
+                           ("// mod a;", []), ('"mod a;"', []), ("amod b;", [])):
+            self.assertEqual(rust(text), want, text)
+
+
+class ResolveTest(Base):
+    def imports(self, files, of):
+        self.lane(files)
+        return self.graph["imports"].get(of, []), self.graph["unresolved"].get(of, [])
+
+    def test_javascript_extensions_and_folders(self):
+        self.lane({"src/a.js": "import './b'; import './c.js'; import './d'; import '..'; import './e/'; import './no';"
+                               "import './b.ts'; import '../../out'; import './e'; import '/src/b.ts'",
+                   "src/b.ts": "", "src/b.js": "", "src/c.js": "", "src/d/index.tsx": "", "index.js": "",
+                   "src/e.js": "", "src/e/index.js": "", "out.js": ""})
+        self.assertEqual(self.graph["imports"], {"src/a.js": ["index.js", "src/b.ts", "src/c.js", "src/d/index.tsx",
+                                                              "src/e.js", "src/e/index.js"]})
+        self.assertEqual(self.graph["unresolved"], {"src/a.js": ["../../out", "./no", "/src/b.ts"]})
+
+    def test_tsconfig_aliases(self):
+        config = ('{ // comment\n "compilerOptions": { "baseUrl": "./src", /* x */ "paths": {"@/*": ["*"], '
+                  '"@/deep/*": ["other/*", "deep2/*"], "~*": ["*"], "exact": ["b"], "x*y*": ["b"], "*.gen": ["gen/*"],'
+                  ' "bad": 5, "no/*": [5, "../../up/*"],},}, }')
+        files = {"web/tsconfig.json": config, "web/src/b.ts": "", "web/src/deep2/c.ts": "", "web/src/gen/g.ts": "",
+                 "web/src/a.ts": "import '@/b'; import '@/deep/c'; import '~b'; import 'exact'; import 'g.gen';"
+                                 "import 'no/x'; import '@/none'",
+                 "a.ts": "import '@/b'", "b.ts": ""}
+        self.assertEqual(self.imports(files, "web/src/a.ts"),
+                         (["web/src/b.ts", "web/src/deep2/c.ts", "web/src/gen/g.ts"], ["@/none", "exact", "no/x"]))
+        self.assertEqual(self.graph["unresolved"]["a.ts"], ["@/b"])
+        self.assertEqual(self.cov["skipped"], {})
+
+    def test_a_tsconfig_of_the_wrong_shape(self):
+        for text in ("[]", "5", '{"compilerOptions": 5}', '{"compilerOptions": {"paths": [1], "baseUrl": 3}}',
+                     '{"compilerOptions": {"baseUrl": "../../..", "paths": {"@/*": ["*"]}}}'):
+            self.assertEqual(self.imports({"tsconfig.json": text, "a.ts": "import '@/b'", "b.ts": ""}, "a.ts"),
+                             ([], ["@/b"]), text)
+        with mock.patch.object(source, "ALIAS_MAX", 1):
+            self.imports({"tsconfig.json": '{"compilerOptions": {"paths": {"a/*": ["*"], "@/*": ["*"]}}}'}, "a.ts")
+        self.note("only the first 1 path aliases")
+
+    def test_python(self):
+        self.lane({"pkg/sub/a.py": "from . import x\nfrom .b import x\nfrom ..c import x\nimport top\nimport pkg.c\n"
+                                   "from .... import x\nfrom ..nope import x\nimport b\nfrom .. import x",
+                   "pkg/sub/__init__.py": "", "pkg/__init__.py": "", "pkg/sub/b.py": "", "pkg/c.py": "",
+                   "top/__init__.py": ""})
+        self.assertEqual(self.graph["imports"]["pkg/sub/a.py"],
+                         ["pkg/__init__.py", "pkg/c.py", "pkg/sub/__init__.py", "pkg/sub/b.py", "top/__init__.py"])
+        self.assertEqual(self.graph["unresolved"]["pkg/sub/a.py"], ["....", "..nope", "b"])
+
+    def test_go_uses_the_nearest_module(self):
+        self.lane({"go.mod": "module example.test/a // x\n", "in/go.mod": "module example.test/b\n",
+                   "main.go": 'package main\nimport ("example.test/a/lib"; "example.test/ab"; "example.test/b/x")',
+                   "lib/l2.go": "", "lib/l1.go": "", "lib/l_test.go": "", "in/x/x.go": "",
+                   "in/m.go": 'import "example.test/b/x"\nimport "example.test/b"'})
+        self.assertEqual(self.graph["imports"], {"main.go": ["lib/l1.go", "lib/l2.go"], "in/m.go": ["in/m.go", "in/x/x.go"]})
+        self.assertEqual(self.graph["unresolved"], {"main.go": ["example.test/ab", "example.test/b/x"]})
+
+    def test_rust(self):
+        self.assertEqual(self.imports({"src/lib.rs": "mod a;\nmod b;\nmod c;", "src/a.rs": "", "src/b/mod.rs": ""},
+                                      "src/lib.rs"), (["src/a.rs", "src/b/mod.rs"], ["mod c"]))
+
+
+class RoutesTest(Base):
+    def routes(self, files):
+        self.lane(files)
+        return self.graph["routes"]
+
+    def test_express_and_fastify(self):
+        found = source.js_routes(scan(
+            "app.get('/a', h); app.get('name'); app.get('/set'); app.use(mw); router.post(\n '/b', h);\n"
+            "usersRouter.put(`/c`, h); server.delete('/d', h); fastify.get<{ P: A }>('/e', h); app\n .patch('/f', h);"
+            "axios.get('/no', h); client.get('/no', h); // app.get('/no', h)\n x = \"app.get('/no', h)\";"
+            "app.all('*', h); app.get(`/no${1}`, h); app.use('', h); app.get('no', h); app.head('/g',h)"))
+        self.assertEqual([x[1:] for x in found], [
+            ("get", "/a"), ("post", "/b"), ("put", "/c"), ("delete", "/d"), ("get", "/e"), ("patch", "/f"), ("all", "*"),
+            ("use", ""), ("head", "/g")])
+
+    def test_flask_fastapi_and_django(self):
+        text = ('@app.route("/a")\n@bp.route("/b", methods=("GET", \'post\',))\n@app.route("/c", methods=M)\n'
+                '@app.route("/d", methods=["GET", X])\n@app.route(rule="/e", strict=f(1), methods=["PUT"])\n'
+                '@api.router.get(\n    path="/f",\n)\n# @app.get("/no")\n"""\n@app.get("/no")\n"""\nx = 1 @app.get("/no")\n'
+                '@app.get(f"/no")\n@app.get("/no" + x)\n@app.get("no")\n@app.get("")\n@app.route("/g", my_methods=["PUT"])\n'
+                'path("no/", x)\n')
+        self.assertEqual(self.routes({"m.py": text})["m.py"], sorted([
+            "GET /a", "GET /b", "POST /b", "ANY /c", "ANY /d", "PUT /e", "GET /f", "GET /", "GET /g"]))
+        django = 'from django.urls import path\nu = [path("a/<int:x>/", v), re_path("no", v), os.path("no", v), path(v)]'
+        self.assertEqual(self.routes({"m.py": django})["m.py"], ["ANY /a/{x}"])
+        self.assertEqual(self.routes({"m.py": "", "x/urls.py": 'path("b", v)'}), {"x/urls.py": ["ANY /b"]})
+
+    def test_axum(self):
+        text = ('r.route("/a", get(h).post(f(1)).delete(x)).route("/b", routing::put(h)).route("/c", svc)\n'
+                '// .route("/no", get(h))\n.route("no", get(h)).route("/d")')
+        self.assertEqual(self.routes({"m.rs": text})["m.rs"], ["ANY /c", "DELETE /a", "GET /a", "POST /a", "PUT /b"])
+
+    def test_rails(self):
+        text = 'get "/a", to: "x"\n  post("/b")\nget :no\nx.get "/no"\n# get "/no"\nget "/#{no}"\ndelete \'c\''
+        self.assertEqual(self.routes({"config/routes.rb": text, "spec.rb": text}),
+                         {"config/routes.rb": ["DELETE /c", "GET /a", "POST /b"]})
+
+    def test_next_file_routes_need_next(self):
+        files = {"web/package.json": '{"dependencies": {"next": "1"}}', "web/src/app/a/page.tsx": "",
+                 "web/src/app/layout.tsx": "", "web/src/app/a/layout.tsx": "", "web/src/app/b/route.js":
+                 "export const GET = 1;\n// export const PUT = 1\nexport async function POST() {}\nexport const get = 1",
+                 "web/pages/index.js": "", "web/pages/a/index.js": "", "web/pages/api.js": "", "web/pages/_error.js": "",
+                 "web/pages/x.test.js": "", "web/pages/t.d.ts": "", "web/pages/a/_app.js": "", "web/pages/style.css": "",
+                 "web/src/app/(.)photo/page.tsx": "", "web/src/app/_p/page.tsx": "",
+                 "plain/package.json": "{}", "plain/pages/no.js": "", "plain/app/page.js": "", "plain/app/layout.js": ""}
+        self.assertEqual(self.routes(files), {
+            "web/src/app/a/page.tsx": ["GET /a"], "web/src/app/b/route.js": ["GET /b", "POST /b"],
+            "web/pages/index.js": ["GET /"], "web/pages/a/index.js": ["GET /a"], "web/pages/api.js": ["ANY /api"],
+            "web/pages/a/_app.js": ["GET /a/_app"]})
+        self.assertEqual(self.keys("source.entry"), ["web/src/app/layout.tsx"])
+        self.note("intercepting")
+        shutil.rmtree(self.repo)
+        self.assertEqual(self.routes({"package.json": "{", "pages/a.js": ""}), {"pages/a.js": ["GET /a"]})
+
+    def test_a_route_written_twice_in_a_file_is_one_record(self):
+        self.lane({"a.js": "app.get('/x', h);\napp.get('/x', h)", "b.js": "\napp.get('/x', h)"})
+        self.assertEqual([(r["source"]["path"], r["source"]["line"]) for r in sorted(
+            self.recs, key=lambda r: str(r["source"]["path"])) if r["kind"] == "source.route"], [("a.js", 1), ("b.js", 2)])
+
+
+class ManifestTest(Base):
+    def frameworks(self, name, text):
+        self.lane({name: text})
+        return self.keys("source.framework")
+
+    def test_only_dependencies_count(self):
+        for name, text, want in (
+                ("package.json", '{"name": "react", "peerDependencies": {"vue": "1"}, "devDependencies": {"expo": "1"}}', ["expo"]),
+                ("package.json", '{"dependencies": ["react"], "devDependencies": 5}', []), ("package.json", "[]", []),
+                ("requirements-dev.txt", "# flask\nDjango >= 4\nflask-login\nfastapi[all]==1", ["django", "fastapi"]),
+                ("pyproject.toml", '[project]\nname = "flask"\nkeywords = ["django"]\ndependencies = [\n "fastapi>=1", # "flask"\n]',
+                 ["fastapi"]),
+                ("pyproject.toml", '[tool.poetry.dependencies]\nflask = "^2"\n[tool.x]\ndjango = 1', ["flask"]),
+                ("pyproject.toml", '[project.optional-dependencies]\nweb = ["Django"]\n[project.scripts]\na = "flask"', ["django"]),
+                ("Cargo.toml", '[package]\nname = "axum"\n[dev-dependencies]\nactix-web = "4"\n[dependencies.tauri]\nversion = "1"\n'
+                 '# axum = "1"', ["actix-web", "tauri"]),
+                ("go.mod", "module github.com/gin-gonic/gin\nrequire github.com/labstack/echo/v4 v4.1.0\n"
+                 "replace github.com/go-chi/chi => ../chi", ["echo"]),
+                ("Gemfile", "# gem 'rails'\ngem 'rails-i18n'", []), ("Gemfile", "gem('rails', '7')", ["rails"]),
+                ("pubspec.yaml", "# flutter:\nname: my_flutter", []), ("pubspec.yaml", "dependencies:\n  flutter:\n", ["flutter"]),
+                ("build.gradle.kts", '// "com.android.application"', []),
+                ("build.gradle.kts", 'id("com.android.application")', ["android"])):
+            shutil.rmtree(self.repo)
+            self.assertEqual(self.frameworks(name, text), want, (name, text))
+
+    def test_every_framework_id_is_a_canonical_one(self):
+        from bp.study import keys
+        ids = set(source.NPM_FRAMEWORKS.values()) | set(source.PY_FRAMEWORKS) | set(source.RUST_FRAMEWORKS) \
+            | set(source.GO_FRAMEWORKS.values()) | {"rails", "flutter", "android"}
+        self.assertLessEqual(ids, set(keys.FRAMEWORKS))
+
+    def test_entry_files_of_package_json(self):
+        self.lane({"p/package.json": '{"main": "lib", "bin": "./cli.js", "scripts": {"start": "node --x \'srv.js\' cli.js"}}',
+                   "p/lib/index.js": "", "p/cli.js": "", "p/srv.js": "", "srv.js": "",
+                   "q/package.json": '{"main": "dist/no.js", "bin": {"a": "tool", "b": 5}, "scripts": {"start": "/srv.js"}}',
+                   "q/tool": "x", "r/package.json": '{"main": "a.js", "bin": "a.js"}', "r/a.js": "",
+                   "s/package.json": '{"main": 5, "bin": 7, "scripts": 6}'})
+        self.assertEqual({r["key"]: r["data"]["via"] for r in self.recs if r["kind"] == "source.entry"},
+                         {"p/lib/index.js": "main", "p/cli.js": "bin", "p/srv.js": "scripts.start", "r/a.js": "main"})
+        self.note("2 entry file(s) named by a package.json")
+
+    def test_main_functions(self):
+        self.lane({"a.py": "if __name__ == '__main__':\n  x()", "b.py": "# if __name__ == '__main__':",
+                   "c.py": "s = '''\nif __name__ == \"__main__\":\n'''", "d.py": "if (__name__ == '__main__'): x()",
+                   "a.rs": "async fn main() {}", "b.rs": "// fn main()", "c.rs": "fn main_loop() {}",
+                   "a.go": "func main() {}", "b.go": "func mainly() {}"})
+        self.assertEqual(self.keys("source.entry"), ["a.go", "a.py", "a.rs", "d.py"])
+
+    def test_android_manifest(self):
+        ns = 'xmlns:android="http://schemas.android.com/apk/res/android"'
+        flt = ('<intent-filter><action android:name="android.intent.action.MAIN"/>'
+               '<category android:name="android.intent.category.%s"/></intent-filter>')
+        app = "".join(f'<{tag} android:name="{name}">{flt % cat}</{tag}>' for tag, name, cat in (
+            ("activity", ".Main", "LAUNCHER"), ("activity", "Short", "LAUNCHER"), ("activity-alias", "b.Full", "LAUNCHER"),
+            ("activity", ".Tv", "LEANBACK_LAUNCHER"), ("service", ".S", "LAUNCHER")))
+        text = f'<manifest {ns} package="a.b"><application>{app}</application></manifest>'
+        self.lane({"x/AndroidManifest.xml": text})
+        self.assertEqual(self.keys("source.entry"), [f"x/AndroidManifest.xml#{n}" for n in ("a.b.Main", "a.b.Short", "b.Full")])
+        for bad, why in (('<!DOCTYPE x [<!ENTITY a "b">]>' + text, "DOCTYPE or ENTITY refused"), (text[:-5], "parsed")):
+            self.lane({"x/AndroidManifest.xml": bad})
+            self.assertEqual((self.keys("source.entry"), self.cov["skipped"]), ([], {"malformed": 1}))
+            self.note(why)
+
+    def test_deep_json_is_a_skip(self):
+        self.lane({"package.json": '{"a":' * 100000, "tsconfig.json": "[" * 100000, "a.js": "app.get('/x', h)"})
+        self.assertEqual(sum(self.cov["skipped"].values()), 2)
+        self.one("source.route", "GET /x")
+
+
+class TablesTest(Base):
+    def test_schema_files_and_uses(self):
+        self.lane({"db/1.sql": "-- create table no (a int)\nCREATE TABLE a (x int);\ncreate table if not exists s.\"b\" (x int);\n"
+                               "DROP TABLE a;\nCREATE VIEW v AS SELECT 1;",
+                   "p.prisma": "// model No {\n// }\n\nmodel  User {\n\n  id Int\n}\nmodel Odd {\n  @@map(\"odd name\")\n}\nmodel Open {",
+                   "a.js": "// select * from b\nq('update b set x = 1'); prisma.user.findMany()", "b.py": "from b import x\nimport b",
+                   "c.py": "q('select 1 from v')", "d.md": "select * from b", "e.js": "import x from 'b'",
+                   "f.ts": "db.from('odd name').insert(1)", "g.js": "x.Bx"})
+        self.assertEqual({(r["source"]["path"], r["key"], r["source"]["line"]): r["data"]["access"] for r in self.recs
+                          if r["kind"] == "source.table"},
+                         {("db/1.sql", "b", 3): None, ("db/1.sql", "v", 5): None, ("p.prisma", "user", 4): None,
+                          ("p.prisma", "odd name", 8): None, ("a.js", "b", None): "write", ("a.js", "user", None): "read",
+                          ("c.py", "v", None): "read", ("f.ts", "odd name", None): "write"})
+        self.assertEqual([r["limitations"] for r in self.recs if r["source"]["path"] == "p.prisma"], [[source.UNCLOSED]] * 2)
+        self.note("p.prisma: input ends inside")
+
+    def test_schema_order_does_not_matter(self):
+        self.lane({"a.js": "q('delete from zz')", "z.sql": "create table zz (a int)"})
+        self.assertEqual([r["data"]["access"] for r in self.recs if r["kind"] == "source.table"].count("write"), 1)
+
+    def test_env(self):
+        self.lane({"a.js": "process.env.A_B; process.env['C']; process.env.lower; // process.env.NO\nprocess.env.A_B",
+                   "a.json": '{"x": "process.env.JSON"}', "a.md": "process.env.MD"})
+        self.assertEqual(self.keys("source.env"), ["A_B", "C"])
+
+
+class FilesTest(Base):
+    def test_which_files_are_read(self):
+        read = ["a.js", "a.json", "a.toml", "a.yaml", "a.yml", "a.gradle", "a.kts", "a.xml", "a.html", "a.md", "a.vue",
+                "Gemfile", "go.mod", "requirements.txt", "requirements-x.txt", "build.gradle.x", "pubspec.yaml", "A.JS"]
+        for rel in read:
+            self.assertTrue(source._wanted("d/" + rel), rel)
+        for rel in ("a.txt", "a.lock", "Makefile", ".js", "a.png", "js", "xrequirements.txt", "GEMFILE"):
+            self.assertFalse(source._wanted("d/" + rel), rel)
+        self.lane({"a.txt": FT.SECRETS["aws-key"], "a.md": "x"})
+        self.assertEqual((self.cov["filesSeen"], self.cov["filesScanned"], self.recs), (2, 1, []))
+
+    def test_what_a_test_file_is(self):
+        for rel in ("tests/a.js", "x/test/a.py", "__tests__/a.ts", "spec/a.rb", "a.test.ts", "a.spec.mjs", "test_a.py", "a_test.go",
+                    "a_test.py"):
+            self.assertTrue(source.is_test(rel), rel)
+        for rel in ("contest/a.js", "a.tests.ts", "tests/a.json", "tests.js", "testa.py", "a_test.js", "mytest_a.py", "tests/README.md"):
+            self.assertFalse(source.is_test(rel), rel)
+
+    def test_languages_count_every_file(self):
+        self.lane({"a.js": "x" * 10, "b.mjs": b"\0" * 5, "c.py": ""})
+        self.assertEqual(self.one("source.language", "JavaScript")["data"], {"files": 2, "bytes": 15})
+        self.assertEqual(self.one("source.language", "Python")["data"], {"files": 1, "bytes": 0})
+        self.note("b.mjs was not read: binary")
+
+    def test_unread_and_unknown_languages_are_said(self):
+        self.lane({"a.vue": "<script>import a from './b'</script>", "b.rb": ""})
+        self.note("the import graph holds no imports of these languages: Ruby, Vue")
+
+    def test_an_unclosed_file_is_partial(self):
+        self.lane({"a.js": "app.get('/a', h)\n/* app.get('/b', h)"})
+        r = self.one("source.route", "GET /a")
+        self.assertEqual((r["coverage"], r["limitations"]), ("partial", [source.UNCLOSED]))
+        self.note("a.js: input ends inside an unclosed block")
+
+    def test_secrets_are_counted_and_never_stored(self):
+        key = FT.SECRETS["aws-key"]
+        self.lane({"a.js": f"k('{key}'); k('{key}'); app.get('/{key}', h); import './{key}'", "b.md": key})
+        self.assertEqual(self.one("secret.embedded", "aws-key@a.js")["data"], {"count": 4})
+        self.one("secret.embedded", "aws-key@b.md")
+        self.assertEqual(self.graph["routes"], {"a.js": ["GET /<secret:aws-key>"]})
+        self.assertNotIn(key, "".join(TC.project_text(self.root).values()))
+
+
+# ------------------------------------------------------------------------------------------------ limits
+
+class Clock:
+    """A clock that passes the time limit after n looks."""
+
+    def __init__(self, n):
+        self.left = n
+
+    def __call__(self):
+        self.left -= 1
+        return 0 if self.left > 0 else 1e9
+
+
+class LimitsTest(Base):
+    FILES = {f"f{i}.js": f"import './f{i + 1}'\napp.get('/r{i}', h)" for i in range(6)}
+
+    def test_the_file_limit_keeps_what_was_found(self):
+        with mock.patch.dict(safety.LIMITS, files=3):
+            self.lane(self.FILES)
+        self.assertEqual((self.cov["stoppedBy"], len(self.graph["files"]), len(self.graph["routes"])), ("file-limit", 3, 3))
+        self.note("the listing of the folder was not finished")
+        lang = self.one("source.language", "JavaScript")
+        self.assertEqual((lang["coverage"], lang["data"]["files"], len(lang["limitations"])), ("partial", 3, 1))
+
+    def test_the_byte_limit_hands_over_the_graph_so_far(self):
+        with mock.patch.dict(safety.LIMITS, totalBytes=85):
+            self.lane(dict(self.FILES, **{"package.json": '{"dependencies":{"react":1}}'}))
+        self.assertEqual(self.cov["stoppedBy"], "byte-limit")
+        self.assertEqual(len(self.graph["files"]), 7)
+        self.assertEqual(list(self.graph["routes"]), ["f0.js"])
+        self.assertEqual(self.graph["imports"], {"f0.js": ["f1.js"]})
+        self.note("covers the 2 files that were read to the end; 5 more were listed and not read")
+        self.assertEqual(self.one("source.framework", "react")["coverage"], "partial")
+        self.assertEqual(self.one("source.language", "JavaScript")["coverage"], "complete")
+
+    def test_the_time_limit_at_any_moment_stores_a_graph(self):
+        for n in range(2, 60, 3):
+            self.lane(self.FILES, clock=Clock(n))
+            self.assertIsNotNone(self.graph, n)
+            if self.cov["stoppedBy"]:
+                self.assertEqual(self.cov["stoppedBy"], "time-limit")
+                self.assertTrue(any("the import graph covers" in x for x in self.cov["notes"]), n)
+
+    def test_a_file_over_the_text_limit_is_a_skip(self):
+        self.lane({"big.js": "x" * (5 * 1024 * 1024 + 1), "a.js": "import './big'"})
+        self.assertEqual(self.cov["skipped"], {"too-large": 1})
+        self.note("big.js was not read: too-large")
+        self.assertEqual(self.graph["imports"], {"a.js": ["big.js"]})
+
+    def test_a_file_that_goes_away(self):
+        real = engine.Target.read
+
+        def read(target, rel, cap):
+            (self.repo / "f1.js").unlink(missing_ok=True)
+            return real(target, rel, cap)
+        with mock.patch.object(engine.Target, "read", read):
+            self.lane(self.FILES)
+        self.assertEqual(self.cov["skipped"], {"error": 1})
+        self.assertEqual(len(self.graph["routes"]), 5)
+
+
+# ------------------------------------------------------------------------------------------------ the project root
+
+class ProjectRootTest(Base):
+    def git(self, *args):
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        subprocess.run([GIT, "-c", "user.name=t", "-c", "user.email=t@example.test", *args], cwd=self.root, check=True,
+                       capture_output=True, env=env)
+
+    def fill(self):
+        self.put(".blueprint/blueprint.json", json.dumps({
+            "version": 2, "app": {"name": "T"}, "ignore": ["old/"], "files": [{"path": "dist/kept.js"}],
+            "patterns": [{"glob": "old/ours/*.js"}]}))
+        for rel in ("a.js", "old/b.js", "dist/kept.js", "dist/gone.js", "node_modules/x/i.js", "old/ours/v.js",
+                    "old/theirs/v.js", ".blueprint/x.js", "skipped.js"):
+            self.put(rel, f"app.get('/{rel}', h)")
+
+    def test_without_git(self):
+        self.fill()
+        with mock.patch.object(source.core, "git_ls_files", lambda root: None):
+            self.lane(target=self.root)
+        self.assertEqual(self.graph["files"], ["a.js", "dist/kept.js", "old/ours/v.js", "skipped.js"])
+        self.assertEqual(sorted(self.graph["routes"]), self.graph["files"])
+
+    @unittest.skipUnless(GIT, "git is not installed")
+    def test_inside_git(self):
+        self.fill()
+        self.put(".gitignore", "skipped.js\n")
+        self.git("init", "-q")
+        calls = []
+        real = core.git_ls_files
+        with mock.patch.object(source.core, "git_ls_files", lambda root: calls.append(root) or real(root)):
+            self.lane(target=self.root)
+        self.assertEqual(calls, [self.root])
+        self.assertEqual(self.graph["files"], [".gitignore", "a.js", "dist/kept.js", "old/ours/v.js"])
+        self.assertEqual(self.cov["filesSeen"], 4)
+
+    @unittest.skipUnless(GIT, "git is not installed")
+    def test_a_tracked_blueprint_folder_is_not_read(self):
+        self.fill()
+        self.git("init", "-q")
+        self.git("add", "-A", "-f")
+        self.assertIn(".blueprint/x.js", core.git_ls_files(self.root))
+        self.lane(target=self.root)
+        self.assertFalse([f for f in self.graph["files"] if f.startswith(".blueprint/")])
+        self.assertIn("a.js", self.graph["files"])
+        (self.root / "a.js").unlink()
+        self.lane(target=self.root)
+        self.note(source.GIT_GONE)
+        self.assertNotIn("a.js", self.graph["files"])
+        self.assertEqual(self.cov["skipped"], {"error": 1})
+
+    def test_git_that_lists_nothing(self):
+        self.fill()
+        with mock.patch.object(source.core, "git_ls_files", lambda root: []):
+            self.lane(target=self.root)
+        self.assertIn("a.js", self.graph["files"])
+        self.note(source.GIT_EMPTY)
+
+    def test_odd_git_entries(self):
+        self.put("sub/a.js", "")
+        key = FT.SECRETS["aws-key"]
+        self.put(f"{key}.js", "app.get('/x', h)")
+        names = ["../out.js", "sub", f"{key}.js"]
+        with mock.patch.object(source.core, "git_ls_files", lambda root: names):
+            self.lane(target=self.root)
+        self.assertEqual(self.graph["files"], ["<secret:aws-key>.js"])
+        self.assertEqual(self.keys("source.route", "<secret:aws-key>.js"), ["GET /x"])
+        self.assertEqual(sum(self.cov["skipped"].values()), 2)
+        with mock.patch.object(source.core, "git_ls_files", lambda root: ["sub/a.js"] * 3), \
+                mock.patch.dict(safety.LIMITS, files=2):
+            self.lane(target=self.root)
+        self.assertEqual(self.cov["stoppedBy"], "file-limit")
+
+    def test_another_folder_never_asks_git(self):
+        with mock.patch.object(source.core, "git_ls_files", side_effect=AssertionError):
+            self.lane({"node_modules/a.js": ""})
+        self.assertEqual(self.graph["files"], ["node_modules/a.js"])
+
+    def test_the_filter_is_the_one_of_status(self):
+        from bp import status
+        self.fill()
+        with mock.patch.object(source.core, "git_ls_files", lambda root: None):
+            self.lane(target=self.root)
+        with mock.patch.object(status.subprocess, "run", side_effect=OSError):
+            files = status.repo_files(self.root, plan.load_plan(self.root))
+        self.assertEqual(self.graph["files"], [f for f in files if not f.startswith(".blueprint/")])
+
+
+# ------------------------------------------------------------------------------------------------ leaks, determinism
+
+class LeakTest(Base):
+    def test_machine_paths_in_the_target_are_left_out(self):
+        here = self.repo.as_posix()
+        self.lane({"a.js": f"import '{here}/b.js'; import '{here}/c.js'; import '/src/main.js'; import '/home/zz-nobody/x.js'\n"
+                           f"app.get('/r={here}/b.js', h)\napp.get('/ok', h) // {here}\n",
+                   "b.js": "", "s.prisma": f'model A {{\n  @@map("{here}")\n}}\n'})
+        self.assertEqual(self.graph["unresolved"], {"a.js": ["/home/zz-nobody/x.js", "/src/main.js"]})
+        self.assertEqual(self.graph["routes"], {"a.js": ["GET /ok"]})
+        self.note("2 import specifiers name a path on this machine and were left out")
+        self.note("1 route paths name a path on this machine and were left out")
+        self.note("1 table names name a path on this machine and were left out")
+        self.assertEqual(self.keys("source.table"), [])
+        self.note("1 excerpts of lines that name a path on this machine and were left out")
+        self.assertIsNone(self.one("source.route", "GET /ok")["source"]["excerpt"])
+        stored = "".join(TC.project_text(self.root).values())
+        machine = TC.machine_strings(self.tmp)
+        self.assertFalse([m for m in machine if m in stored])
+        self.assertTrue([m for m in machine if m in json.dumps({"x": here})])  # positive control
+
+    def test_nothing_of_the_machine_or_a_secret_is_stored(self):
+        for name in ("a repo", "ünï code"):
+            repo = self.tmp / name
+            _, facts = FT.make_repo(repo)
+            self.lane(target=repo)
+            for seed in facts["seeds"].values():
+                with contextlib.suppress(BlueprintError):
+                    trace.trace(self.root, seed, SID)
+            for rel, text in TC.project_text(self.root).items():
+                if rel.endswith("blueprint.json"):
+                    continue
+                self.assertFalse([m for m in TC.machine_strings(self.tmp) if m in text], rel)
+                for never in facts["never_stored"]:
+                    self.assertNotIn(never, text, rel)
+        planted = json.dumps({"p": str(self.tmp), "q": facts["never_stored"][0]})
+        self.assertTrue([m for m in TC.machine_strings(self.tmp) if json.dumps(m)[1:-1] in planted])
+        self.assertIn(facts["never_stored"][0], planted)
+
+    def test_no_part_of_a_private_key_is_stored(self):
+        body = ["Fixture" + str(i) * 41 + "Ab+/" for i in range(4)] + ["Short0" + "==" ]
+        head, tail = FT.SECRETS["private-key"].split("\n")[0], FT.SECRETS["private-key"].split("\n")[-1]
+        for at in (0, 7, 30, 99):
+            lines = [x[:at] + f" process.env.K{i} " + x[at:] for i, x in enumerate([head[:-5] + "-----"] + body + [tail])]
+            lines = [head, *lines[1:-1], tail + " process.env.LAST"]
+            self.lane({"k.js": "\n".join(lines), "k.md": "\n".join([head, *body, tail])})
+            self.assertIn("K2", self.keys("source.env"))
+            stored = "".join(TC.project_text(self.root).values())
+            for part in body:
+                for i in range(0, len(part) - 6, 5):
+                    self.assertNotIn(part[i:i + 7], stored, (at, part))
+        self.assertIn(body[0][5:12], "\n".join(lines))  # positive control
+
+    def test_two_runs_give_the_same_bytes(self):
+        FT.make_repo(self.repo)
+        folder = evidence.study_dir(self.root, SID)
+
+        def stored():
+            self.lane()
+            trace.trace(self.root, "GET /items", SID)
+            shutil.copyfile(folder / "traces" / "get-items.json", folder / "t.json")
+            shutil.rmtree(folder / "traces")
+            return [(folder / n).read_bytes() for n in ("evidence.jsonl", "graph.json", "t.json")]
+        first = stored()
+        real = os.walk
+
+        def backwards(*a, **kw):
+            for base, dirs, files in real(*a, **kw):
+                dirs.reverse()
+                yield base, dirs, files[::-1]
+        with mock.patch.object(safety.os, "walk", backwards):
+            again = stored()
+        self.assertEqual(first, again)
+        self.assertNotIn(b"\r", first[1])
+
+    def test_line_endings_do_not_change_the_facts(self):
+        text = "import {\n a\n} from './b'\napp.get('/x', h)\n/* c\n */\nprocess.env.A\n"
+        self.lane({"a.js": text, "b.js": ""})
+        one = [(r["kind"], r["key"], r["source"]["line"], r["source"]["digest"]) for r in self.recs if r["source"]["path"]]
+        self.lane({"a.js": text.replace("\n", "\r\n")})
+        self.assertEqual(one, [(r["kind"], r["key"], r["source"]["line"], r["source"]["digest"]) for r in self.recs
+                               if r["source"]["path"]])
+
+
+# ------------------------------------------------------------------------------------------------ study trace
+
+class TraceTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.root / "repo"
+
+    def fixture(self):
+        _, facts = FT.make_repo(self.repo)
+        self.lane()
+        return facts
+
+    def chain(self, n=9):
+        """c0 -> c1 -> ... ; t.test.js -> helper.js -> c0."""
+        files = {f"c{i}.js": f"import './c{i + 1}'\nprocess.env.E{i}\n" for i in range(n)}
+        files[f"c{n}.js"] = ""
+        files.update({"helper.js": "import './c3'", "t.test.js": "import './helper'", "far.test.js": "import './t.test'"})
+        self.lane(files)
+
+    def test_the_fixture_trace(self):
+        facts = self.fixture()
+        for seed, want in facts["trace"].items():
+            got = self.trace(seed)
+            self.assertEqual({k: got[k] for k in ("files", "env", "tables")}, {k: want[k] for k in ("files", "env", "tables")})
+            self.assertEqual(got["seed"], seed)
+            stored = json.loads((evidence.study_dir(self.root, SID) / "traces" / "get-items.json").read_text("utf-8"))
+            self.assertEqual(stored, got)
+            self.assertEqual(set(stored), {"seed", "files", "env", "tables", "limitations"})
+
+    def test_every_form_of_seed(self):
+        facts = self.fixture()
+        for form, seed in facts["seeds"].items():
+            if facts["seed_files"][form]:
+                got = [f["path"] for f in self.trace(seed)["files"] if f["role"] == "seed"]
+                self.assertEqual(got, facts["seed_files"][form], form)
+            else:
+                e = self.fails("seed-not-found", self.trace, seed)
+                self.assertEqual(e.code, 1)
+        for seed, want in (("/items", ["src/routes/items.js"]), ("get /items/{x}", ["app/items/[id]/page.tsx", "src/routes/items.js"]),
+                           ("GET /items/:id", ["app/items/[id]/page.tsx", "src/routes/items.js"]), ("GET /ping-any", ["src/server.js"]),
+                           ("ANY /ping-any", ["src/server.js"]), ("./src/db.js", ["src/db.js"]), ("src\\db.js", ["src/db.js"]),
+                           ("repo/src/db.js", ["src/db.js"]), ("GET /docs/{a*}", ["app/docs/[...slug]/page.tsx"])):
+            self.assertEqual([f["path"] for f in self.trace(seed)["files"] if f["role"] == "seed"], want, seed)
+        for seed in ("PUT /items", "GET /docs/{a}", "GET /item", "ANY /items", "validateIte("):
+            self.fails("seed-not-found", self.trace, seed)
+
+    def test_a_definition_wins_over_a_mention(self):
+        self.lane({"a.js": "thing()", "b.js": "function thing() {}", "c.md": "function thing", "d.js": "function things() {}"})
+        self.assertEqual([f["path"] for f in self.trace("thing")["files"]], ["b.js"])
+        self.assertEqual([f["path"] for f in self.trace("hing()")["files"]], ["a.js", "b.js"])
+
+    def test_depths_and_roles(self):
+        self.chain()
+        got = {f["path"]: (f["role"], f["depth"]) for f in self.trace("c3.js", 2)["files"]}
+        self.assertEqual(got, {"c3.js": ("seed", 0), "c4.js": ("uses", 1), "c5.js": ("uses", 2), "c2.js": ("used-by", 1),
+                               "helper.js": ("used-by", 1), "c1.js": ("used-by", 2), "t.test.js": ("test", 1),
+                               "far.test.js": ("test", 2)})
+        result = self.trace("c3.js", 2)
+        self.assertEqual(result["env"], ["E1", "E2", "E3", "E4", "E5"])
+        self.assertIn("imports deeper than 2 steps were not followed", result["limitations"])
+        self.assertIn("files that use the seed over more than 2 steps were not followed", result["limitations"])
+        self.assertEqual(sum(f["role"] == "uses" for f in self.trace("c3.js", 6)["files"]), 6)
+        self.assertEqual(self.trace("c3.js", 6)["limitations"],
+                         ["files that use the seed over more than 2 steps were not followed"])
+        for bad in (0, 7, -1, True, None):
+            self.assertEqual(self.fails("usage", self.trace, "c3.js", bad).code, 64)
+
+    def test_a_test_two_imports_away(self):
+        self.lane({"a.js": "", "h.js": "import './a'", "i.js": "import './h'", "j.js": "import './i'", "t.test.js": "import './j'",
+                   "k.js": "import './j'", "u.test.js": "import './k'", "v.test.js": "import './u.test'"})
+        got = {f["path"]: (f["role"], f["depth"]) for f in self.trace("a.js")["files"]}
+        self.assertEqual(got, {"a.js": ("seed", 0), "h.js": ("used-by", 1), "i.js": ("used-by", 2), "t.test.js": ("test", 2)})
+
+    def test_a_cycle_ends(self):
+        self.lane({"a.js": "import './b'", "b.js": "import './a'"})
+        self.assertEqual([(f["path"], f["role"]) for f in self.trace("a.js", 6)["files"]], [("a.js", "seed"), ("b.js", "uses")])
+
+    def test_the_records(self):
+        self.fixture()
+        before = evidence.load(self.root, SID)
+        self.trace("GET /items")
+        new = [r for r in evidence.load(self.root, SID) if r["kind"] == "trace.file"]
+        self.assertEqual(len(new), 9)
+        route = [r["id"] for r in before if r["key"] == "GET /items"]
+        by_path = {r["source"]["path"]: r for r in new}
+        for path, r in by_path.items():
+            self.assertEqual(evidence.validate_record(r), [])
+            self.assertEqual((r["key"], r["basis"], r["links"]), (f"GET /items -> {path}", "derived", route))
+            self.assertEqual(r["source"]["digest"] is None, bool(r["limitations"]), path)
+        self.assertEqual(by_path["src/db.js"]["data"], {"role": "uses", "depth": 1})
+        self.assertEqual(by_path["src/db.js"]["source"]["digest"], engine.proof_digest_bytes((self.repo / "src/db.js").read_bytes()))
+        counts = evidence.load_study(self.root, SID)["counts"]
+        self.assertEqual((counts["evidence"], counts["byKind"]["trace.file"]), (len(before) + 9, 9))
+        log = (self.root / ".blueprint/log.jsonl").read_text("utf-8").splitlines()
+        self.assertEqual(json.loads(log[-1])["event"], "trace")
+        self.trace("GET /items")
+        self.assertEqual(len(evidence.load(self.root, SID)), len(before) + 9)
+
+    def test_superseded_records_are_not_facts(self):
+        self.lane({"a.js": "process.env.OLD\nprocess.env.NEW"})
+        path = evidence.study_dir(self.root, SID) / "evidence.jsonl"
+        recs = [dict(r, superseded=True) if r["key"] == "OLD" else r for r in evidence.load(self.root, SID)]
+        path.write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+        self.assertEqual(self.trace("a.js")["env"], ["NEW"])
+
+    def test_more_seeds_than_the_limit(self):
+        self.lane({f"f{i:02}.js": "app.get('/x', h)" for i in range(23)})
+        got = self.trace("GET /x")
+        self.assertEqual([f["path"] for f in got["files"]], [f"f{i:02}.js" for i in range(20)])
+        self.assertEqual(got["limitations"], ["23 files match the seed; only the first 20 were traced"])
+
+    def test_the_evidence_limit(self):
+        self.chain()
+        with mock.patch.dict(safety.LIMITS, evidencePerKind=2):
+            got = self.trace("c3.js")
+        self.assertIn("only the first 2 files have a record: the study is at its evidence limit", got["limitations"])
+        self.assertEqual(sum(r["kind"] == "trace.file" for r in evidence.load(self.root, SID)), 2)
+        self.assertGreater(len(got["files"]), 2)
+
+    def test_a_long_seed_keeps_the_path_in_the_key(self):
+        seed = "x" * 300
+        self.lane({"dir/a.js": seed, "dir/b.js": seed})
+        self.trace(seed)
+        found = [r["key"] for r in evidence.load(self.root, SID) if r["kind"] == "trace.file"]
+        self.assertEqual(sorted(k.rsplit(" -> ")[1] for k in found), ["dir/a.js", "dir/b.js"])
+        self.assertLessEqual(max(map(len, found)), 200)
+
+    def test_a_target_that_is_not_in_the_project(self):
+        out = self.tmp / "out"
+        self.lane({"a.js": "function thing() {}\napp.get('/x', h)"}, target=out)
+        self.trace("GET /x")
+        self.trace("a.js")
+        e = self.fails("seed-not-found", self.trace, "thing")
+        self.assertIn("not in this project", e.message)
+
+    def test_a_target_replaced_by_a_link_is_not_searched(self):
+        self.lane({"a.js": "function thing() {}"})
+        out = self.tmp / "out"
+        shutil.move(self.repo, out)
+        if not FA._link(self.repo, out, True):
+            self.skipTest("cannot make a link here")
+        self.fails("seed-not-found", self.trace, "thing")
+
+    def test_the_project_root_is_searched_without_its_blueprint_folder(self):
+        self.repo = self.root
+        self.put(".blueprint/x.js", "function thing() {}")
+        self.put(".git/x.js", "function thing() {}")
+        with mock.patch.object(source.core, "git_ls_files", lambda root: None):
+            self.lane({"a.js": "thing()"}, target=self.root)
+        path = evidence.study_dir(self.root, SID) / "graph.json"
+        self.graph["files"] += [".blueprint/x.js", ".git/x.js"]
+        path.write_text(json.dumps(self.graph), encoding="utf-8")
+        self.assertEqual([f["path"] for f in self.trace("thing")["files"]], ["a.js"])
+
+    def test_files_that_changed_or_went_away_are_said(self):
+        self.lane({"a.js": "process.env.A; thing", "b.js": "thing"})
+        self.put("a.js", "process.env.A; thing()", self.repo)
+        (self.repo / "b.js").unlink()
+        self.assertEqual(self.trace("thing")["limitations"], ["1 files could not be read when the seed was looked for",
+                                                              "1 files that match the seed changed after the study"])
+
+    def test_a_search_that_runs_out_of_time(self):
+        self.lane({"a.js": "thing", "b.js": "thing"})
+        with mock.patch.dict(safety.LIMITS, totalBytes=5):
+            got = self.trace("thing")
+        self.assertEqual([f["path"] for f in got["files"]], ["a.js"])
+        self.assertEqual(got["limitations"], ["the search for the seed was stopped by the byte-limit"])
+
+    def test_a_truncated_study_and_open_imports_are_said(self):
+        self.lane({"a.js": "import 'x'; import 'y'"})
+        path = evidence.study_dir(self.root, SID) / "study.json"
+        study = json.loads(path.read_text("utf-8"))
+        study["coverage"]["truncated"] = True
+        path.write_text(json.dumps(study), encoding="utf-8")
+        got = self.trace("a.js")["limitations"]
+        self.assertEqual(len(got), 2)
+        self.assertIn("stopped by a limit", got[0])
+        self.assertIn("2 imports", got[1])
+        self.assertTrue(all(r["coverage"] == "partial" for r in evidence.load(self.root, SID) if r["kind"] == "trace.file"))
+
+    def test_seeds_that_are_refused(self):
+        self.lane({"a.js": "x"})
+        for seed in ("", "  ", "a\nb", "x" * 501, str(self.root / "a.js"), self.root.as_posix()):
+            e = self.fails("usage", self.trace, seed)
+            self.assertEqual(e.code, 64)
+            self.assertNotIn(str(self.root), e.message + str(e.next))
+            self.assertNotIn(self.root.as_posix(), e.message + str(e.next))
+
+    def test_a_secret_in_the_seed_is_not_stored(self):
+        key = FT.SECRETS["aws-key"]
+        self.lane({"a.js": f"x = '{key}'"})
+        self.assertEqual(self.trace(key)["seed"], "<secret:aws-key>")
+        self.assertNotIn(key, "".join(TC.project_text(self.root).values()))
+        self.assertNotIn(key.lower(), " ".join(TC.project_text(self.root)))
+
+    def test_device_names(self):
+        for seed, want in (("con", "x-con.json"), ("LPT1", "x-lpt1.json"), ("console", "console.json"), ("é", "x.json")):
+            self.assertEqual(trace._file_name(seed), want)
+
+    def test_error_identifiers(self):
+        self.fails("study-not-found", self.trace, "x", 3, "S-none")
+        self.fails("study-not-found", self.trace, "x", 3, "../x")
+        self.lane({"a.js": "x"})
+        graph = evidence.study_dir(self.root, SID) / "graph.json"
+        with mock.patch.dict(safety.LIMITS, laneFileBytes=10):
+            self.assertIn("larger", self.fails("bad-study", self.trace, "a.js").message)
+        graph.unlink()
+        e = self.fails("target-unsupported", self.trace, "a.js")
+        self.assertEqual((e.code, e.message), (1, f"study {SID} has no import graph; run study source on its target first"))
+        self.assertEqual(e.next, "run study source on the studied folder, then run the same command again")
+        self.assertFalse((graph.parent / "traces").exists())
+
+    def test_a_study_written_again_meanwhile(self):
+        self.lane({"a.js": "x"})
+        graph = evidence.study_dir(self.root, SID) / "graph.json"
+        real = trace._records
+
+        def again(*args):
+            graph.write_text(graph.read_text("utf-8") + " ", encoding="utf-8")
+            return real(*args)
+        with mock.patch.object(trace, "_records", again):
+            self.fails("state-busy", self.trace, "a.js")
+        self.assertFalse((graph.parent / "traces").exists())
+        self.assertFalse([r for r in evidence.load(self.root, SID) if r["kind"] == "trace.file"])
+
+    def test_something_in_the_way_writes_nothing(self):
+        self.lane({"a.js": "x"})
+        folder, out = evidence.study_dir(self.root, SID), self.tmp / "elsewhere"
+        out.mkdir()
+        good = (folder / "evidence.jsonl").read_bytes()
+        if FA._link(folder / "traces", out, True):
+            self.fails("write-failed", self.trace, "a.js")
+            self.assertEqual(list(out.iterdir()), [])
+            os.rmdir(folder / "traces") if os.name == "nt" else os.unlink(folder / "traces")
+        (folder / "traces").write_text("x")
+        self.fails("write-failed", self.trace, "a.js")
+        (folder / "traces").unlink()
+        (folder / "traces" / "a-js.json").mkdir(parents=True)
+        self.fails("write-failed", self.trace, "a.js")
+        self.assertEqual((folder / "evidence.jsonl").read_bytes(), good)
+        shutil.rmtree(folder / "traces")
+        (folder / "evidence.jsonl").unlink()
+        (folder / "evidence.jsonl").mkdir()
+        self.fails("write-failed", self.trace, "a.js")
+        self.assertFalse((folder / "traces").exists())
+
+    def test_a_disk_that_refuses_is_write_failed(self):
+        self.lane({"a.js": "x"})
+        for name in ("append_held", "write_text"):
+            with mock.patch.object(evidence, name, side_effect=PermissionError(13, "Permission denied")):
+                self.fails("write-failed", self.trace, "a.js")
+
+    def test_the_lock_is_held_once_and_only_to_write(self):
+        self.lane({"a.js": "thing"})
+        real, held = core.state_lock, []
+
+        @contextlib.contextmanager
+        def lock(root):
+            with real(root):
+                held.append(1)
+                with mock.patch.object(engine.Target, "read", side_effect=AssertionError):
+                    yield
+        with mock.patch.object(core, "state_lock", lock):
+            self.trace("thing")
+        self.assertEqual(held, [1])
+
+    def test_the_command(self):
+        self.fixture()
+        done = S.run_script(S.LAUNCHER, ["study", "trace", "GET /items", "--study", SID, "--root", self.root], self.root)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        for want in (f"Trace of GET /items in {SID}: 9 files.", "seed:\n  src/routes/items.js", "used-by:\n  src/server.js\n    bin/cli.js",
+                     "tables: items, users", f"Written to .blueprint/studies/{SID}/traces/get-items.json."):
+            self.assertIn(want, done.stdout)
+        done = S.run_script(S.LAUNCHER, ["study", "trace", "GET /items", "--study", SID, "--json", "--root", self.root], self.root)
+        got = json.loads(done.stdout)
+        self.assertEqual((got["ok"], got["command"], len(got["data"]["files"])), (True, "study trace", 9))
+        for args, code in ((["x-none-x"], 1), (["a", "--depth", "9"], 64)):
+            done = S.run_script(S.LAUNCHER, ["study", "trace", *args, "--study", SID, "--root", self.root], self.root)
+            self.assertEqual(done.returncode, code, done.stderr)
+
+    def test_the_study_command(self):
+        FT.make_repo(self.repo)
+        done = S.run_script(S.LAUNCHER, ["study", "source", self.repo, "--own", "--id", SID, "--root", self.root], self.root)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("118 evidence records", done.stdout)
+
+    def test_the_list_of_readable_files_is_the_lanes(self):
+        self.assertEqual(set(trace.CODE_EXT), set(data_scan.SCAN_EXT))
+        self.assertEqual(set(trace.TEXT_EXT), set(data_scan.SCAN_EXT) | set(source.MANIFEST_EXT))
+        self.assertEqual(trace.TEXT_NAMES, source.MANIFEST_NAMES)
+
+
+# ------------------------------------------------------------------------------------------------ damage
+
+def keys_read(path):
+    """The keys a module reads (test_evidence.keys_read, for one of these two modules)."""
+    with mock.patch.object(TE, "OWN_SOURCES", (path,)):
+        return TE.keys_read()
+
+
+class DamageTest(Base):
+    """`study trace` over damaged files: only a BlueprintError may come out, and only the errors of 7.2."""
+
+    ALLOWED = {"seed-not-found", "bad-study", "write-failed", "target-unsupported", "study-not-found"}
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.root / "repo"
+        self.lane({"a.js": "import './b'; import 'x'\napp.get('/x', h)\nprocess.env.A", "b.js": "", "a.test.js": "import './a'"})
+        self.folder = evidence.study_dir(self.root, SID)
+        self.good = {n: (self.folder / n).read_bytes() for n in ("graph.json", "study.json", "evidence.jsonl")}
+
+    def restore(self):
+        for name, data in self.good.items():
+            path = self.folder / name
+            shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink(missing_ok=True)
+            path.write_bytes(data)
+
+    def run_all(self, what, seeds=("GET /x", "a.js", "import")):
+        seen = set()
+        for seed in seeds:
+            args = types.SimpleNamespace(seed=seed, study=SID, depth=3, json=True, cmd="study trace")
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    trace.command("trace", args, self.root)
+                json.loads(out.getvalue())
+                seen.add("ok")
+            except BlueprintError as e:
+                self.assertIn(e.error, self.ALLOWED, what)
+                seen.add(e.error)
+        return seen
+
+    def sweep(self, name, obj, write, seeds):
+        n, seen = 0, set()
+        obj = dict(dict.fromkeys(keys_read(OWN_SOURCES[1])), **obj)  # every key the module names, there or not
+        for spot, value, new in TE.damaged(obj):
+            (self.folder / name).write_text(write(new), encoding="utf-8")
+            seen |= self.run_all((name, spot, value), seeds)
+            self.restore()
+            n += 1
+        return n, seen
+
+    def test_every_type_at_every_place_of_the_graph(self):
+        n, seen = self.sweep("graph.json", json.loads(self.good["graph.json"]), json.dumps, ("GET /x", "import"))
+        self.assertGreater(n, 200)
+        self.assertIn("ok", seen)
+        self.assertIn("seed-not-found", seen)
+
+    def test_every_type_at_every_place_of_the_study_and_a_record(self):
+        self.sweep("study.json", json.loads(self.good["study.json"]), json.dumps, ("import",))
+        lines = self.good["evidence.jsonl"].decode().splitlines()
+        rec = next(r for r in map(json.loads, lines) if r["kind"] == "source.route")
+        rest = [x for x in lines if json.loads(x)["id"] != rec["id"]]
+        self.sweep("evidence.jsonl", rec, lambda r: "\n".join(rest + [json.dumps(r)]) + "\n", ("GET /x",))
+
+    def test_every_type_at_every_place_of_a_manifest(self):
+        keys = keys_read(OWN_SOURCES[0])
+        self.assertLessEqual({"main", "bin", "scripts", "dependencies", "devDependencies", "compilerOptions", "paths"}, set(keys))
+        for name, obj in (("package.json", {"main": "a.js", "bin": {"x": "b.js"}, "scripts": {"start": "node a.js"},
+                                            "dependencies": {"next": "1"}, "devDependencies": {"vue": "1"}}),
+                          ("tsconfig.json", {"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["./*"]}}})):
+            extra = [k for k in keys if k in ("start", "main", "bin", "paths", "baseUrl", "compilerOptions", "dependencies")]
+            for spot, value, new in TE.damaged(obj, extra):
+                self.lane({name: json.dumps(new), "z.js": "app.get('/last', h)"})
+                self.assertEqual(self.cov["skipped"], {}, (spot, value))
+                self.one("source.route", "GET /last")
+
+    def test_wrong_types_are_read_as_empty_and_said(self):
+        for new in ({"files": 5, "routes": {"a.js": ["GET /x", 5]}}, {"routes": {"a.js": ["GET /x"]}, "imports": []},
+                    {"files": [], "routes": {"a.js": ["GET /x"], "../b": []}, "imports": {}, "unresolved": {}, "tests": []}):
+            (self.folder / "graph.json").write_text(json.dumps(new), encoding="utf-8")
+            got = self.trace("GET /x")
+            self.assertEqual([f["path"] for f in got["files"]], ["a.js"])
+            self.assertIn("parts of graph.json have a wrong type and were read as empty", got["limitations"])
+
+    def test_paths_that_are_no_paths(self):
+        key = FT.SECRETS["aws-key"]
+        bad = ["../x.js", "/etc/x.js", "C:/x.js", "a/C:/x.js", "a\\x.js", "", ".", "a\nb", key + ".js", "x" * 5000]
+        graph = {"files": ["a.js"], "imports": {"a.js": bad}, "unresolved": {}, "routes": {}, "tests": []}
+        (self.folder / "graph.json").write_text(json.dumps(graph), encoding="utf-8")
+        got = self.trace("a.js")
+        self.assertEqual([f["path"] for f in got["files"]], ["a.js"])
+        self.assertEqual(got["limitations"], ["parts of graph.json have a wrong type and were read as empty"])
+
+    def test_text_that_is_no_graph(self):
+        for data in (b"", b"{", b"[]", b"5", b"null", b"\xff\xfe", b'{"files": NaN}', b"[" * 200000, b'{"a":1}}'):
+            (self.folder / "graph.json").write_bytes(data)
+            self.assertEqual(self.run_all(data[:20]), {"bad-study"}, data[:20])
+
+    def test_something_else_in_place_of_each_file(self):
+        out = self.tmp / "out"
+        out.mkdir()
+        self.put("f.json", self.good["graph.json"], out)
+        for name in self.good:
+            kinds = [lambda p: p.mkdir(), lambda p: FA._link(p, out, True), lambda p: FA._link(p, out / "f.json", False)]
+            if hasattr(os, "mkfifo"):
+                kinds.append(os.mkfifo)
+            for make in kinds:
+                path = self.folder / name
+                path.unlink()
+                if make(path) is not False:
+                    seen = self.run_all(name)
+                    self.assertNotIn("ok", seen, name)
+                    if name == "graph.json":
+                        self.assertEqual(seen, {"bad-study"})
+                if path.exists() or path.is_symlink() or os.path.lexists(path):
+                    os.rmdir(path) if os.name == "nt" and path.is_dir() else path.rmdir() \
+                        if path.is_dir() and not path.is_symlink() else os.unlink(path)
+                path.write_bytes(self.good[name])
+
+    def test_the_launcher_never_reports_an_incident(self):
+        for data in (b"[" * 200000, b'{"files": {"a": 1}, "imports": [[]], "routes": "x", "tests": {}, "unresolved": 5}'):
+            (self.folder / "graph.json").write_bytes(data)
+            done = S.run_script(S.LAUNCHER, ["study", "trace", "import", "--study", SID, "--root", self.root], self.root)
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertNotIn("Traceback", done.stderr)
+
+
+# ------------------------------------------------------------------------------------------------ package rules
+
+class PackageTest(unittest.TestCase):
+    def test_nothing_is_run_and_git_is_asked_once(self):
+        for path in OWN_SOURCES:
+            src = path.read_text(encoding="utf-8")
+            for bad in ("import subprocess", "subprocess.", "os.system", "ctypes", "importlib", "_git(", "extractall", ".extract(",
+                        "urllib", "socket", "http.client", "open("):
+                self.assertNotIn(bad, src, f"{path.name}: {bad}")
+            self.assertIsNone(re.search(r"(?<![\w.])(exec|eval|compile|__import__)\(", src), path.name)
+            self.assertEqual(len(re.findall(r"git_ls_files\(", src)), 1 if path.name == "source.py" else 0)
+            self.assertNotRegex(src, r"(?m)^\s*(from|import) .*\b(web|jsscan|desktop|mobile|datafiles|asar|dex)\b")
+        self.assertNotIn("source", re.findall(r"(?m)^from bp\.study import (.*)$", OWN_SOURCES[1].read_text("utf-8"))[0])
+
+    def test_python_3_10_can_read_the_files(self):
+        import ast
+        for path in OWN_SOURCES + (Path(__file__),):
+            ast.parse(path.read_text(encoding="utf-8"), feature_version=(3, 10))
+
+
+# pattern -> [(prefix, filler, terminator)], how: "scan" through safety.finditer, "match" from offset 0, "hop" search from
+# hit to hit as the scanners do
+REGEX_CASES = {
+    r"[\"'`/]": ("hop", "/", "a", "/"), r"[\"'`/{}]": ("hop", "{", "a", "}"), r"[\"'#]": ("hop", "#", "a", "'"),
+    r"[\"'#/]": ("hop", "/", "a", "'"), r"[\"'/-]": ("hop", "-", "a", "'"), r"[\"\\\n]": ("hop", "\\", "a", '"'),
+    r"['\\\n]": ("hop", "\\", "a", "'"), r"[`\\$]": ("hop", "$", "a", "`"), r"[/\\\n\[\]]": ("hop", "[", "a", "/"),
+    r"/\*|\*/": ("hop", "/*", "/", "*/"), r"[()]": ("hop", "(", "a", ")"),
+    r"\s*": ("match", " ", " ", "a"), r"(?:[ \t\f]|\\\r?\n)*": ("match", " ", "\\\n", "a"), r"[\w$\s,{}*]*": ("match", "a ", "a", "("),
+    r"[\w.]+": ("match", "a", ".", "("), r"\w+": ("scan", "a", "a", " "),
+    r"(^|/)(tests?|__tests__|spec)/": ("scan", "/test", "/", "/"),
+    r"\.(test|spec)\.[cm]?[jt]sx?\Z|\Atest_.*\.py\Z|_test\.(go|py)\Z": ("scan", "test_", ".py", ".py"),
+    r",(?=\s*[}\]])": ("hop", ",", " ", "}"),
+    r"\b(import|export|require)\b": ("scan", "import ", "t", " "), r"\b(import|from)\b": ("scan", "from ", "m", " "),
+    r"from[ \t]+(?:([\w.]+)[ \t]+|(\.+))import\b": ("match", "from .", ".", " import"),
+    r"\bmod\s+([A-Za-z_]\w*)\s*;": ("scan", "mod ", "a", ";"), r"\bimport\b": ("scan", "import ", "t", " "),
+    r"\.(get|post|put|patch|delete|head|options|all|use)\s*[(<]": ("scan", ".get", " ", "("),
+    r"@[\w.]{1,200}\.(route|get|post|put|patch|delete|head|options|trace)\s*\(": ("scan", "@a.", "a.", ".get("),
+    r"\bpath\s*\(": ("scan", "path", " ", "("), r"(?:path|rule|route)\s*=\s*": ("match", "path", " ", "="),
+    r"methods\s*=\s*": ("match", "methods", " ", "="), r"\.route\s*\(": ("scan", ".route", " ", "("),
+    r"[\w:]*\b(get|post|put|patch|delete|head|options|trace|any)\s*\(": ("match", "a::", "get", "("),
+    r"\s*\.\s*(get|post|put|patch|delete|head|options|trace)\s*\(": ("match", " .", " ", "get("),
+    r"\b(get|post|put|patch|delete)\b": ("scan", "get ", "t", " "),
+    r"\bexport\s+(?:async\s+function|function|const)\s+(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b":
+        ("scan", "export const ", " ", "GET"),
+    r"[A-Za-z0-9][A-Za-z0-9._-]*": ("match", "a", "-", " "), r"[\"']?([\w.-]+)[\"']?\s*=(?!=)": ("match", "a", "a", "="),
+    r"(?:require\s+)?(github\.com/[\w.-]+/[\w.-]+)(?:/v[0-9]+)?\s+v": ("match", "github.com/a/", "a", " v"),
+    r"module\s+[\"`]?([^\s\"`]+)": ("match", "module ", " ", "a"), r"gem\s*(?:\(\s*)?[\"']rails[\"']": ("match", "gem", " ", "'rails'"),
+    r"flutter\s*:|sdk\s*:\s*[\"']?flutter\b": ("match", "sdk", " ", ": flutter"),
+    r"(?:model|view)\s+\w+\s*\{": ("match", "model ", "a", "{"),
+    r"\bif\s*(?:\(\s*)?__name__\s*==\s*[\"']__main__[\"']": ("scan", "if ", " ", "__name__"),
+    r"\bfn\s+main\s*\(": ("scan", "fn main", " ", "("), r"\bfunc\s+main\s*\(": ("scan", "func main", " ", "("),
+    r"(?:([A-Za-z]{1,10})[ \t]{1,20})?(/\S{0,500})": ("match", "GET ", "/", " "),
+    r"\{[^{}/*]{0,500}(\*?)\}": ("scan", "{", "a", "}"), r"(?:con|prn|aux|nul|com[0-9]|lpt[0-9])": ("match", "com", "1", ""),
+}
+
+
+class LinearTest(Base):
+    BOUND = 10.0
+
+    def timed(self, what, fn, *args):
+        started = time.monotonic()
+        out = fn(*args)
+        self.assertLess(time.monotonic() - started, self.BOUND, what)
+        return out
+
+    def test_every_regex_is_in_the_table(self):
+        seen = {p for path in OWN_SOURCES for p in TC._literal_patterns(path)}
+        self.assertEqual(seen, set(REGEX_CASES))
+
+    def test_every_regex_is_linear_as_it_is_used(self):
+        for pattern, (how, prefix, filler, term) in REGEX_CASES.items():
+            rx = re.compile(pattern)
+            fn = {"scan": lambda t, rx=rx: sum(1 for _ in safety.finditer(rx, t)), "match": rx.match,
+                  "hop": lambda t, rx=rx: sum(1 for _ in rx.finditer(t))}[how]
+            for i, text in enumerate(TC.worst_cases(prefix, filler, term)):
+                self.timed((pattern, i), fn, text)
+        rx = re.compile(trace.DEFINITION + re.escape("a" * 400) + r"(?!\w)")
+        for text in TC.worst_cases("def ", " ", "a") + TC.worst_cases("def a", "a", "!"):
+            self.timed("definition", lambda t: sum(1 for _ in safety.finditer(rx, t)), text)
+
+    SHORT = 1024 * 1024  # the readers written by hand take a few seconds at 5 MiB: a quadratic one shows here as well
+
+    SCANS = (("js", ("`${", "'", '"', "`", "/*", "//", "= /", "= /[", "{", "`${`", "\\'", "'\\\n", "</", "/", "a/b", "// a\n", "/**/", "a ")),
+             ("python", ("'''", "'", '"\\', "#", "'''\\'''", '""""')), ("rust", ("/*", 'r#"', "'", 'r###"', '"', "#", '"#')),
+             ("go", ("`", "/*", "'")), ("nested", ("/*", "/**/", '"""')), ("sql", ("--", "/*", "'")), ("php", ("#", "/*", "#[")),
+             ("c", ("/*", "/", '"""')), ("hash", ("#", "'")))
+
+    def test_the_scanners_are_linear(self):
+        for family, starts in self.SCANS:
+            for start in starts:
+                for text in TC.worst_cases(start, "a", start)[:2]:
+                    self.timed((family, start), source._scan, text[:self.SHORT], family)
+
+    def test_the_readers_are_linear(self):
+        for fn, family, starts in (
+                (source.js_imports, "js", ("import ", "import{", "import(", "require('", "export a ", "import a from'x';", "import(\"")),
+                (source.py_imports, "python", ("import a,", "from .", "import ", "import a as ", "from a import ", "import a\\\n,")),
+                (source.go_imports, "go", ("import (", 'import "a";', 'import (\n"a"\n', "import a ")),
+                (source.rust_imports, "rust", ("mod ", "mod a;")),
+                (source.js_routes, "js", ("app.get('/a',", "app.get(", "app.get<", " .get('/a',", "app.get('", "router.get(`/a`,")),
+                (lambda s: source.py_routes(s, "urls.py"), "python", (
+                    '@a.route("/a"', '\n@a.route("/a", methods=[', '\n@a.route("/a", methods=["GET",', '\n@a.get("/a")', 'path("a",',
+                    '\n@a.route("/a", methods)', "@a.a.", '\n@a.route("/a",m(methods')),
+                (source.rust_routes, "rust", ('.route("/a", get(', '.route("/a", get(x).get(y)', '.route("/a", get(x))', ".route(")),
+                (lambda s: source.ruby_routes(s, "config/routes.rb"), "hash", ('get "/a"\n', "get ", "get(", "get '")),
+                (source.next_exports, "js", ("export const GET;", "export ", "export async ")),
+                (source.prisma_tables, "c", ("model A {\n", "model A {\n}\n", "\n", "model A {", "model ", "  \n", "@@map(")),
+                (source.sql_tables, "sql", ("create table a;", "create ", "create table ", "create or replace ")),
+                (source.cargo_frameworks, "hash", ("[", "a=\n", "[a.dependencies]\n")),
+                (lambda s: source.python_frameworks("pyproject.toml", s), "hash", ("[", "'a'", "a=\n", "'a'\n"))):
+            for start in starts:
+                for text in TC.worst_cases(start, "a", start)[:1] + TC.worst_cases(start, " ", start)[1:2]:
+                    self.timed((start, family), lambda t: list(fn(source._scan(t, family))), text[:self.SHORT])
+
+    def test_hostile_manifests(self):
+        for text in ("," * 5000000, "{" + ",\n" * 2000000, "/*" * 2000000, '"' * 5000000):
+            with self.assertRaises(ValueError):
+                self.timed(text[:3], source._json, text, True)
+
+    def test_many_tables_and_aliases_stay_inside_the_time_limit(self):
+        sql = "".join(f"create table t{i} (a int);\n" for i in range(3000))
+        words = " ".join(f"from t{i}" for i in range(3000))
+        self.lane({"a.sql": sql, "a.js": words, "tsconfig.json": json.dumps(
+            {"compilerOptions": {"paths": {f"{i}/*": ["*"] for i in range(3000)}}}),
+            "b.ts": "".join(f"import 'x{i}';" for i in range(20000))}, time_limit=60)
+        self.assertLess(self.cov["bytesRead"], 5000000)
+        self.assertIsNotNone(self.graph)
+
+
+if __name__ == "__main__":
+    unittest.main()
