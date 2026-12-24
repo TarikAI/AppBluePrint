@@ -28,6 +28,7 @@ from pathlib import Path
 LEARN_VERSION = "1.0.0"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STACKS_REL = Path("app-blueprint") / "references" / "stacks"
+TOOL_PACKAGE = REPO_ROOT / "app-blueprint" / "scripts" / "bp"
 
 EXIT_OK = 0
 EXIT_FINDINGS = 1
@@ -168,21 +169,24 @@ def store_dir():
 
 
 def _lines(path):
-    """The lines of a file, one at a time, so a huge file is never held whole. A line over LINE_MAX bytes is dropped."""
+    """The lines of a file, one at a time, so a huge file is never held whole. LF, CRLF and a lone CR each end a
+    line (a writer that sees a final CR adds no newline). A line over LINE_MAX bytes is dropped."""
     with open(path, "rb") as f:
-        first = True
+        rest, skipping, first = b"", False, True
         while True:
-            raw = f.readline(LINE_MAX + 1)
-            if not raw:
-                return
-            if len(raw) > LINE_MAX:
-                while raw and not raw.endswith(b"\n"):
-                    raw = f.readline(LINE_MAX)
+            block = f.read(65536)
+            parts = (rest + block).splitlines(True)  # bytes split at LF, CRLF and CR only
+            rest = parts.pop() if block and parts and not parts[-1].endswith((b"\n", b"\r")) else b""
+            for raw in parts:
+                if skipping:  # the tail of an over-long line
+                    skipping = False
+                elif len(raw.rstrip(b"\r\n")) <= LINE_MAX:
+                    yield raw.decode("utf-8-sig" if first else "utf-8", "replace")
                 first = False
-                continue
-            text = raw.decode("utf-8-sig" if first else "utf-8", "replace")
-            first = False
-            yield text
+            if len(rest) > LINE_MAX:
+                rest, skipping = b"", True
+            if not block:
+                return
 
 
 def read_jsonl(path):
@@ -288,6 +292,40 @@ def frame_key(frame):
     return func
 
 
+_TOOL_FILES = {}
+
+
+def tool_files():
+    """The file names of the tool's own code: the launcher and every module of this checkout's bp package.
+    `__init__.py` is left out: the package's hold no function, and the standard library's would pass for them."""
+    if TOOL_PACKAGE not in _TOOL_FILES:
+        names = {p.name for p in TOOL_PACKAGE.rglob("*.py")} - {"__init__.py"}
+        _TOOL_FILES[TOOL_PACKAGE] = names | {"blueprint.py"} if names else set()
+    return _TOOL_FILES[TOOL_PACKAGE]
+
+
+def tool_key(frames):
+    """'file:function' of the innermost frame in the tool's own code, so one failure has one key on every Python
+    version; 'external:<innermost function>' when no frame is the tool's; '' without frames."""
+    if not frames:
+        return ""
+    files = tool_files()
+    if not files:  # no checkout around this file: nothing to tell the frames apart by
+        return frame_key(frames[-1])
+    for frame in reversed(frames):
+        key = frame_key(frame)
+        file, sep, _ = key.partition(":")
+        if sep and file in files:
+            return key
+    func = frame_key(frames[-1]).rsplit(":", 1)[-1]
+    return f"external:{func}" if func else ""
+
+
+def _frames(evidence):
+    frames = evidence.get("frames") if isinstance(evidence, dict) else None
+    return [f for f in frames if isinstance(f, str)] if isinstance(frames, list) else []
+
+
 def _is_1x_tool(rec):
     """A record written by a 1.x single-file tool (versions before 1.9, where the 2.0 modules begin)."""
     m = re.fullmatch(r"(\d{1,4})\.(\d{1,4})(?:\.\d{1,4})?", _s(rec.get("tool")))
@@ -295,12 +333,13 @@ def _is_1x_tool(rec):
 
 
 def incident_observation(rec):
-    frames = [f for f in rec.get("frames") or [] if isinstance(f, str)] if isinstance(rec.get("frames"), list) else []
+    frames = _frames(rec)
     error = _s(rec.get("error")).strip() or "Error"
     command = _s(rec.get("command")).strip() or "unknown"
-    inner = frame_key(frames[-1]) if frames else ""  # SPEC: frames are innermost last
-    if inner and _is_1x_tool(rec):  # 1.x incidents keep their old key, so earlier candidates and decisions still hold
-        inner = inner.rsplit(":", 1)[-1]
+    if frames and _is_1x_tool(rec):  # 1.x incidents keep their old key, so earlier candidates and decisions hold
+        inner = frame_key(frames[-1]).rsplit(":", 1)[-1]  # SPEC: frames are innermost last
+    else:
+        inner = tool_key(frames)
     summary = f"{error} in {inner} during {command}" if inner else f"{error} during {command}"
     return {"id": "inc-" + rec["id"], "source": "incident", "kind": "bug", "part": f"command:{command}",
             "key": f"incident:{error}@{inner or '?'}", "summary": truncate(summary),
@@ -508,13 +547,42 @@ def load_decisions():
         rank = (_s(rec.get("at")), i)
         if cid not in latest or rank >= latest[cid][0]:
             latest[cid] = (rank, rec)
-    return {cid: rec for cid, (_, rec) in latest.items()}
+    return {cid: rec for cid, (_, rec) in sorted(latest.items(), key=lambda kv: kv[1][0])}  # in the order decided
 
 
 def _is_bug_issue(obs):
     ev = obs.get("evidence") if isinstance(obs.get("evidence"), dict) else {}
     labels = ev.get("labels") if isinstance(ev.get("labels"), list) else []
     return "bug" in [_s(x).lower() for x in labels]
+
+
+# a key with a file part, which the current rule can recompute; "<error>@<function>" keys (1.x) are left alone
+_FILE_KEY = re.compile(r"incident:([^@]*)@(?:[^:@]+\.py|external):.*", re.S)
+
+
+def current_key(obs):
+    """The key today's rule gives an observation, from its stored frames; its stored key when that cannot be told."""
+    m = _FILE_KEY.fullmatch(obs["key"])
+    inner = tool_key(_frames(obs.get("evidence"))) if m else ""
+    return f"incident:{m.group(1)}@{inner}" if inner else obs["key"]
+
+
+def group_keys(observations, decisions):
+    """The group of each observation (same order). Observations keep their stored keys; grouping joins the old and
+    new keys of one failure without moving anything out of a decided candidate (SPEC.md, "candidate"):
+    a stored key with a decision stays as it is; any other observation joins the most recently decided stored key
+    that shares its current key, else goes under its current key. `decisions` is in the order decided."""
+    order = {cid: i for i, cid in enumerate(decisions)}
+    now = [current_key(o) for o in observations]
+    ids = [candidate_id(o["key"]) for o in observations]
+    home = {}
+    for obs, key, cid in zip(observations, now, ids):
+        if cid in order:
+            rank = (order[cid], obs["key"])
+            if key not in home or rank > home[key]:
+                home[key] = rank
+    return [o["key"] if cid in order else home[key][1] if key in home else key
+            for o, key, cid in zip(observations, now, ids)]
 
 
 def build_candidates(observations, min_projects=DEFAULT_MIN_PROJECTS, decisions=None):
@@ -527,10 +595,10 @@ def build_candidates(observations, min_projects=DEFAULT_MIN_PROJECTS, decisions=
     """
     decisions = decisions or {}
     groups = {}
-    for obs in observations:
-        key = obs.get("key")
-        if isinstance(key, str) and key and isinstance(obs.get("id"), str):
-            groups.setdefault(key, []).append(obs)
+    usable = [o for o in observations
+              if isinstance(o.get("key"), str) and o["key"] and isinstance(o.get("id"), str)]
+    for obs, key in zip(usable, group_keys(usable, decisions)):
+        groups.setdefault(key, []).append(obs)
     out = []
     for key, members in groups.items():
         local = [m for m in members if m.get("source") in LOCAL_SOURCES]
@@ -562,6 +630,9 @@ def build_candidates(observations, min_projects=DEFAULT_MIN_PROJECTS, decisions=
                     "part": most_common([m.get("part") for m in primary]), "qualifies": bool(reasons),
                     "reason": reason, "projects": projects, "members": [m["id"] for m in members],
                     "decision": decision.get("decision") if decision else None})
+        merged = sorted({m["key"] for m in members} - {key})
+        if merged:
+            out[-1]["mergedKeys"] = merged
     out.sort(key=lambda c: (not c["qualifies"], c["decision"] is not None, -c["projects"], -len(c["members"]), c["key"]))
     return out
 
@@ -646,6 +717,8 @@ def cmd_promote(args):
         print(f"  {'qualifies' if c['qualifies'] else 'does not qualify'}: {c['reason']} · "
               f"{c['projects']} project{'s' if c['projects'] != 1 else ''}")
         print(f"  key: {c['key']}")
+        if c.get("mergedKeys"):
+            print(f"  also harvested as: {', '.join(c['mergedKeys'])}")
         dec = decisions.get(c["id"])
         if dec:
             who = f" by {_s(dec.get('by'))}" if _s(dec.get("by")) else ""
@@ -664,7 +737,7 @@ def cmd_decide(args):
     if not CANDIDATE_RE.fullmatch(cid):
         raise UsageError(f"candidate ids look like c-1a2b3c4d, got {cid!r}")
     if not args.force:
-        ids = {c["id"] for c in build_candidates(read_observations(), DEFAULT_MIN_PROJECTS, {})}
+        ids = {c["id"] for c in build_candidates(read_observations(), DEFAULT_MIN_PROJECTS, load_decisions())}
         if cid not in ids:
             raise LearnError(f"no candidate {cid} in the current promote output "
                              "(list them with: learn.py promote --all; record anyway with --force)")

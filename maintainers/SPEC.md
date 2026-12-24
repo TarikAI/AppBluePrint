@@ -19,7 +19,7 @@ Location: `$APP_BLUEPRINT_HOME`, or `~/.app-blueprint` when that is unset. It li
 | `signals-stamp.json` | the automatic signals: the rate limit's memory, one JSON object | — |
 | `signals-stamp.lock` | the automatic signals: an empty file that writers lock | — |
 
-Readers must tolerate blank or malformed lines (skip them), unknown or wrongly typed fields, and duplicate ids (keep the first). `learn.py` reads store files one line at a time and skips a line over 4 MiB.
+Readers must tolerate blank or malformed lines (skip them), unknown or wrongly typed fields, and duplicate ids (keep the first). LF, CRLF and a lone CR each end a line. `learn.py` reads store files one line at a time and skips a line over 4 MiB.
 
 ### Common fields
 
@@ -82,9 +82,11 @@ A `claim` refusal is not a signal.
 
 **What is recorded.** Exactly the fields above. No path, file name, command line, output, roster id, project name or message: the record says only that this kind of correction happened in this project.
 
-**Rate limit.** At most one record per `(projectId, code)` per hour, across processes. `signals-stamp.json` is `{"<projectId>:<code>": "<at>"}`; entries older than an hour are dropped whenever it is rewritten, and it keeps at most 200. A missing, unreadable, oversized or malformed file reads as empty and is rewritten whole. An entry for the key being recorded whose value is not a time, or lies more than 5 minutes in the future, records nothing and is replaced with the current time.
+**Rate limit.** At most one record per `(projectId, code)` per hour, across processes. `signals-stamp.json` is `{"<projectId>:<code>": "<at>"}`; entries older than an hour are dropped whenever it is rewritten, and another key's entry that is not a time or lies more than 5 minutes ahead is replaced with the current time, and it keeps at most 200. A missing, unreadable, oversized or malformed file reads as empty and is rewritten whole. An entry for the key being recorded whose value is not a time, or lies more than 5 minutes in the future, records nothing and is replaced with the current time.
 
 **Concurrent writers.** The store lies outside every project, so no project lock applies. A writer takes an OS advisory lock on `signals-stamp.lock` (`msvcrt` on Windows, `flock` elsewhere; a process that dies releases it), re-reads the stamp, and replaces it atomically (a unique temp file beside it, then a rename). The stamp is written first and the record appended after, as one whole line, both while the lock is held (on Windows an append is a seek and then a write, so two unlocked appends can overwrite each other): a failure between the two loses one record and never bypasses the limit. Writers of friction that do not take this lock (`validate`) can, rarely, still overlap a signal on Windows; readers skip a damaged line. A writer that cannot get the lock within 0.25 s, or cannot write the stamp, records nothing. A store, or a store file, that is a link or not a regular file is left alone. Windows and WSL processes that share one store folder do not share the lock.
+
+**Cost.** The `projectId` is read from the repository's `config` file, so a signal starts no process. A repository whose config uses `[include]` or `[includeIf]` (or another layout that file reading cannot settle) is asked through git instead: two `git` processes (`config`, then `rev-parse` when there is a remote) for every signal, limited repeats included; about 47 ms per denial was measured on Windows.
 
 **Failure and opting out.** A signal never changes a command's output or exit code and never raises. `APP_BLUEPRINT_NO_CAPTURE=1` turns it off before anything is read or created.
 
@@ -99,7 +101,7 @@ A `claim` refusal is not a signal.
 - `source`: `incident`, `feedback`, `friction`, `issue` or `community`.
 - `id`: `inc-<incident id>`, `fb-<feedback id>`, `fr-<friction id>-<code>`, `gh-<issue number>`, `cm-<bundle record id>`.
 - `key` groups observations that describe the same problem:
-  - incident: `incident:<error>@<file>:<function>` from the innermost frame (the file's base name; no line number), so `rules.py:validate` and `features.py:validate` are separate groups. Incidents from a 1.x tool (`tool` below 1.9) keep the older `incident:<error>@<function>`, and observations harvested earlier keep the key they have;
+  - incident: `incident:<error>@<file>:<function>` from the innermost frame that belongs to the tool's own code (the launcher `blueprint.py`, or a module of the `bp` package other than `__init__.py`, told apart by file name; the file's base name, no line number), so `rules.py:validate` and `features.py:validate` are separate groups, and a crash that ends in the standard library has the same key on every Python version. With no frame of the tool, `incident:<error>@external:<innermost function>` (that function can differ between Python versions). Incidents from a 1.x tool (`tool` below 1.9) keep the older `incident:<error>@<function>`, and observations harvested earlier keep the key they have;
   - feedback: `<kind>:<part lowercased, spaces collapsed>`; feedback with an empty part stands alone as `<kind>:fb-<id>`;
   - friction: `friction:<code>`, signal records included (their `part` is `guard:<code>` or `verify:<code>`, and `evidence.signal` names the signal);
   - issue: `issue:<part>:<detail>` from the issue form's "Part of the skill" and "Command, preset or section" fields (lowercased, spaces collapsed); `issue:<part>` when only the first is set; else `issue:#<number>`.
@@ -115,6 +117,8 @@ A `claim` refusal is not a signal.
 - it has at least one local member, and its distinct `projectId`s (local, plus community ones, plus one if a GitHub issue is in the group) reach `--min-projects` (default 2); or
 - it contains an incident (a crash with a traceback); or
 - it contains a GitHub issue labelled `bug`.
+
+**Keys harvested before the tool-frame rule.** Observations are never rewritten. `promote` computes each one's current key from its stored frames (only for keys that name a file; `<error>@<function>` keys stay as they are) and then: an observation whose stored key has a decision stays in that candidate; any other observation joins the most recently decided stored key that has the same current key, and without such a decision goes under the current key. A decided candidate therefore keeps its id, its decision and its members, and takes new reports of the same failure. Two decided candidates that turn out to be one failure stay separate, each with its decision; new reports go to the one decided last. A candidate that holds observations stored under other keys lists them in `mergedKeys` (`also harvested as:` in the text listing). The one change an undecided candidate can see is a new id.
 
 Community records only corroborate: a group made only of community records never qualifies. Issue keys (`issue:...`) never match local keys, so an issue qualifies through the `bug` label or by the owner's judgment; the harvester points out issues that describe the same problem as a local group.
 

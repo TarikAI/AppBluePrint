@@ -1128,13 +1128,17 @@ class OldAndNewKeyTests(LearnTestCase):
         self.write_jsonl("incidents.jsonl", [incident2(rid, pid=pid, frames=LAYOUTS["3.14"])])
         self.run_learn("harvest")
 
-    def decide(self, key, decision):
-        code, _, err = self.run_learn("decide", learn.candidate_id(key), decision, "--note", "n")
+    def decide(self, key, decision, *extra):
+        code, _, err = self.run_learn("decide", learn.candidate_id(key), decision, "--note", "n", *extra)
         self.assertEqual(code, 0, err)
+
+    def decided_before(self, key, decision):
+        """A decision recorded while promote still showed the old key's id."""
+        self.decide(key, decision, "--force")
 
     def test_a_decided_candidate_keeps_its_id_and_takes_the_new_reports(self):
         self.seed("3.12")
-        self.decide(self.OLD["3.12"], "reject")
+        self.decided_before(self.OLD["3.12"], "reject")
         self.new_report()
         cands = self.promote_json("--all")
         self.assertEqual(list(cands), [self.OLD["3.12"]])
@@ -1154,11 +1158,20 @@ class OldAndNewKeyTests(LearnTestCase):
         self.assertEqual(cands[TOOL_KEY]["mergedKeys"], sorted({self.OLD[v] for v in ("3.12", "3.13", "3.14")}))
         self.decide(TOOL_KEY, "adopt")
         self.assertEqual(self.promote_json("--all")[TOOL_KEY]["decision"], "adopt")
+        # an id promote no longer shows is refused, so no decision lands where nothing would read it
+        code, _, err = self.run_learn("decide", learn.candidate_id(self.OLD["3.12"]), "reject", "--note", "n")
+        self.assertEqual(code, 1, err)
+
+    def test_decide_accepts_every_id_promote_shows(self):
+        self.seed("3.12", "3.13")
+        self.decided_before(self.OLD["3.12"], "reject")
+        for c in self.promote_json("--all").values():
+            self.assertEqual(self.run_learn("decide", c["id"], "defer", "--note", "n")[0], 0, c)
 
     def test_two_decided_candidates_stay_apart_and_the_latest_decision_takes_new_reports(self):
         self.seed("3.12", "3.13", "3.14")
-        self.decide(self.OLD["3.12"], "reject")
-        self.decide(self.OLD["3.13"], "adopt")
+        self.decided_before(self.OLD["3.12"], "reject")
+        self.decided_before(self.OLD["3.13"], "adopt")
         self.new_report()
         cands = self.promote_json("--all")
         self.assertEqual(set(cands), {self.OLD["3.12"], self.OLD["3.13"]})
@@ -1173,7 +1186,7 @@ class OldAndNewKeyTests(LearnTestCase):
         other = ("cli.py:1:main", "plan.py:9:load_plan", "pathlib.py:1013:open")
         self.write_jsonl("observations.jsonl", [old_observation("a", self.OLD["3.12"], LAYOUTS["3.12"]),
                                                 old_observation("b", self.OLD["3.12"], other)])
-        self.decide(self.OLD["3.12"], "defer")
+        self.decided_before(self.OLD["3.12"], "defer")
         self.new_report()
         cands = self.promote_json("--all")
         self.assertEqual(list(cands), [self.OLD["3.12"]])
