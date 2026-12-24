@@ -16,9 +16,11 @@ import re
 import shutil
 import sqlite3
 import struct
+import subprocess
 import sys
 import tempfile
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -34,6 +36,19 @@ FIVE_MIB = 5 * 1024 * 1024
 BS = chr(92)
 MODULES = [S.PACKAGE / "study" / "datafiles.py", S.PACKAGE / "study" / "compare.py"]
 PEM = FT.SECRETS["private-key"]
+
+
+# On Python 3.10 the data lane reads a SQLite schema in a child process, which a mock or a patched limit of this process
+# does not reach. The tests read in this process; the tests of the child (StatementTimeTest) turn the path on.
+_IN_PROCESS = mock.patch.object(datafiles, "_CAN_LIMIT_SQL", True)
+
+
+def setUpModule():
+    _IN_PROCESS.start()
+
+
+def tearDownModule():
+    _IN_PROCESS.stop()
 
 
 def walk_strings(text):
@@ -379,7 +394,7 @@ class SqliteTest(TempProject):
         con.execute("INSERT INTO m VALUES ('table', ?, x'00', ?)", ("a\0" + "b" * datafiles.NAME_MAX,
                                                                      "s" * (datafiles.SQL_MAX + 1)))
         [row] = con.execute(datafiles._SCHEMA_QUERY.replace("sqlite_master", "m")).fetchall()
-        self.assertEqual(row, ("table", None, None, None))
+        self.assertEqual(row, ("table", None, None, 0))     # 0: longer than is read, which no text is
 
     def test_the_object_cap_is_applied(self):
         path = self.sql("c.db", *["CREATE TABLE t%d (a)" % i for i in range(5)])
@@ -617,9 +632,9 @@ class PlistTest(TempProject):
         # 4 thousand million paths: walked one by one they would run into the time limit
         study = self.study(self.put("a.plist", bplist(objects, top=below)), time_limit=60)
         records = self.records()
-        total = sum(40 ** n for n in range(1, 7))
-        self.assertEqual(len(records), 500)
-        self.assertIn(f"more than 500 plist key paths; {total - 500} not recorded", study["coverage"]["notes"])
+        self.assertEqual(len(records), 500)     # counted to PLIST_COUNT, not walked to the end
+        self.assertIn(f"more than 500 plist key paths; at least {datafiles.PLIST_COUNT - 500} not recorded",
+                      study["coverage"]["notes"])
 
     def test_crafted_sizes_are_bounded(self):
         data = bplist([b_str("k"), b_dict([(0, 0)] * 100)], top=1)
@@ -1078,7 +1093,7 @@ class MutationFuzzTest(TempProject):
             target.write_bytes(data)
             t = engine.Target(target, safety.Budget())
             try:
-                datafiles._sqlite(t, self.emitter(), ".", data[:datafiles.HEAD])
+                datafiles._sqlite(t, self.emitter(), ".", data[:datafiles.HEAD], [])
             except (safety.Skip, safety.Stop) + safety.PARSE_ERRORS:
                 pass
 
@@ -1174,9 +1189,14 @@ class PackageScanTest(unittest.TestCase):
     def test_the_lanes_run_load_and_fetch_nothing(self):
         for path in MODULES:
             src = path.read_text(encoding="utf-8")
-            for bad in ("import subprocess", "subprocess.", "os.system", "ctypes", "importlib", "git_ls_files", "_git(",
-                        "extractall", ".extract(", "socket", "urlopen", "load_extension", "executescript"):
+            child = ["import subprocess", "subprocess."] if path.name != "datafiles.py" else []
+            for bad in child + ["os.system", "ctypes", "importlib", "git_ls_files", "_git(", "shell=", "os.exec",
+                                "os.spawn", "extractall", ".extract(", "socket", "urlopen", "load_extension",
+                                "executescript"]:
                 self.assertNotIn(bad, src, f"{path.name}: {bad}")
+            # the data lane starts one program, its own reader of a SQLite schema (Python 3.10)
+            self.assertEqual(src.count("subprocess.Popen("), 1 if path.name == "datafiles.py" else 0)
+            self.assertEqual(re.findall(r"subprocess\.(run|call|check_call|check_output|getoutput)\b", src), [])
             self.assertIsNone(re.search(r"(?<![\w.])(exec|eval|compile|__import__)\(", src), path.name)
             for node in ast.walk(ast.parse(src, feature_version=(3, 10))):
                 if isinstance(node, ast.ImportFrom) and node.module == "bp.study":
@@ -1621,7 +1641,7 @@ def varint(n):
     return bytes(reversed(out))
 
 
-def shared_chain_db(path, rows, size, kind="view"):
+def shared_chain_db(path, rows, size, kind="view", columns=""):
     """A database whose sqlite_master rows all continue in one overflow chain: each row is a view (or a table with a
     column default) with its own name and the same literal of about `size` bytes. SQLite does not notice when it
     reads."""
@@ -1629,7 +1649,9 @@ def shared_chain_db(path, rows, size, kind="view"):
 
     def payload(i, fill):
         name = ("v%07d" % i).encode()
-        if kind == "view":
+        if columns:
+            sql, root, serial = b"CREATE TABLE " + name + f"({columns})".encode() + b" " * fill, b"\x02", 1
+        elif kind == "view":
             sql, root, serial = b"CREATE VIEW " + name + b" AS SELECT '" + b"a" * fill + b"'", b"", 8
         else:
             sql, root, serial = b"CREATE TABLE " + name + b"(a DEFAULT '" + b"a" * fill + b"')", b"\x02", 1
@@ -1714,8 +1736,8 @@ class HeapTest(TempProject):
 
     def test_rows_that_share_one_chain_stop_at_the_memory_limit(self):
         for kind in ("view", "table"):
-            path = self.db(400, 16 * 1024 * 1024, kind)
-            self.assertLess(path.stat().st_size, 20 * 1024 * 1024)
+            path = self.db(400, datafiles.SQL_MAX - 8192, kind)     # each statement short enough to be parsed
+            self.assertLess(path.stat().st_size, 4 * 1024 * 1024)
             started = time.monotonic()
             study = self.study(path, replace=True)
             self.assertLess(time.monotonic() - started, 15, kind)
@@ -1994,7 +2016,10 @@ class UnreadTest(CompareBase):
     def test_a_table_that_was_not_read_is_partial(self):
         path = self.sql("big.db", "CREATE TABLE big (a DEFAULT '%s')" % ("x" * datafiles.SQL_MAX),
                         "CREATE TABLE ok (a)")
-        records = self.marked(path, "S-big", datafiles.NO_SQL_NOTE)
+        self.assertEqual(self.marked(path, "S-big", datafiles.LONG_SQL_NOTE), [])
+        rows = [("table", "big", "big", None), ("table", "ok", "ok", "CREATE TABLE ok (a)")]
+        with mock.patch.object(datafiles, "_schema", lambda p, b: (rows, None)):
+            records = self.marked(path, "S-null", datafiles.NO_SQL_NOTE)
         self.assertEqual({r["key"]: r["coverage"] for r in records}, {"big": "partial", "ok": "complete"})
         with mock.patch.object(datafiles, "_schema", lambda p, b: ([("table", "o", "o", "CREATE TABLE o (a")], None)):
             self.marked(path, "S-open", datafiles.NO_SQL_NOTE)
@@ -2056,6 +2081,13 @@ class UnreadTest(CompareBase):
         with mock.patch.object(engine.Emitter, "emit", emit):
             study = self.study(self.tmp / "target", time_limit=20, clock=lambda: now[0])
         self.assertEqual(study["coverage"]["stoppedBy"], "time-limit")
+        # what the engine already had does not claim to be whole, and the rest is stored too
+        self.assertEqual({(r["coverage"], tuple(r["limitations"])) for r in self.records()},
+                         {("partial", (datafiles.STOPPED_NOTE,))})
+        self.assertEqual(len(self.records()), 100)
+        now[0] = 0.0
+        with mock.patch.object(engine.Emitter, "emit", emit), mock.patch.object(datafiles, "STOPPED_KEPT", 5):
+            self.study(self.tmp / "target", replace=True, time_limit=20, clock=lambda: now[0])
         self.assertLess(len(self.records()), 30)
 
     def test_an_unfinished_file_stores_a_bounded_number(self):
@@ -2237,6 +2269,335 @@ class CompareSurvivorTest(CompareBase):
         self.path("S-a", "behaviours.json").mkdir()
         e = self.fails("bad-study", replace=True)
         self.assertIn("behaviours.json is not a regular file that can be read", e.message)
+
+
+# ------------------------------------------------------------------------------------------------ review round 2
+
+def long_statement_db(path, names, prefix, spaces, views=1):
+    """A database with views of many common table expressions whose names share a long prefix: SQLite compares each
+    name with all before it while it parses the one statement, and calls no progress handler."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(path))
+    try:
+        con.execute("CREATE TABLE t (a)")
+        con.execute("PRAGMA writable_schema=ON")
+        head = "c" * prefix
+        shape = '"{}" AS (SELECT 1)' if spaces else '"{}"AS(SELECT"a")'
+        body = ",".join(shape.format(f"{head}{i:06d}") for i in range(names))
+        for v in range(views):
+            con.execute("INSERT INTO sqlite_master VALUES('view', ?, ?, 0, ?)",
+                        (f"v{v}", f"v{v}", f"CREATE VIEW v{v} AS WITH {body} SELECT 1"))
+        con.commit()
+    finally:
+        con.close()
+    return path
+
+
+class StatementTimeTest(TempProject):
+    """N1: one statement cannot hold the study past its limit."""
+
+    def test_a_long_statement_is_not_parsed_where_its_length_can_be_limited(self):
+        if not hasattr(sqlite3.Connection, "setlimit"):
+            self.skipTest("needs Python 3.11")
+        for spaces in (True, False):
+            path = long_statement_db(self.tmp / "target" / f"{int(spaces)}.db", 30_000, 300, spaces)
+            started = time.monotonic()
+            study = self.study(path, replace=True, time_limit=5)
+            self.assertLess(time.monotonic() - started, 20)
+            self.assertEqual((study["coverage"]["skipped"], self.records()), ({"limit": 1}, []), spaces)
+            self.assertIn(datafiles.LONG_SQL_NOTE, study["coverage"]["notes"])
+
+    def test_the_child_is_killed_at_the_time_limit(self):
+        for spaces in (True, False):
+            path = long_statement_db(self.tmp / "target" / f"{int(spaces)}.db", 30_000, 300, spaces)
+            children = []
+            real = subprocess.Popen
+
+            def popen(*a, **k):
+                children.append(real(*a, **k))
+                return children[-1]
+
+            with mock.patch.object(datafiles, "_CAN_LIMIT_SQL", False), \
+                    mock.patch.object(datafiles.subprocess, "Popen", popen):
+                started = time.monotonic()
+                study = self.study(path, replace=True, time_limit=5)
+            self.assertLess(time.monotonic() - started, 25, spaces)
+            self.assertEqual((study["coverage"]["stoppedBy"], self.records()), ("time-limit", []), spaces)
+            self.assertIsNotNone(children[0].poll())        # it does not outlive the study
+
+    def test_the_child_reads_what_this_process_reads(self):
+        path = self.sql("a.db", "CREATE TABLE zz (\"é \ud7ff\" INT)", "CREATE VIEW v AS SELECT 1",
+                        "CREATE INDEX i ON zz (\"é \ud7ff\")")
+        here = datafiles._schema_here(path, safety.Budget(), True)
+        self.assertEqual(datafiles._schema_child(path, safety.Budget()), here)
+        self.study(path)
+        want = self.records()
+        with mock.patch.object(datafiles, "_CAN_LIMIT_SQL", False):
+            self.study(path, replace=True)
+        self.assertEqual([r["id"] for r in self.records()], [r["id"] for r in want])
+
+    def test_how_the_child_is_started(self):
+        path = self.sql("a.db", "CREATE TABLE t (a)")
+        seen = {}
+        real = subprocess.Popen
+
+        def popen(command, **k):
+            seen.update(k, command=command)
+            return real(command, **k)
+
+        with mock.patch.dict(os.environ, {"FIXTURE_VARIABLE": "1"}), \
+                mock.patch.object(datafiles.subprocess, "Popen", popen):
+            datafiles._schema_child(path, safety.Budget())
+        self.assertEqual(seen["command"][:4], [sys.executable, "-I", "-B", "-c"])
+        self.assertFalse(seen.get("shell"))
+        self.assertEqual(seen["cwd"], str(core.TOOL_HOME))
+        self.assertTrue(set(seen["env"]) <= set(datafiles.CHILD_ENVIRONMENT))
+
+    def child_of(self, code):
+        path = self.tmp / "target" / "a.db"
+        if not path.exists():
+            self.sql("a.db", "CREATE TABLE t (a)")
+        with mock.patch.object(datafiles, "_CAN_LIMIT_SQL", False), mock.patch.object(datafiles, "_CHILD", code):
+            study = self.study(path, replace=True, time_limit=60)
+        self.assertEqual(self.records(), [])
+        return study["coverage"]
+
+    def test_a_child_that_fails_or_cannot_start(self):
+        answered_then_failed = "print('{\"rows\": [], \"left\": null}'); raise SystemExit(3)"
+        for code in ("raise SystemExit(3)", "print('not json')", "print('{}')", answered_then_failed):
+            self.assertEqual(self.child_of(code)["skipped"], {"error": 1}, code)
+        for patch in (mock.patch.object(datafiles.subprocess, "Popen", side_effect=OSError("no")),
+                      mock.patch.object(datafiles.sys, "executable", ""),
+                      mock.patch.object(datafiles.sys, "executable", None)):
+            with patch:
+                coverage = self.child_of("pass")
+            self.assertEqual(coverage["skipped"], {"limit": 1})
+            self.assertIn(datafiles.NO_CHILD_NOTE, coverage["notes"])
+
+    def test_what_the_child_answers_when_it_cannot_finish(self):
+        for error, want in ((safety.Stop("time-limit"), ("limit", datafiles.SLOW_NOTE)),
+                            (MemoryError(), ("limit", datafiles.MEMORY_NOTE)),
+                            (safety.Skip("malformed"), ("malformed", None))):
+            out = argparse.Namespace(buffer=io.BytesIO())
+            with mock.patch.object(datafiles, "_schema_here", side_effect=error), \
+                    mock.patch.object(datafiles.sys, "stdout", out):
+                datafiles._serve("a.db", "5")
+            answer = json.loads(out.buffer.getvalue())
+            self.assertEqual((answer["skip"], answer["note"]), want)
+
+    def test_the_heap_limit_and_long_statements_in_the_child(self):
+        path = shared_chain_db(self.tmp / "heap.db", 400, datafiles.SQL_MAX - 8192)
+        long = self.sql("long.db", "CREATE TABLE big (a DEFAULT '%s')" % ("x" * datafiles.SQL_MAX))
+        for database, note in ((path, datafiles.MEMORY_NOTE), (long, datafiles.LONG_SQL_NOTE)):
+            with mock.patch.object(datafiles, "_CAN_LIMIT_SQL", False):
+                study = self.study(database, replace=True)
+            self.assertEqual((study["coverage"]["skipped"], self.records()), ({"limit": 1}, []), note)
+            self.assertIn(note, study["coverage"]["notes"])
+
+    def test_the_longest_statement_that_is_read(self):
+        head = "CREATE TABLE t (a DEFAULT '"
+        for extra, read in ((0, True), (1, False)):
+            sql = head + "x" * (datafiles.SQL_MAX - len(head) - 2 + extra) + "')"
+            path = self.sql(f"{extra}.db", sql)
+            for can in (True, False):
+                with mock.patch.object(datafiles, "_CAN_LIMIT_SQL", can):
+                    self.study(path, replace=True)
+                self.assertEqual(self.keys("data.table"), ["t"] if read else [], (extra, can))
+
+
+class SkippedSecretTest(CompareBase):
+    """N2: what the scan of a text found is stored however the file ends."""
+
+    KEY = FT.SECRETS["aws-key"]
+
+    def test_every_way_a_file_ends(self):
+        key = self.KEY
+        files = {"config.json": json.dumps({"k": key}), "ci.yaml": f"k: {key}\n", "broken.json": "{" + key,
+                 "bad.plist": f"<?xml?><plist><{key}", "ent.plist": f"<plist><!ENTITY {key}",
+                 "intro.json": json.dumps({"__schema": 1, "k": key})}
+        for name, text in files.items():
+            self.put(name, text)
+        study = self.study(self.tmp / "target")
+        self.assertEqual(study["coverage"]["skipped"], {"unsupported": 2, "malformed": 4})
+        got = [(r["key"], r["coverage"], r["data"]) for r in self.records()]
+        self.assertEqual(sorted(got), sorted((f"aws-key@{n}", "complete", {"count": 1}) for n in files))
+        self.assertEqual(study["counts"]["secrets"], len(files))
+        for error in (safety.Skip("depth"), safety.Skip("limit"), RecursionError(), ValueError()):
+            with mock.patch.dict(datafiles._TEXT, {"json": mock.Mock(side_effect=error)}):
+                self.study(self.put("one.json", json.dumps({"k": key})), replace=True)
+            self.assertEqual([r["kind"] for r in self.records()], ["secret.embedded"], error)
+
+    def test_a_skip_keeps_only_the_secret_records(self):
+        def parser(f, text):
+            f.emit("data.schema-type", "Half", "A claim.", {})
+            raise safety.Skip("limit")
+
+        with mock.patch.dict(datafiles._TEXT, {"json": parser}):
+            self.study(self.put("a.json", json.dumps({"k": self.KEY})))
+        self.assertEqual([r["kind"] for r in self.records()], ["secret.embedded"])
+
+    def test_a_key_that_stays_is_not_reported_as_removed(self):
+        first = json.dumps({"openapi": "3", "paths": {}, "k": self.KEY})
+        second = json.dumps({"title": "config", "k": self.KEY})
+        for sid, text in (("S-a", first), ("S-b", second)):
+            self.study(self.put("a.json", text), sid=sid)
+        self.compare()
+        self.assertEqual([r["kind"] for r in self.records("S-a-vs-b")], [])
+
+
+class KeptRecordsTest(TempProject):
+    """N3 and what follows from holding records until the file ends."""
+
+    def test_a_record_is_cut_before_it_is_kept(self):
+        columns = ",".join("c%04d" % i for i in range(1990))
+        (self.tmp / "target").mkdir()
+        path = shared_chain_db(self.tmp / "target" / "c.db", 100, 0, "table", columns)
+        tracemalloc.start()
+        try:
+            self.study(path)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        records = self.records()
+        self.assertEqual(len(records), 100)
+        self.assertEqual({tuple(r["limitations"]) for r in records}, {(evidence.DATA_TRIMMED,)})
+        self.assertEqual({r["coverage"] for r in records}, {"complete"})
+        self.assertGreater(len(records[0]["data"]["columns"]), 50)
+        self.assertLess(peak, 30 * 1024 * 1024)
+
+    def test_a_stop_while_storing_leaves_nothing_that_says_complete(self):
+        for name, path in (("sqlite", self.sql("s.db", *["CREATE TABLE t%02d (a)" % i for i in range(30)])),
+                           ("plist", self.put("a.plist", plistlib.dumps({"k%02d" % i: i for i in range(30)})))):
+            real = engine.Emitter.emit
+            count = [0]
+
+            def emit(em, *a, **k):
+                count[0] += 1
+                if count[0] == 11:
+                    raise safety.Stop("evidence-limit")
+                return real(em, *a, **k)
+
+            with mock.patch.object(engine.Emitter, "emit", emit):
+                study = self.study(path, replace=True)
+            self.assertEqual(study["coverage"]["stoppedBy"], "evidence-limit", name)
+            self.assertEqual({(r["coverage"], tuple(r["limitations"])) for r in self.records()},
+                             {("partial", (datafiles.STOPPED_NOTE,))}, name)
+            self.assertEqual(len(self.records()), 30, name)
+
+    def test_a_database_that_stops_while_being_read_keeps_what_it_read(self):
+        path = self.sql("s.db", *["CREATE TABLE t%02d (a)" % i for i in range(30)])
+        real = datafiles._File.emit
+        count = [0]
+
+        def emit(f, *a, **k):
+            count[0] += 1
+            if count[0] > 7:
+                raise safety.Stop("time-limit")
+            real(f, *a, **k)
+
+        with mock.patch.object(datafiles._File, "emit", emit):
+            self.study(path)
+        self.assertEqual([r["coverage"] for r in self.records()], ["partial"] * 7)
+
+    def test_the_stopped_store_does_not_look_at_the_clock(self):
+        self.put("a.plist", plistlib.dumps({"k%02d" % i: i for i in range(20)}))
+        now = [0.0]
+        real = datafiles._File.emit
+
+        def emit(f, *a, **k):
+            if len(f.records) >= 10:
+                now[0] = 100.0
+            real(f, *a, **k)
+
+        with mock.patch.object(datafiles._File, "emit", emit):
+            study = self.study(self.tmp / "target", time_limit=20, clock=lambda: now[0])
+        self.assertEqual((study["coverage"]["stoppedBy"], len(self.records())), ("time-limit", 10))
+
+    def test_the_note_counts_distinct_paths(self):
+        def shared(roots, equal):
+            objects = [b_str("a"), b"\x09"]
+            objects.append(b_dict([(0, 1)] * equal))
+            keys = []
+            for i in range(roots):
+                objects.append(b_str("r%03d" % i))
+                keys.append(len(objects) - 1)
+            objects.append(b_dict([(k, 2) for k in keys]))
+            return bplist(objects, top=len(objects) - 1)
+
+        study = self.study(self.put("a.plist", shared(250, 40)))     # 20,250 entries, 500 paths, all stored
+        self.assertEqual(len(self.records()), 500)
+        self.assertEqual(study["coverage"]["notes"], [])
+        study = self.study(self.put("b.plist", shared(251, 40)), replace=True)
+        self.assertIn("more than 500 plist key paths; 2 not recorded", study["coverage"]["notes"])
+
+    def test_equal_keys_with_different_values_keep_all_children(self):
+        data = bplist([b_str("a"), b_str("x"), b_str("y"), b"\x09", b_dict([(1, 3)]), b_dict([(2, 3)]),
+                       b_dict([(0, 4), (0, 5)])], top=6)
+        self.study(self.put("a.plist", data))
+        self.assertEqual(self.keys("data.plist-key"), ["a", "a.x", "a.y"])
+
+
+class SurvivorTest(CompareBase):
+    """Guards the second round found no test for."""
+
+    def test_names_inside_a_key_block_that_never_ends(self):
+        head = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        self.study(self.put("a.proto", f"message Before {{}}\n// {head}\nmessage Hidden {{}}\n"
+                                       "service S { rpc Do(A) returns (B); }\n"))
+        self.assertEqual(self.keys("data.schema-type"), ["Before"])
+        self.study(self.put("a.yaml", f"openapi: 3\npaths:\n  /before:\n    get:\n# {head}\n  /hidden:\n    get:\n"),
+                   replace=True)
+        self.assertEqual(self.keys("data.endpoint"), ["GET /before"])
+
+    def test_the_sqlite_name_check_ignores_case(self):
+        secret = FT.SECRETS["jwt"]
+        sql = f"CREATE TABLE Kept (a DEFAULT '{secret}')"
+        piece = secret.split(".")[2]
+        for n, (name, stored) in enumerate((("KEPT", ["KEPT"]), (piece.upper(), []), (piece[:6], [piece[:6]]))):
+            self.assertLess(len(piece[:6]), datafiles.NAME_PIECE)
+            with mock.patch.object(datafiles, "_schema", lambda p, b, row=("view", name, "x", sql): ([row], None)):
+                self.study(self.sql(f"{n}.db", "CREATE TABLE t (a)"), sid=f"S-{n}")
+            self.assertEqual(self.keys("data.view", f"S-{n}"), stored, name)
+
+    def test_a_name_spelled_in_another_case_inside_a_secret_is_found(self):
+        head = "-----BEGIN " + "RSA PRIVATE KEY-----"
+        sql = f"CREATE VIEW x /* {head} */ AS SELECT Zed"
+        with mock.patch.object(datafiles, "_schema", lambda p, b: ([("view", "ZED", "x", sql)], None)):
+            self.study(self.sql("z.db", "CREATE TABLE t (a)"))
+        self.assertEqual(self.records(), [])
+
+    def test_one_deep_branch_among_shallow_ones_is_noted(self):
+        deep = 1
+        for _ in range(8):
+            deep = {"d": deep}
+        study = self.study(self.put("a.plist", plistlib.dumps({"a": deep, "z": {"y": 1}}, fmt=plistlib.FMT_BINARY)))
+        self.assertIn(safety.deeper_note(datafiles.PLIST_DEPTH), study["coverage"]["notes"])
+
+    def test_the_statement_is_scrubbed_again_after_the_cut(self):
+        # no pattern of today can appear by cutting; the guard is for one that can
+        with mock.patch.object(compare.safety, "final",
+                               side_effect=lambda t: "<cut>" if len(t) <= compare.STATEMENT_CUT else t):
+            stored = compare._statement({"authorization": {"statement": "word " * 80}}, "S-a")
+        self.assertEqual(stored, "<cut>")
+
+    def test_wrong_types_that_look_right(self):
+        rec = ("note.x", "k", "p", {})
+        self.make("S-a", [rec])
+        self.make("S-b", [rec])
+        clean = self.study_json("S-a")
+        for counted in (True, 1.0):
+            self.write_study("S-a", dict(clean, counts=dict(clean["counts"], evidence=counted)))
+            self.fails("bad-study")
+        for coverage in (dict(clean["coverage"], truncated="no"), dict(clean["coverage"], truncated=0),
+                         dict(clean["coverage"], skipped=[])):
+            self.write_study("S-a", dict(clean, coverage=coverage))
+            self.assertEqual(compare._incomplete(self.study_json("S-a"))[1], True, coverage)
+        self.write_study("S-a", clean)
+        self.behaviours("S-a", [])
+        self.behaviours("S-b", [{"trigger": {"kind": "route", "key": "GET /a"}, "when": "w", "status": 5}])
+        self.compare()
+        [r] = self.records("S-a-vs-b")
+        self.assertIsNone(r["data"]["after"]["status"])
 
 
 # ------------------------------------------------------------------------------------------------ the sweep (10.7)

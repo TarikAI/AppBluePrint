@@ -7,6 +7,11 @@ noted; and no value is stored except the names and types the tables of 6.8 ask f
 path, read-only and immutable, and only sqlite_master is ever selected: no row of a table is read. The path is never
 stored and never put in a note.
 
+SQLite reads and parses a whole schema before the first row, and does not call the progress handler inside one
+statement. Its memory is bounded by the heap limit. Its time is bounded by a length limit on statements where
+Connection.setlimit exists; on Python 3.10 the schema is read by a child process of this same module, which is killed
+at the time limit. That child is the one program this module starts; nothing of the target is run.
+
 A name that overlaps a credential-like string of the text it stands in is not stored: a tokenizer splits names at '-',
 '.' and spaces, and a piece of a secret matches no pattern on its own. A file that was not read in full (a cap, a
 damaged part, a dropped name) has partial records, which is what `study compare` reads.
@@ -14,14 +19,17 @@ damaged part, a dropped name) has partial records, which is what `study compare`
 import bisect
 import heapq
 import json
+import os
 import plistlib
 import re
 import sqlite3
+import subprocess
+import sys
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from bp import core
+from bp import core, evidence, records
 from bp.study import keys, safety
 
 LANE = "data"
@@ -48,6 +56,7 @@ BPLIST_MAGIC = b"bplist00"
 
 PLIST_DEPTH = 6
 PLIST_PATHS = 500
+PLIST_COUNT = 100_000           # distinct key paths counted for the note on the ones that were not recorded
 PLIST_WORK = 500_000            # dictionary entries read from one binary plist, repeats included
 PLIST_KEY_BYTES = 16 * 1024 * 1024   # key text decoded from one binary plist, repeats included
 SEGMENT_MAX = 201               # one over the key cap, so a cut key is still reported as cut
@@ -62,12 +71,20 @@ PROGRESS_CALLS = 2_000_000      # ... and the most calls one database may take
 HEAP_LIMIT = 256 * 1024 * 1024
 STOPPED_KEPT = 2000             # records of an unfinished file still stored once the study has stopped
 COLUMN_TOKENS = 100             # tokens kept of one column definition
+_CAN_LIMIT_SQL = hasattr(sqlite3.Connection, "setlimit")    # Python 3.11
+# the child of Python 3.10: isolated, told where the tool is, the database and the seconds left
+_CHILD = ("import sys; sys.path.insert(0, sys.argv[1]); from bp.study import datafiles; "
+          "datafiles._serve(sys.argv[2], sys.argv[3])")
+CHILD_ENVIRONMENT = ("SYSTEMROOT", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")  # what starting Python itself may need
 NESTING_MAX = 64                # proto blocks
 
 YAML_NOTE = "YAML read by a line scanner"
 SECRET_NAME_NOTE = "a name that overlaps a credential-like string was not stored"
 NO_HEAP_NOTE = "a SQLite database was not read: this SQLite cannot limit its memory use"
 MEMORY_NOTE = f"a SQLite database needs more than {HEAP_LIMIT >> 20} MiB of memory to read its schema"
+LONG_SQL_NOTE = f"a SQLite database was not read: it has a statement over {SQL_MAX >> 20} MiB"
+NO_CHILD_NOTE = "a SQLite database was not read: no helper process could be started to bound the time"
+SLOW_NOTE = "a SQLite database was not read within the time limit"
 UNREAD_OBJECT_NOTE = "trigger or index entries without a table, and objects of an unknown type, were not read"
 BAD_SECTION_NOTE = "a part of an API description that does not have the expected shape was not read"
 BAD_RPC_NOTE = "an rpc statement that could not be read was left out"
@@ -195,6 +212,7 @@ class _File:
         self.capped = False         # one of the tool's limits, not damage
         self.records = []
         self.seen = set()
+        self.secret_records = 0     # the first of the records: stored however the file ends
 
     def partial(self, limitation, cap=False):
         self.coverage = "partial"
@@ -221,20 +239,45 @@ class _File:
         self.seen.add((kind, key))
         for limitation in extra:
             self.em.note(limitation)
-        self.records.append((kind, key, claim, data, line, list(extra)))
+        trimmed = False
+        if data:    # only what will be stored is kept: a table can have thousands of columns, and there are many tables
+            data, trimmed = evidence._trim_data(evidence._clean_data(data)[0])
+        self.records.append((kind, key, claim, data, line, list(extra), trimmed))
 
     def flush(self, stopped=False):
         """Hand the records to the engine. Returns the skip reason when the file has none but was not read in full,
         else None: a file that is partly unread must leave a mark."""
         records, self.records = self.records[:STOPPED_KEPT] if stopped else self.records, []
-        for kind, key, claim, data, line, extra in records:
-            if not stopped:
-                self.em.budget.check_time()
-            self.em.emit(kind, key, claim, path=self.path, digest=self.digest, line=line, data=data,
-                         limitations=self.limitations + extra, coverage="partial" if extra else self.coverage)
+        handed = []
+        try:
+            for kind, key, claim, data, line, extra, trimmed in records:
+                if not stopped:
+                    self.em.budget.check_time()
+                lost = [evidence.DATA_TRIMMED] if trimmed else []
+                handed.append(self.em.emit(
+                    kind, key, claim, path=self.path, digest=self.digest, line=line, data=data,
+                    limitations=self.limitations + extra + lost, coverage="partial" if extra else self.coverage))
+        except safety.Stop:
+            if not stopped:     # the rest is for run(); what the engine already has may not say complete
+                self.records = records[len(handed):]
+                for rid in handed:
+                    self._cut_short(rid)
+            raise
         if records or self.coverage == "complete":
             return None
         return "limit" if self.capped else "malformed"
+
+    def flush_secrets(self):
+        """For a file that ends as a skip: its text was scanned whole, so what the scan found is stored."""
+        self.records = self.records[:self.secret_records]
+        self.flush(stopped=True)
+
+    def _cut_short(self, rid):
+        record = self.em.records.get(rid)
+        if record is not None:
+            record["coverage"] = "partial"
+            if STOPPED_NOTE not in record["limitations"]:
+                record["limitations"] = [*record["limitations"], STOPPED_NOTE]
 
 
 # ------------------------------------------------------------------------------------------------ SQLite
@@ -250,7 +293,9 @@ def _unquote(token):
 
 def _position(sql, name):
     """(start, end) of the first word or quoted name of a statement that spells `name`, or None."""
-    return next(((t[2], t[3]) for t in _tokens(sql, _SQL) if t[0] in ("w", "s") and _unquote(t) == name), None)
+    wanted = name.lower()       # SQL names do not differ by case
+    return next(((t[2], t[3]) for t in _tokens(sql, _SQL) if t[0] in ("w", "s") and _unquote(t).lower() == wanted),
+                None)
 
 
 NAME_PIECE = 8      # a name the statement does not spell is a piece of a secret only from this length
@@ -352,7 +397,10 @@ def _bounded(column, most):
 
 
 _SCHEMA_QUERY = ("SELECT " + _bounded("type", 20) + ", " + _bounded("name", NAME_MAX) + ", "
-                 + _bounded("tbl_name", NAME_MAX) + ", " + _bounded("sql", SQL_MAX)
+                 + _bounded("tbl_name", NAME_MAX) + ", "
+                 # a statement over the cap is 0, which no text is: the database is then not used
+                 "CASE WHEN typeof(sql)='text' THEN CASE WHEN length(CAST(sql AS BLOB))<="
+                 + str(SQL_MAX) + " THEN sql ELSE 0 END END"
                  + " FROM sqlite_master")    # no ORDER BY: a sorter would hold every row before the size is known
 
 
@@ -367,6 +415,62 @@ def _limit_memory(con):
 
 
 def _schema(path, budget):
+    """What _schema_here returns, read in this process when SQLite's statement length can be limited, else in a child
+    that can be killed."""
+    return _schema_here(path, budget, True) if _CAN_LIMIT_SQL else _schema_child(path, budget)
+
+
+def _serve(path, seconds):
+    """The child of _schema_child: one database, the answer as JSON on standard output."""
+    try:
+        rows, left = _schema_here(path, safety.Budget({"timeLimit": float(seconds)}), False)
+        answer = {"rows": rows, "left": left}
+    except safety.Skip as e:
+        answer = {"skip": e.reason, "note": e.note}
+    except safety.Stop:
+        answer = {"skip": "limit", "note": SLOW_NOTE}
+    except MemoryError:
+        answer = {"skip": "limit", "note": MEMORY_NOTE}
+    sys.stdout.buffer.write(json.dumps(answer).encode("ascii"))
+
+
+def _schema_child(path, budget):
+    """_schema_here in another process, killed with all it started when the study's time runs out. No shell, an
+    isolated interpreter, the tool's own folder, next to no environment."""
+    budget.check_time()
+    left = min(max(budget.limits["timeLimit"] - (budget.clock() - budget.started), 0.001), 86_400)
+    environment = {name: os.environ[name] for name in CHILD_ENVIRONMENT if name in os.environ}
+    try:
+        if not sys.executable:
+            raise OSError("no interpreter")
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", _CHILD, str(core.TOOL_HOME), str(path), repr(left)],
+            cwd=str(core.TOOL_HOME), env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, start_new_session=os.name != "nt")
+    except (OSError, ValueError):
+        raise safety.Skip("limit", NO_CHILD_NOTE) from None
+    try:
+        out = child.communicate(timeout=left)[0]
+    except subprocess.TimeoutExpired:
+        budget.check_time()     # the study's own stop, as when the schema is read here
+        raise safety.Skip("limit", SLOW_NOTE) from None
+    finally:
+        if child.poll() is None:
+            records._kill_tree(child)
+            child.communicate()
+    try:        # the child bounds what it writes as this process would what it reads
+        if child.returncode:
+            raise ValueError("the child failed")
+        answer = json.loads(out)
+        if "skip" not in answer:
+            return [tuple(row) for row in answer["rows"]], answer["left"]
+        reason, note = answer["skip"], answer["note"]
+    except (ValueError, KeyError, TypeError):
+        raise safety.Skip("error") from None
+    raise safety.Skip(reason, note)
+
+
+def _schema_here(path, budget, limit_sql):
     """(rows of sqlite_master in sorted order, the limitation that says rows were left or None): Skip('malformed'),
     ('limit') or ('error'); Stop for the time limit. Rows can share pages in a crafted file, so their total size is
     not bounded by the file's and is counted here."""
@@ -380,6 +484,8 @@ def _schema(path, budget):
     try:
         con = sqlite3.connect(_uri(path), uri=True)
         con.text_factory = lambda b: b.decode("utf-8", "replace")
+        if limit_sql and hasattr(con, "setlimit"):    # before any query: the schema is parsed by the first one
+            con.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, SQL_MAX)
         _limit_memory(con)
         con.set_progress_handler(progress, PROGRESS_STEP)
         con.execute("PRAGMA query_only=1")
@@ -392,6 +498,8 @@ def _schema(path, budget):
             if len(rows) >= OBJECTS_MAX or size > SCHEMA_BYTES:
                 left = OBJECTS_NOTE if len(rows) >= OBJECTS_MAX else SCHEMA_NOTE
                 break
+            if row[3] == 0:
+                raise safety.Skip("limit", LONG_SQL_NOTE)
             rows.append(row)
         rows.sort(key=lambda row: tuple(value if isinstance(value, str) else "" for value in row))
         return rows, left
@@ -401,6 +509,8 @@ def _schema(path, budget):
             raise safety.Skip("limit") from None
         if isinstance(e, MemoryError) or "out of memory" in str(e):
             raise safety.Skip("limit", MEMORY_NOTE) from None
+        if "too big" in str(e):
+            raise safety.Skip("limit", LONG_SQL_NOTE) from None
         # the message is not kept: it may name the file
         cannot_open = isinstance(e, OSError) or "unable to open" in str(e)
         raise safety.Skip("error" if cannot_open else "malformed") from None
@@ -409,7 +519,7 @@ def _schema(path, budget):
             con.close()
 
 
-def _sqlite(target, em, rel, head):
+def _sqlite(target, em, rel, head, reading):
     size = target.size if rel == "." else target.size_of(rel)
     if size > em.budget.limits["hashBytes"]:
         raise safety.Skip("too-large")
@@ -423,6 +533,7 @@ def _sqlite(target, em, rel, head):
         except OSError:
             raise safety.Skip("error") from None
     f = _File(em, rel, digest)
+    reading.append(f)       # so that run() keeps what was read when the study stops
     if head[18:19] == b"\x02" or head[19:20] == b"\x02":
         f.partial(WAL_NOTE, cap=True)
     if any("\ufffd" in value for row in rows for value in row if value):
@@ -447,7 +558,7 @@ def _sqlite(target, em, rel, head):
             if start is None and secrets is not None and secrets.spans:
                 start, end = _position(sql, text) or (None, None)
                 inside = start is None and len(text) >= NAME_PIECE \
-                    and any(text in sql[a:b] for a, b in secrets.spans)
+                    and any(text.lower() in sql[a:b].lower() for a, b in secrets.spans)
             if inside or (start is not None and secrets.overlaps(start, end)):
                 f.partial(SECRET_NAME_NOTE, cap=True)
                 return True
@@ -475,6 +586,7 @@ def _sqlite(target, em, rel, head):
                     extra = [NO_SQL_NOTE]
             f.emit("data.table", name, f"The database has the table {name}.", {"columns": columns}, extra=extra)
     reason = f.flush()      # the records first, then the size (6.8)
+    reading.clear()
     em.budget.bytes(size)
     em.budget.scanned()
     if reason:
@@ -615,7 +727,7 @@ class _KeyPaths:
 
     def __init__(self, source, budget, hidden):
         self.source, self.budget, self.hidden = source, budget, hidden
-        self._children, self._totals, self._segments = {}, {}, {}
+        self._children, self._deeper, self._segments = {}, {}, {}
         self.left_out = False   # a key that is empty or not text
 
     def segment(self, key):
@@ -646,21 +758,17 @@ class _KeyPaths:
             self._children[ident] = out
         return out
 
-    def total(self, node, depth):
-        """(paths under node with `depth` segments left, whether anything lies deeper), counted once per node."""
+    def deeper(self, node, depth):
+        """Whether anything under node lies deeper than `depth` segments, looked at once per node."""
         key = (self.source.ident(node), depth)
-        out = self._totals.get(key)
+        out = self._deeper.get(key)
         if out is None:
-            n, cut = 0, False
+            out = False
             for _, _, child in self.children(node):
                 self.budget.check_time()
-                n += 1
-                if depth > 1:
-                    more, deeper = self.total(child, depth - 1)
-                    n, cut = n + more, cut or deeper
-                else:
-                    cut = cut or bool(self.children(child))
-            out = self._totals[key] = (n, cut)
+                below = self.deeper(child, depth - 1) if depth > 1 else bool(self.children(child))
+                out = out or below
+            self._deeper[key] = out
         return out
 
     def first_paths(self, root, most):
@@ -696,15 +804,16 @@ class _KeyPaths:
 
 def _plist_records(f, source, root):
     paths = _KeyPaths(source, f.em.budget, f.holds_secret)
-    total, deeper = paths.total(root, PLIST_DEPTH)
-    found = paths.first_paths(root, PLIST_PATHS)
+    deeper = paths.deeper(root, PLIST_DEPTH)
+    found = paths.first_paths(root, PLIST_COUNT)    # distinct paths: equal keys name one path once
     if deeper:
         f.partial(safety.deeper_note(PLIST_DEPTH), cap=True)
-    if len(found) == PLIST_PATHS and total > PLIST_PATHS:
-        f.partial(f"more than {PLIST_PATHS} plist key paths; {total - PLIST_PATHS} not recorded", cap=True)
+    if len(found) > PLIST_PATHS:
+        least = "at least " if len(found) == PLIST_COUNT else ""
+        f.partial(f"more than {PLIST_PATHS} plist key paths; {least}{len(found) - PLIST_PATHS} not recorded", cap=True)
     if paths.left_out:
         f.partial(NOT_TEXT_NOTE)
-    for path, kind in found:
+    for path, kind in found[:PLIST_PATHS]:
         f.emit("data.plist-key", path, f"The property list has the key {path}.", {"type": kind})
 
 
@@ -1049,7 +1158,7 @@ def _read(target, em, rel, reading):
     if kind is None:
         raise safety.Skip("unsupported")
     if kind == "sqlite":
-        return _sqlite(target, em, rel, head)
+        return _sqlite(target, em, rel, head, reading)
     data = target.read(rel, em.budget.limits["textBytes"])
     if kind == "bplist":
         reading.append(_binary_plist(target, em, rel, data))
@@ -1063,6 +1172,7 @@ def _read(target, em, rel, reading):
     for name in sorted(set(names)):      # the engine scrubs the key and the claim, path included
         f.emit("secret.embedded", f"{name}@{rel}", f"A credential-like string ({name}) is embedded in {rel}.",
                {"count": names.count(name)})
+    f.secret_records = len(f.records)
     reading.append(f)
     _TEXT[kind](f, text)
 
@@ -1091,6 +1201,8 @@ def run(target, em, opts):
                 reason, note = e.reason, e.note
             except safety.PARSE_ERRORS as e:    # a parser error nothing above expected costs this file, not the rest
                 reason, note = "depth" if isinstance(e, RecursionError) else "malformed", None
+            if reading:
+                reading[0].flush_secrets()
             em.skip(rel, reason, note)
             counted = "error" if reason == safety.MISSING else reason  # em.skip writes the note of a gone file
             skipped[counted] = skipped.get(counted, 0) + 1
