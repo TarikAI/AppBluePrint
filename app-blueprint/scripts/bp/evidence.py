@@ -1349,6 +1349,7 @@ _ENDS = re.compile(r"(?=[\s\"'`,;:!?)\]}>]|$|\.(?:\s|$))")   # where a path writ
 _MAX_PROBES = 50
 _NETWORK_FOLDERS = ("net", "Network", "afs")   # looking inside them can contact another host
 _LOGIN_MIN = 3
+_PATH_MAX = 4096   # no path is longer without a \\?\ prefix, and normpath is quadratic on Python 3.10
 
 
 def _login_name():
@@ -1414,7 +1415,9 @@ def _login_hit(text, login):
 def _local_token(token):
     """True when a token may be looked up in the file system: it starts with one '/', has two segments or more, and
     nothing in it can lead to another host. A backslash, a leading '//', anything Windows reads as a drive, UNC or
-    device path, and the network folders (/net, /Network, /afs) are never looked up."""
+    device path, the network folders (/net, /Network, /afs) and a token longer than any path are never looked up."""
+    if len(token) > _PATH_MAX:
+        return False
     parts = [p for p in token.split("/") if p]
     if not token.startswith("/") or token.startswith("//") or "\\" in token or len(parts) < 2:
         return False

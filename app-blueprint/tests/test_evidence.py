@@ -1584,6 +1584,16 @@ class PathRound4Test(TempProject):
                 self.assertFalse(evidence._existing_absolute(token), token)
                 self.assertFalse(evidence._existing_absolute(f"see {token} now"), token)
 
+    def test_a_token_longer_than_any_path_is_not_looked_at(self):
+        """ntpath.normpath is quadratic in empty segments before Python 3.11: 5 MiB took 47 minutes in CI."""
+        def boom(*args):
+            raise AssertionError("a token longer than any path was handled as a path")
+        with mock.patch.object(os.path, "normpath", boom), mock.patch.object(os.path, "splitdrive", boom), \
+                mock.patch.object(os.path, "lexists", boom):
+            self.assertFalse(evidence._existing_absolute("/a/" * 2000))
+        with mock.patch.object(os.path, "lexists", lambda p: True):
+            self.assertTrue(evidence._existing_absolute("/a/" + "b" * 4000))
+
     def test_item_4_is_a_folder_of_this_user_not_a_route(self):
         for login in ("me", "admin", "bob"):
             for ok in ("GET /users/me returns the profile", "/users/admin", "/api/users/admin/posts", "/users/bob/roles",
