@@ -1,0 +1,1697 @@
+"""The data lane (contract 6.8) and the compare lane (6.9): W2-DA.
+
+Fixtures are synthetic (fixtures_text); every project lives in a temporary folder and the learning store is redirected
+(support.tool_env). The timing table of 10.7 item 2 is the only test that looks at the clock.
+"""
+import argparse
+import ast
+import contextlib
+import copy
+import io
+import json
+import os
+import plistlib
+import random
+import re
+import shutil
+import sqlite3
+import struct
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import support as S
+import fixtures_text as FT
+from bp import core, evidence
+from bp.core import BlueprintError
+from bp.study import compare, datafiles, engine, safety
+from test_evidence import JSON_VALUES, damaged, places
+
+FIVE_MIB = 5 * 1024 * 1024
+BS = chr(92)
+MODULES = [S.PACKAGE / "study" / "datafiles.py", S.PACKAGE / "study" / "compare.py"]
+PEM = FT.SECRETS["private-key"]
+
+
+def walk_strings(text):
+    """A value as it may sit in a file: raw and JSON-escaped."""
+    return (text, json.dumps(text)[1:-1])
+
+
+class TempProject(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.tmp = Path(tempfile.mkdtemp(prefix="bp data é "))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = self.tmp / "proj"
+        (self.root / ".blueprint").mkdir(parents=True)
+        (self.root / ".blueprint" / "blueprint.json").write_text(
+            json.dumps({"version": 2, "app": {"name": "T"}, "files": []}), encoding="utf-8")
+        env = mock.patch.dict(os.environ, {"APP_BLUEPRINT_HOME": S.TEST_STORE, "APP_BLUEPRINT_NO_CAPTURE": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def put(self, rel, data):
+        p = self.tmp / "target" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+        return p
+
+    def study(self, target, sid="S-t", replace=False, own=True, **kw):
+        return engine.run_study(self.root, "data", target, study_id=sid, own=own, replace=replace, lanes=[datafiles],
+                                **kw)
+
+    def records(self, sid="S-t"):
+        return evidence.load(self.root, sid)
+
+    def facts(self, sid="S-t"):
+        return {(r["kind"], r["key"]): r["data"] for r in self.records(sid)}
+
+    def keys(self, kind, sid="S-t"):
+        return sorted(r["key"] for r in self.records(sid) if r["kind"] == kind)
+
+    def cli(self, *args):
+        return S.run_script(S.LAUNCHER, [str(a) for a in args] + ["--root", str(self.root)], self.root)
+
+    def stored_text(self):
+        out = []
+        for p in sorted((self.root / ".blueprint").rglob("*")):
+            if p.is_file():
+                out.append(p.read_text(encoding="utf-8", errors="replace"))
+        return "\n".join(out)
+
+    def sql(self, name, *statements):
+        p = self.tmp / "target" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(p))
+        try:
+            for s in statements:
+                con.execute(s)
+            con.commit()
+        finally:
+            con.close()
+        return p
+
+
+def expected(facts):
+    return {(k, key): d for k, v in facts["kinds"].items() for key, d in v.items()}
+
+
+# ------------------------------------------------------------------------------------------------ every kind of 6.8
+
+BUILDERS = {
+    "app.db": FT.make_sqlite,
+    "Info.plist": lambda p: FT.make_plist(p, "xml"),
+    "binary.plist": lambda p: FT.make_plist(p, "binary"),
+    "api.json": FT.make_openapi_json,
+    "swagger.json": lambda p: FT.make_openapi_json(p, swagger=True),
+    "api.yaml": FT.make_openapi_yaml,
+    "crlf.yml": lambda p: FT.make_openapi_yaml(p, "crlf"),
+    "schema.graphql": FT.make_graphql,
+    "intro.json": lambda p: FT.make_graphql(p, True),
+    "svc.proto": FT.make_proto,
+}
+
+
+class FixtureTest(TempProject):
+    def test_every_kind_of_every_fixture_as_a_file_target(self):
+        seen = set()
+        for n, (name, build) in enumerate(BUILDERS.items()):
+            path, facts = build(self.tmp / "one" / name)
+            self.study(path, sid=f"S-f{n}")
+            self.assertEqual(self.facts(f"S-f{n}"), expected(facts), name)
+            seen.update(k for k, _ in self.facts(f"S-f{n}"))
+            for r in self.records(f"S-f{n}"):
+                self.assertEqual(r["source"]["path"], ".", name)
+                self.assertEqual(r["source"]["digest"], core.proof_digest(path) if name == "none" else
+                                 core.sha256_bytes(path.read_bytes()), name)
+                self.assertEqual(r["by"].split("@")[0], "tool:data")
+        self.assertEqual(seen, set(datafiles.KINDS))
+
+    def test_a_folder_of_all_fixtures(self):
+        for name, build in BUILDERS.items():
+            build(self.tmp / "target" / name)
+        self.put("README.md", "# nothing\n")
+        self.put("package.json", '{"name": "x"}')
+        study = self.study(self.tmp / "target")
+        self.assertEqual(study["coverage"]["skipped"], {"unsupported": 2})
+        self.assertEqual(study["coverage"]["filesScanned"], len(BUILDERS) + 2 - 1)  # README.md is only looked at
+        for r in self.records():
+            path = self.tmp / "target" / r["source"]["path"]
+            self.assertEqual(r["source"]["digest"], core.proof_digest(path), r["source"]["path"])
+            self.assertEqual(evidence.freshness(self.root, study, r, target=self.tmp / "target"), "fresh")
+
+    def test_content_detection_beats_the_extension(self):
+        src, facts = FT.make_sqlite(self.tmp / "a.db")
+        self.put("hidden.json", src.read_bytes())
+        plist, pfacts = FT.make_plist(self.tmp / "p", "binary")
+        self.put("noext", plist.read_bytes())
+        self.study(self.tmp / "target")
+        self.assertEqual(self.keys("data.view"), ["open_items"])
+        self.assertIn("ApiKey", self.keys("data.plist-key"))
+
+    def test_text_that_mentions_plist_is_not_a_plist(self):
+        self.put("api.json", json.dumps({"openapi": "3", "info": {"x": "<plist>"}, "paths": {"/a": {"get": {}}}}))
+        self.study(self.tmp / "target")
+        self.assertEqual(self.keys("data.endpoint"), ["GET /a"])
+
+    def test_detect(self):
+        for name, build in BUILDERS.items():
+            path, _ = build(self.tmp / "d" / name)
+            self.assertTrue(datafiles.detect(path), name)
+        self.assertTrue(datafiles.detect(self.tmp / "d"))
+        for name, data in (("x.db", b""), ("y.txt", b"hello"), ("z", b"<html><plist")):
+            self.assertEqual(datafiles.detect(self.put(name, data)), name == "z", name)
+        self.assertFalse(datafiles.detect(self.put("w.bin", b"a <plist")))
+        self.assertTrue(datafiles.detect(self.put("W.JSON", b"")))
+        with self.assertRaises(BlueprintError) as cm:
+            self.study(self.put("y.txt", b"hello"))
+        self.assertEqual(cm.exception.error, "target-unsupported")
+
+    def test_the_variants_give_the_outcomes_of_6_2(self):
+        ext = {"sqlite": "db", "plist": "plist", "openapi_json": "json", "openapi_yaml": "yaml", "graphql": "graphql",
+               "proto": "proto"}
+        n = 0
+        for kind, suffix in ext.items():
+            for variant in FT.VARIANTS[kind]:
+                n += 1
+                path = self.tmp / "v" / str(n) / f"f.{suffix}"
+                _, facts = FT.make_variant(path, kind, variant)
+                study = self.study(path.parent, sid=f"S-v{n}")
+                allowed, skipped = facts["expect"]["skip"], list(study["coverage"]["skipped"])
+                if variant == "deep" and kind == "openapi_json" and sys.version_info >= (3, 14):
+                    allowed = allowed + ["unsupported"]  # that json reader parses 50,000 levels
+                self.assertTrue((None in allowed and not skipped) or any(x in skipped for x in allowed),
+                                (kind, variant, skipped, allowed))
+                got = self.facts(f"S-v{n}")
+                for key, data in expected(facts).items():
+                    if key[0] == "secret.embedded":
+                        key = (key[0], key[1].replace("@.", f"@f.{suffix}"))
+                    self.assertEqual(got.get(key), data, (kind, variant, key))
+                extra = [k for k in got if k[0] != "secret.embedded" and k not in expected(facts)]
+                self.assertEqual(extra, [], (kind, variant))
+                for limitation in facts.get("limitations", []):
+                    self.assertTrue(any(limitation in r["limitations"] for r in self.records(f"S-v{n}")),
+                                    (kind, variant, limitation))
+
+    def test_a_replacement_byte_makes_records_partial(self):
+        self.put("a.graphql", b"# \xff\ntype A { x: Int }\n")
+        study = self.study(self.tmp / "target")
+        [r] = self.records()
+        self.assertEqual((r["coverage"], r["limitations"]), ("partial", [safety.UTF8_NOTE]))
+        self.assertIn(safety.UTF8_NOTE, study["coverage"]["notes"])
+
+
+# ------------------------------------------------------------------------------------------------ SQLite
+
+class SqliteTest(TempProject):
+    def test_no_row_value_and_no_path_anywhere(self):
+        path, _ = FT.make_sqlite(self.tmp / "target" / "app.db")
+        for target, sid in ((path, "S-file"), (self.tmp / "target", "S-dir")):
+            r = self.cli("study", "data", target, "--id", sid, "--own", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            text = self.stored_text() + r.stdout + r.stderr
+            for bad in ("fixture-row-user", "SECRET-ROW-TITLE-fixture", "row-tag-fixture", FT.SECRETS["aws-key"]):
+                for form in walk_strings(bad):
+                    self.assertNotIn(form, text)
+            for bad in (str(self.tmp), self.tmp.as_posix(), str(self.tmp.resolve())):
+                for form in walk_strings(bad):
+                    self.assertNotIn(form, self.stored_text())
+
+    def test_the_scanner_of_the_row_check_can_fire(self):
+        self.put("x.proto", "message row_tag_fixture {}")
+        self.study(self.tmp / "target")
+        self.assertIn("row_tag_fixture", self.stored_text())
+
+    def test_a_broken_database_names_no_path(self):
+        self.put("bad.db", datafiles.SQLITE_MAGIC + b"\x01" * 2000)
+        r = self.cli("study", "data", self.tmp / "target", "--id", "S-t", "--own", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        study = json.loads(r.stdout)["data"]["study"]
+        self.assertEqual(study["coverage"]["skipped"], {"malformed": 1})
+        self.assertEqual(study["coverage"]["notes"], ["the data lane did not read 1 file(s): malformed"])
+        for bad in (str(self.tmp), self.tmp.as_posix(), "bad.db"):
+            for form in walk_strings(bad):
+                self.assertNotIn(form, self.stored_text())
+
+    def test_opened_read_only_and_immutable_and_nothing_is_written(self):
+        path, _ = FT.make_sqlite(self.tmp / "target" / ("a b#%é.db" if os.name == "nt" else "a b?#%é.db"))
+        before, stamp = path.read_bytes(), path.stat().st_mtime_ns
+        seen, real = [], sqlite3.connect
+
+        def connect(*args, **kw):
+            seen.append((args, kw))
+            return real(*args, **kw)
+
+        with mock.patch.object(datafiles.sqlite3, "connect", connect):
+            self.study(self.tmp / "target")
+        [(args, kw)] = seen
+        self.assertTrue(args[0].startswith("file:") and args[0].endswith("?mode=ro&immutable=1"), args[0])
+        self.assertEqual(kw, {"uri": True})
+        self.assertEqual(self.keys("data.view"), ["open_items"])
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), (before, stamp))
+        self.assertEqual([p.name for p in (self.tmp / "target").iterdir()], [path.name])
+
+    def test_the_authorizer_lets_only_sqlite_master_be_read(self):
+        path, _ = FT.make_sqlite(self.tmp / "a.db")
+        con = sqlite3.connect(datafiles._uri(path), uri=True)
+        self.addCleanup(con.close)
+        with self.assertRaises(sqlite3.OperationalError):
+            con.execute("CREATE TABLE z (a)")  # read-only by the URI alone
+        con.set_authorizer(datafiles._authorizer)
+        self.assertTrue(con.execute(datafiles._SCHEMA_QUERY).fetchall())
+        for sql in ("SELECT name FROM users", "SELECT * FROM open_items", "SELECT upper(name) FROM sqlite_master",
+                    "PRAGMA table_info(users)", "ATTACH 'x' AS y"):
+            with self.assertRaises(sqlite3.DatabaseError, msg=sql):
+                con.execute(sql).fetchall()
+
+    def test_the_connection_is_set_up_defensively(self):
+        path, _ = FT.make_sqlite(self.tmp / "target" / "a.db")
+        log = []
+        real = sqlite3.connect
+
+        class Proxy:
+            def __init__(self, con):
+                object.__setattr__(self, "con", con)
+
+            def __getattr__(self, name):
+                attr = getattr(self.con, name)
+                if callable(attr):
+                    def call(*a):
+                        log.append((name,) + tuple(x for x in a if isinstance(x, (str, int))))
+                        return attr(*a)
+                    return call
+                return attr
+
+            def __setattr__(self, name, value):
+                setattr(self.con, name, value)
+
+        with mock.patch.object(datafiles.sqlite3, "connect", lambda *a, **k: Proxy(real(*a, **k))):
+            self.study(path)
+        for call in (("execute", "PRAGMA query_only=1"), ("execute", "PRAGMA trusted_schema=OFF"),
+                     ("execute", "PRAGMA cell_size_check=ON"), ("set_progress_handler", datafiles.PROGRESS_STEP),
+                     ("set_authorizer",), ("close",)):
+            self.assertIn(call, log)
+
+    def test_hostile_schema_text(self):
+        secret = FT.SECRETS["github-token"]
+        path = self.sql(
+            "h.db",
+            'CREATE TABLE "a""b\nc" ("x); DROP TABLE y; --" TEXT, [%s] INT, `q``r` DOUBLE PRECISION DEFAULT 5, '
+            "/* , */ 'str col' VARCHAR ( 10 , 2 ) NOT NULL, -- , no\n z, gen INT AS (z + 1), "
+            "CONSTRAINT c CHECK (z > 0), PRIMARY KEY (z), UNIQUE (z), CHECK (z < 9), FOREIGN KEY (z) REFERENCES t(a))"
+            % secret,
+            'CREATE TABLE "%s" (a)' % secret,
+            'CREATE VIEW boom AS SELECT * FROM missing_table',
+            "CREATE TABLE d (w TEXT DEFAULT 'default-value-fixture', v TEXT CHECK (v IN ('check-value-fixture')))",
+            'CREATE INDEX "i;\'" ON d (w)')
+        study = self.study(path)
+        facts = self.facts()
+        self.assertEqual(facts[("data.table", 'a"b c')]["columns"],
+                         [{"name": "x); DROP TABLE y; --", "type": "TEXT"}, {"name": "<secret:github-token>",
+                          "type": "INT"}, {"name": "q`r", "type": "DOUBLE PRECISION"},
+                          {"name": "str col", "type": "VARCHAR ( 10 , 2 )"}, {"name": "z", "type": ""},
+                          {"name": "gen", "type": "INT"}])
+        self.assertIn(("data.table", "<secret:github-token>"), facts)
+        self.assertIn(("data.view", "boom"), facts)
+        self.assertEqual(facts[("data.index", "i;'")], {"table": "d"})
+        self.assertEqual(study["coverage"]["skipped"], {})
+        for bad in (secret, "default-value-fixture", "check-value-fixture"):
+            self.assertNotIn(bad, self.stored_text())
+
+    def test_a_virtual_table_has_no_guessed_columns(self):
+        try:
+            path = self.sql("v.db", "CREATE VIRTUAL TABLE docs USING fts5(title, body)")
+        except sqlite3.OperationalError:
+            self.skipTest("this SQLite has no fts5")
+        self.study(path)
+        facts = {r["key"]: r for r in self.records()}
+        self.assertEqual(facts["docs"]["data"], {"columns": []})
+        self.assertIn(datafiles.VIRTUAL_NOTE, facts["docs"]["limitations"])
+        self.assertIn("docs_data", facts)  # its shadow tables are tables of the schema
+
+    def edit_schema(self, path, sql, *args):
+        con = sqlite3.connect(str(path))
+        try:
+            con.execute("PRAGMA writable_schema=ON")
+            con.execute(sql, args)
+            con.commit()
+        except sqlite3.DatabaseError as e:
+            self.skipTest(f"writable_schema is not available: {e}")
+        finally:
+            con.close()
+
+    def test_odd_entries_of_sqlite_master(self):
+        path = self.sql("o.db", "CREATE TABLE keep (a)", "CREATE TABLE other (b)")
+        insert = "INSERT INTO sqlite_master VALUES (?, ?, ?, 0, ?)"
+        self.edit_schema(path, insert, "view", "n" * (datafiles.NAME_MAX + 1), "t", "CREATE VIEW x AS SELECT 1")
+        self.edit_schema(path, insert, "view", "nul\0" + "n" * datafiles.NAME_MAX, "t", "CREATE VIEW y AS SELECT 1")
+        rows = [("table", "keep", "keep", "CREATE TABLE keep (a)", ),
+                ("table", None, "x", None), ("table", "  ", "x", None), ("weird", "w", "w", None),
+                ("table", "big", "big", None), ("table", "open", "open", "CREATE TABLE open (a, b")]
+        with mock.patch.object(datafiles, "_schema", lambda p, b: (rows, True)):
+            study = self.study(path)
+        facts = {r["key"]: r for r in self.records()}
+        self.assertEqual(sorted(facts), ["big", "keep", "open"])
+        self.assertIn(datafiles.NO_SQL_NOTE, facts["big"]["limitations"])
+        self.assertIn(datafiles.NO_SQL_NOTE, facts["open"]["limitations"])
+        self.assertEqual(facts["keep"]["coverage"], "partial")
+        self.assertIn(datafiles.OBJECTS_NOTE, facts["keep"]["limitations"])
+        self.assertIn(datafiles.BAD_NAME_NOTE, study["coverage"]["notes"])
+        self.assertIn(datafiles.OBJECTS_NOTE, study["coverage"]["notes"])
+
+    def test_a_blank_name_is_said(self):
+        path = self.sql("n.db", "CREATE TABLE keep (a)")
+        with mock.patch.object(datafiles, "_schema", lambda p, b: ([("table", " ", "x", None)], False)):
+            study = self.study(path)
+        self.assertEqual((self.records(), study["coverage"]["notes"]), ([], [datafiles.BAD_NAME_NOTE]))
+
+    def test_the_query_bounds_every_column_in_bytes(self):
+        path = self.sql("b.db", "CREATE TABLE t (a)")
+        con = sqlite3.connect(str(path))
+        self.addCleanup(con.close)
+        con.execute("CREATE TEMP TABLE m (type, name, tbl_name, sql)")
+        con.execute("INSERT INTO m VALUES ('table', ?, x'00', ?)", ("a\0" + "b" * datafiles.NAME_MAX,
+                                                                     "s" * (datafiles.SQL_MAX + 1)))
+        [row] = con.execute(datafiles._SCHEMA_QUERY.replace("sqlite_master", "m")).fetchall()
+        self.assertEqual(row, ("table", None, None, None))
+
+    def test_the_object_cap_is_applied(self):
+        path = self.sql("c.db", *["CREATE TABLE t%d (a)" % i for i in range(5)])
+        with mock.patch.object(datafiles, "OBJECTS_MAX", 3):
+            self.study(path)
+        self.assertEqual(self.keys("data.table"), ["t0", "t1", "t2"])
+        self.assertEqual({r["coverage"] for r in self.records()}, {"partial"})
+
+    def test_a_database_that_takes_too_many_steps_is_a_limit_skip(self):
+        path = self.sql("p.db", *["CREATE TABLE t%d (a)" % i for i in range(400)])
+        with mock.patch.object(datafiles, "PROGRESS_CALLS", 1), mock.patch.object(datafiles, "PROGRESS_STEP", 10):
+            study = self.study(path)
+        self.assertEqual((study["coverage"]["skipped"], self.records()), ({"limit": 1}, []))
+
+    def test_the_time_limit_stops_a_long_schema_read(self):
+        path = self.sql("p.db", *["CREATE TABLE t%d (a)" % i for i in range(200)])
+        now = [0.0]
+        budget = safety.Budget({"timeLimit": 1}, clock=lambda: now[0])
+        real = sqlite3.connect
+
+        def connect(*a, **k):
+            now[0] = 5.0
+            return real(*a, **k)
+
+        with mock.patch.object(datafiles.sqlite3, "connect", connect), \
+                mock.patch.object(datafiles, "PROGRESS_STEP", 10):
+            with self.assertRaises(safety.Stop):
+                datafiles._schema(path, budget)
+
+    def test_cut_and_damaged_files(self):
+        path = self.sql("c.db", *["CREATE TABLE t%d (a TEXT, b TEXT)" % i for i in range(200)],
+                        "CREATE TABLE p (x BLOB)", "INSERT INTO p VALUES (zeroblob(200000))")
+        data = path.read_bytes()
+        for n, cut in enumerate((data[:-4096], data[:8192], data[:99], data[:100])):
+            p = self.put(f"cut{n}.db", cut)
+            self.study(p, sid=f"S-c{n}")
+            self.assertEqual(evidence.load_study(self.root, f"S-c{n}")["coverage"]["skipped"], {"malformed": 1}, n)
+        for n, name in enumerate((b"\x00" * 100, b"\xff" * 4096)):
+            p = self.put(f"enc{n}.db", datafiles.SQLITE_MAGIC + name)
+            self.assertEqual(self.study(p, sid=f"S-e{n}")["coverage"]["skipped"], {"malformed": 1}, n)
+
+    def test_a_file_that_cannot_be_opened_is_an_error_skip(self):
+        path, _ = FT.make_sqlite(self.tmp / "target" / "a.db")
+        with mock.patch.object(datafiles.sqlite3, "connect",
+                               side_effect=sqlite3.OperationalError("unable to open database file")):
+            self.assertEqual(self.study(path)["coverage"]["skipped"], {"error": 1})
+
+    def test_wal_mode_is_said(self):
+        path = self.sql("w.db", "PRAGMA journal_mode=WAL", "CREATE TABLE t (a)")
+        self.study(path)
+        [r] = self.records()
+        self.assertEqual((r["coverage"], r["limitations"]), ("partial", [datafiles.WAL_NOTE]))
+
+    def test_schema_text_that_is_not_utf8_is_said(self):
+        path = self.sql("u.db", "CREATE TABLE abcdef (x)")
+        path.write_bytes(path.read_bytes().replace(b"abcdef", b"abc\xffef"))
+        study = self.study(path)
+        [r] = self.records()
+        self.assertEqual((r["coverage"], r["limitations"]), ("partial", [safety.UTF8_NOTE]))
+        self.assertIn(safety.UTF8_NOTE, study["coverage"]["notes"])
+
+    def test_the_size_counts_after_the_records(self):
+        path, _ = FT.make_sqlite(self.tmp / "target" / "a.db")
+        with mock.patch.dict(safety.LIMITS, {"totalBytes": path.stat().st_size + datafiles.HEAD - 1}):
+            study = self.study(path)
+        self.assertEqual(study["coverage"]["stoppedBy"], "byte-limit")
+        self.assertEqual(len(self.records()), 9)
+        study = self.study(path, replace=True)
+        self.assertEqual(study["coverage"]["bytesRead"], path.stat().st_size + datafiles.HEAD)
+        self.assertEqual(study["coverage"]["filesScanned"], 1)
+
+    def test_a_database_over_the_hash_limit_is_too_large(self):
+        FT.make_sqlite(self.tmp / "target" / "a.db")
+        with mock.patch.dict(safety.LIMITS, {"hashBytes": 100}):
+            self.assertEqual(self.study(self.tmp / "target")["coverage"]["skipped"], {"too-large": 1})
+
+    def test_a_large_database_has_no_read_cap(self):
+        _, facts = FT.make_variant(self.tmp / "target" / "big.db", "sqlite", "oversized")
+        self.assertEqual(self.study(self.tmp / "target")["coverage"]["skipped"], {})
+        self.assertIn("padding", self.keys("data.table"))
+
+    def test_an_empty_database_is_read(self):
+        path = self.sql("e.db", "CREATE TABLE gone (a)", "DROP TABLE gone")
+        study = self.study(path)
+        self.assertEqual((study["coverage"]["skipped"], self.records()), ({}, []))
+
+    def test_uri_of_odd_paths(self):
+        if os.name == "nt":
+            self.assertEqual(datafiles._uri(BS * 2 + "host" + BS + "share" + BS + "a b.db"),
+                             "file:////host/share/a%20b.db?mode=ro&immutable=1")
+            self.assertEqual(datafiles._uri(BS * 2 + "?" + BS + "C:" + BS + "a.db"),
+                             "file:///C:/a.db?mode=ro&immutable=1")
+        else:
+            self.assertEqual(datafiles._uri("/a/?#%.db"), "file:/a/%3F%23%25.db?mode=ro&immutable=1")
+            name = os.fsdecode(b"/x/\xff.db")
+            self.assertEqual(datafiles._uri(name), "file:/x/%FF.db?mode=ro&immutable=1")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_a_named_pipe_and_a_link_are_never_opened(self):
+        outside, _ = FT.make_sqlite(self.tmp / "outside.db")
+        (self.tmp / "target").mkdir()
+        os.mkfifo(self.tmp / "target" / "pipe.db")
+        os.symlink(outside, self.tmp / "target" / "link.db")
+        study = self.study(self.tmp / "target")
+        self.assertEqual((study["coverage"]["skipped"], self.records()), ({"symlink": 1, "unsupported": 1}, []))
+
+
+# ------------------------------------------------------------------------------------------------ property lists
+
+def bplist(objects, top=0):
+    """A binary property list from encoded objects (references are one byte or two)."""
+    out, offsets = bytearray(b"bplist00"), []
+    for o in objects:
+        offsets.append(len(out))
+        out += o
+    table = len(out)
+    for off in offsets:
+        out += struct.pack(">I", off)
+    out += b"\x00" * 6 + struct.pack(">BBQQQ", 4, 2, len(objects), top, table)
+    return bytes(out)
+
+
+def b_len(high, n):
+    return bytes([high | n]) if n < 15 else bytes([high | 15, 0x12]) + struct.pack(">I", n)
+
+
+def b_str(s):
+    return b_len(0x50, len(s)) + s.encode("ascii")
+
+
+def b_array(refs):
+    return b_len(0xA0, len(refs)) + b"".join(struct.pack(">H", r) for r in refs)
+
+
+def b_dict(pairs):
+    return (b_len(0xD0, len(pairs)) + b"".join(struct.pack(">H", k) for k, _ in pairs)
+            + b"".join(struct.pack(">H", v) for _, v in pairs))
+
+
+class PlistTest(TempProject):
+    def read(self, data, name="a.plist"):
+        study = self.study(self.put(name, data), sid="S-t", replace=True)
+        return study, self.records()
+
+    def types(self):
+        return {r["key"]: r["data"]["type"] for r in self.records() if r["kind"] == "data.plist-key"}
+
+    def test_every_type_in_both_formats(self):
+        value = {"s": "x", "i": 1, "r": 1.5, "b": False, "d": __import__("datetime").datetime(2001, 1, 1),
+                 "x": b"\x01", "a": [{"k": 1}, {"other": 2}], "o": {}, "u": plistlib.UID(3), "ü€": "n"}
+        want = {"s": "string", "i": "integer", "r": "real", "b": "bool", "d": "date", "x": "data", "a": "array",
+                "a[]": "dict", "a[].k": "integer", "o": "dict", "ü€": "string"}
+        xml = dict(value)
+        del xml["u"]
+        self.read(plistlib.dumps(xml))
+        self.assertEqual(self.types(), want)
+        self.read(plistlib.dumps(value, fmt=plistlib.FMT_BINARY))
+        self.assertEqual(self.types(), dict(want, u="integer"))
+
+    def test_values_are_not_stored(self):
+        for fmt in (plistlib.FMT_XML, plistlib.FMT_BINARY):
+            self.read(plistlib.dumps({"k": "value-that-stays-out", "n": 987654321}, fmt=fmt))
+            self.assertNotIn("value-that-stays-out", self.stored_text())
+            self.assertNotIn("987654321", self.stored_text())
+
+    def test_a_root_array_and_a_root_scalar(self):
+        self.read(plistlib.dumps([{"name": 1}, {"z": 2}]))
+        self.assertEqual(self.types(), {"[]": "dict", "[].name": "integer"})
+        self.read(plistlib.dumps("x", fmt=plistlib.FMT_BINARY))
+        self.assertEqual(self.types(), {})
+
+    def test_depth_counts_array_segments(self):
+        self.read(plistlib.dumps({"a": [[[[[[1]]]]]]}))
+        self.assertEqual(sorted(self.types(), key=len)[-1], "a[][][][][]")
+        note = safety.deeper_note(6)
+        self.assertEqual({r["coverage"] for r in self.records()}, {"partial"})
+        self.assertTrue(all(note in r["limitations"] for r in self.records()))
+        self.read(plistlib.dumps({"a": [[[[[1]]]]]}))
+        self.assertEqual({(r["coverage"], tuple(r["limitations"])) for r in self.records()}, {("complete", ())})
+
+    def test_the_first_paths_in_sorted_order_are_kept(self):
+        # "a-" sorts between "a" and "a.x", so a walk in tree order would keep other paths
+        self.read(plistlib.dumps({"a": {"x": 1}, "a-b": 2, "b": 3}))
+        with mock.patch.object(datafiles, "PLIST_PATHS", 2):
+            for fmt in (plistlib.FMT_XML, plistlib.FMT_BINARY):
+                self.read(plistlib.dumps({"b": 3, "a-b": 2, "a": {"x": 1}}, fmt=fmt, sort_keys=False))
+                self.assertEqual(sorted(self.types()), ["a", "a-b"])
+                self.assertIn("more than 2 plist key paths; 2 not recorded", self.records()[0]["limitations"])
+
+    def test_the_cap_of_500(self):
+        study, records = self.read(plistlib.dumps({"k%04d" % i: i for i in range(501)}))
+        self.assertEqual(len(records), 500)
+        self.assertNotIn("k0500", self.types())
+        self.assertIn("more than 500 plist key paths; 1 not recorded", study["coverage"]["notes"])
+        study, records = self.read(plistlib.dumps({"k%04d" % i: i for i in range(500)}))
+        self.assertEqual((len(records), records[0]["limitations"]), (500, []))
+
+    def test_an_unusable_entry_is_said(self):
+        data = bplist([b_dict([(1, 2), (3, 4), (5, 6), (7, 8)]), b"\x10\x05", b_str("x"), b_str(""), b_str("y"),
+                       b_str("nil"), b"\x00", b_str("ok"), b"\x09"])
+        study, records = self.read(data)
+        self.assertEqual(self.types(), {"ok": "bool"})
+        self.assertEqual((records[0]["coverage"], records[0]["limitations"]), ("partial", [datafiles.NOT_TEXT_NOTE]))
+
+    def test_a_cycle_ends_at_the_depth_limit(self):
+        data = bplist([b_dict([(1, 0), (2, 3)]), b_str("loop"), b_str("list"), b_array([3])])
+        self.read(data)
+        self.assertIn("list[][][][][]", self.types())
+        self.assertNotIn("list[][][][][][]", self.types())
+        self.assertIn("loop.loop.loop.loop.loop.loop", self.types())
+        self.assertNotIn("loop.loop.loop.loop.loop.loop.loop", self.types())
+
+    def test_shared_objects_are_counted_without_being_walked_each_time(self):
+        keys = [b_str("k%d" % i) for i in range(40)]
+        objects = list(keys)
+        leaf = len(objects)
+        objects.append(b"\x09")
+        below = leaf
+        for _ in range(6):
+            objects.append(b_dict([(i, below) for i in range(40)]))
+            below = len(objects) - 1
+        # 4 thousand million paths: walked one by one they would run into the time limit
+        study = self.study(self.put("a.plist", bplist(objects, top=below)), time_limit=60)
+        records = self.records()
+        total = sum(40 ** n for n in range(1, 7))
+        self.assertEqual(len(records), 500)
+        self.assertIn(f"more than 500 plist key paths; {total - 500} not recorded", study["coverage"]["notes"])
+
+    def test_crafted_sizes_are_bounded(self):
+        data = bplist([b_str("k"), b_dict([(0, 0)] * 100)], top=1)
+        self.assertEqual(len(self.read(data)[1]), 1)
+        for name, patch in (("PLIST_WORK", 99), ("PLIST_KEY_BYTES", 50)):
+            with mock.patch.object(datafiles, name, patch):
+                study, records = self.read(data)
+                self.assertEqual((study["coverage"]["skipped"], records), ({"limit": 1}, []), name)
+
+    def test_damaged_binary_lists(self):
+        good = plistlib.dumps({"a": 1}, fmt=plistlib.FMT_BINARY)
+        huge = b"\xdf\x13" + struct.pack(">Q", 2 ** 62)
+        bad = {
+            "short": b"bplist00", "huge dict": bplist([huge]), "bad marker": bplist([b"\xdf\x20"]),
+            "long marker": bplist([b"\xdf\x14" + b"\x00" * 16]), "set": bplist([b"\xc0"]),
+            "offset size": good[:-26] + b"\x00" + good[-25:], "ref size": good[:-25] + b"\x09" + good[-24:],
+            "no objects": good[:-24] + b"\x00" * 8 + good[-16:], "count": good[:-24] + b"\xff" * 8 + good[-16:],
+            "top": good[:-16] + b"\xff" * 8 + good[-8:], "table": good[:-8] + b"\xff" * 8,
+            "reference": bplist([b_array([9])]), "cut": good[:len(good) * 6 // 10],
+        }
+        # an offset that points outside the objects
+        twisted = bytearray(bplist([b"\x09"]))
+        struct.pack_into(">I", twisted, 9, 3)
+        bad["offset"] = bytes(twisted)
+        for name, data in bad.items():
+            study, records = self.read(data)
+            self.assertEqual((study["coverage"]["skipped"], records), ({"malformed": 1}, []), name)
+
+    def test_a_reference_past_the_object_count(self):
+        # the slot after the offset table lies in the trailer and reads as a plausible offset
+        data = bytearray(bplist([b_array([3]), b_str("p" * 2000), b"\x09"]))
+        data[-32:-26] = b"\x00\x00\x00\x00\x00\x00"
+        data[-32:-28] = struct.pack(">I", 8)
+        study, records = self.read(bytes(data))
+        self.assertEqual((study["coverage"]["skipped"], records), ({"malformed": 1}, []))
+
+    def test_equal_paths_take_one_place_under_the_cap(self):
+        data = bplist([b_dict([(1, 2), (1, 2), (3, 2)]), b_str("a"), b"\x09", b_str("b")])
+        with mock.patch.object(datafiles, "PLIST_PATHS", 2):
+            self.read(data)
+        self.assertEqual(sorted(self.types()), ["a", "b"])
+
+    def test_a_key_is_cut_after_scrubbing(self):
+        self.assertEqual(len(datafiles._short("a" * 10_000)), datafiles.SEGMENT_MAX)
+        token = FT.SECRETS["jwt"]
+        self.assertNotIn(token[:8], datafiles._short("x" * 190 + token))
+
+    def test_xml_that_cannot_be_read(self):
+        entity = (b'<?xml version="1.0"?><!DOCTYPE plist [<!ENTITY a "b">]><plist><dict><key>&a;</key><true/></dict>'
+                  b"</plist>")
+        for name, data in (("entity", entity), ("cut", b"<plist><dict><key>a"), ("no key", b"<plist><dict><true/>"),
+                           ("end", b"<plist></dict></plist>"), ("key", b"<plist><array><key>a</key></array></plist>"),
+                           ("int", b"<plist><integer>x</integer></plist>"),
+                           ("date", b"<plist><date>x</date></plist>")):
+            study, records = self.read(data)
+            self.assertEqual((study["coverage"]["skipped"], records), ({"malformed": 1}, []), name)
+        with mock.patch.object(datafiles.plistlib, "loads", side_effect=RecursionError):
+            study, _ = self.read(b"<plist/>")
+        self.assertEqual(study["coverage"]["skipped"], {"depth": 1})
+        called = []
+        with mock.patch.object(datafiles.plistlib, "loads", lambda *a, **k: called.append(a) or {}):
+            self.read(entity)
+        self.assertEqual(called, [])
+
+    def test_very_deep_nesting_does_not_recurse(self):
+        data = b"<plist>" + b"<array>" * 100_000 + b"</array>" * 100_000 + b"</plist>"
+        study, records = self.read(data)
+        self.assertEqual(len(records), 6)
+        deep = [b_array([i + 1]) for i in range(30_000)] + [b"\x09"]
+        study, records = self.read(bplist(deep))
+        self.assertEqual(len(records), 6)
+
+    def test_secrets_in_key_names(self):
+        token = FT.SECRETS["jwt"]
+        long_key = "x" * 190 + token + "y" * 500
+        for fmt in (plistlib.FMT_XML, plistlib.FMT_BINARY):
+            self.read(plistlib.dumps({long_key: {token: 1}, FT.SECRETS["aws-key"]: 2}, fmt=fmt))
+            text = self.stored_text()
+            for part in (token, token.split(".")[0], FT.SECRETS["aws-key"]):
+                self.assertNotIn(part, text)
+            self.assertIn("<secret:aws-key>", text)
+
+
+# ------------------------------------------------------------------------------------------------ text formats
+
+class TextFormatTest(TempProject):
+    def one(self, name, text):
+        study = self.study(self.put(name, text), sid="S-t", replace=True)
+        return study, self.facts()
+
+    def test_openapi_keys_as_written(self):
+        doc = {"openapi": "3", "servers": [{"url": "https://h/v9"}], "paths": {
+            "/users/@me/": {"get": {"operationId": 5, "tags": ["a", 1, None]}},
+            "/(g)/:id": {"put": {}}, "x-note": {"get": {}}, "/n": None, "/m": {"get": 3, "summary": "s"}},
+            "components": {"securitySchemes": {"odd": {"type": ["a"]}, "none": 4}},
+            "definitions": {"NotHere": {}}}
+        study, facts = self.one("a.json", json.dumps(doc))
+        self.assertEqual(facts, {
+            ("data.endpoint", "GET /users/@me"): {"operationId": None, "tags": ["a"]},
+            ("data.endpoint", "PUT /(g)/{id}"): {"operationId": None, "tags": []},
+            ("data.security", "odd"): {"type": ""}, ("data.security", "none"): {"type": ""}})
+        self.assertIn("path items or operations that are not objects were not read", study["coverage"]["notes"])
+        self.assertIn("the scheme has no type",
+                      [x for r in self.records() if r["kind"] == "data.security" for x in r["limitations"]])
+
+    def test_swagger_reads_its_own_sections(self):
+        doc = {"swagger": "2.0", "components": {"schemas": {"No": {}}}, "definitions": {"Yes": {}}, "paths": []}
+        _, facts = self.one("a.json", json.dumps(doc))
+        self.assertEqual(sorted(k for _, k in facts), ["Yes"])
+
+    def test_unrecognised_and_odd_json(self):
+        for text, reason in (("[1]", "unsupported"), ('{"a": 1}', "unsupported"), ('{"data": 3}', "unsupported"),
+                             ('{"__schema": 3}', "malformed"), ('{"__schema": {"types": 1}}', "malformed"),
+                             ("{", "malformed"), ("[" * 200_000, "depth"),
+                             ('{"openapi": "3", "n": %s}' % ("9" * 6000), "malformed")):
+            if reason == "depth" and sys.version_info >= (3, 14):
+                continue
+            if "99999" in text and not hasattr(sys, "get_int_max_str_digits"):
+                continue
+            study, facts = self.one("a.json", text)
+            self.assertEqual((list(study["coverage"]["skipped"]), facts), ([reason], {}), text[:40])
+
+    def test_introspection_entries_that_are_not_types(self):
+        schema = {"__schema": {"types": [None, 3, {"name": 1, "kind": "OBJECT"}, {"name": "X", "kind": ["OBJECT"]},
+                                         {"name": "Query", "kind": "OBJECT", "fields": [None, {"name": 2},
+                                                                                        {"name": "a"}]},
+                                         {"name": "Mutation", "kind": "OBJECT", "fields": 7},
+                                         {"name": "String", "kind": "SCALAR"}]}}
+        study, facts = self.one("a.json", json.dumps(schema))
+        self.assertEqual(sorted(facts), [("data.endpoint", "query a"), ("data.schema-type", "Mutation"),
+                                         ("data.schema-type", "Query")])
+        self.assertIn("GraphQL types without a name and a known kind were not read", study["coverage"]["notes"])
+
+    def test_graphql_reads_structure_not_text(self):
+        sdl = '''# type Commented { a: Int }
+"""
+type InDoc { a: Int }  \\""" still inside: type StillIn { b: Int }
+"""
+"type InString {"
+directive @tag(type: String) on OBJECT | SCALAR
+schema { query: Query }
+type Query @tag(type: "x {") {
+  "enum InField"
+  a(input: In = {k: 1}, s: String = "}"): [T!]! @deprecated(reason: "no")
+  b: Int @tag
+}
+extend type Query { c: Int }
+extend type Other { d: Int }
+extend schema { query: Query }
+type Mutation implements Node & Other { m: Int }
+input Query2 { q: Int }
+enum E { type, input }
+union U = | A | B
+interface Subscription { nope: Int }
+'''
+        _, facts = self.one("a.graphql", sdl)
+        self.assertEqual(sorted(k for k, _ in facts if k == "data.schema-type"), ["data.schema-type"] * 6)
+        self.assertEqual(self.keys("data.schema-type"), ["E", "Mutation", "Query", "Query2", "Subscription", "U"])
+        self.assertEqual(self.keys("data.endpoint"), ["mutation m", "query a", "query b", "query c"])
+        self.assertEqual(self.records()[0]["limitations"], [])
+        lines = {r["key"]: r["source"]["line"] for r in self.records()}
+        self.assertEqual((lines["Query"], lines["query b"], lines["U"]), (8, 11, 19))
+
+    def test_a_root_type_without_a_block_owns_no_later_block(self):
+        _, facts = self.one("a.graphql", "type Query\nschema { query: Query }\n")
+        self.assertEqual(sorted(k for _, k in facts), ["Query"])
+
+    def test_graphql_and_proto_cut_inside_a_block(self):
+        for name, text in (("a.graphql", "type Query { a: Int\n"), ("b.graphql", 'type Query { a: Int }\n"""cut'),
+                           ("c.graphql", "type Query { a(x: Int"),
+                           ("a.proto", "message A {"), ("b.proto", "message A {} /* cut")):
+            study, facts = self.one(name, text)
+            self.assertTrue(facts, name)
+            for r in self.records():
+                self.assertEqual((r["coverage"], r["limitations"]), ("partial", [datafiles.UNCLOSED_NOTE]), name)
+            self.assertTrue(any(datafiles.UNCLOSED_NOTE in n for n in study["coverage"]["notes"]), name)
+        self.one("d.graphql", "type A { x: Int } }}} type B { y: Int }")
+        self.assertEqual(self.keys("data.schema-type"), ["A", "B"])
+
+    def test_proto_structure(self):
+        proto = r'''syntax = "proto3";
+option x = "message InString {";
+option y = 'message Single {';
+// message Line {}
+/* message Block {} */
+message Outer {
+  oneof choice { string message = 1; }
+  message Inner { enum Kind { A = 0; } }
+  string service = 2;
+  rpc Not(A) returns (B);
+}
+extend Outer { optional int32 extra = 100; }
+service S {
+  option deprecated = true;
+  rpc One(.pkg.Req) returns (stream google.protobuf.Empty);
+  rpc Two(stream stream) returns (R) { option (http) = { get: "/x" }; }
+  rpc Broken(A) gives (B);
+  rpc (A) returns (B);
+  rpc Cut(A) returns (B
+}
+'''
+        _, facts = self.one("a.proto", proto)
+        self.assertEqual(self.keys("data.schema-type"), ["Outer", "Outer.Inner", "Outer.Inner.Kind"])
+        self.assertEqual(self.keys("data.rpc"), ["S.One", "S.Two"])
+        self.assertEqual(facts[("data.rpc", "S.One")], {"request": ".pkg.Req", "response": "google.protobuf.Empty"})
+        self.assertEqual(facts[("data.rpc", "S.Two")], {"request": "stream", "response": "R"})
+        self.assertEqual([r for r in self.records() if r["limitations"]], [])
+
+    def test_proto_nesting_is_capped(self):
+        text = "message a {" * 70 + "}" * 70
+        study, facts = self.one("a.proto", text)
+        self.assertEqual(len(facts), 64)
+        note = safety.deeper_note(64)
+        self.assertTrue(all(note in r["limitations"] for r in self.records()))
+        self.one("b.proto", "{" * 300_000 + "}" * 300_000 + "message After {}")
+        self.assertEqual(self.keys("data.schema-type"), ["After"])
+
+    def test_long_outer_names_stay_small(self):
+        text = "message " + "n" * 100_000 + " {" + "message a {}" * 5 + "}"
+        _, facts = self.one("a.proto", text)
+        self.assertTrue(all(len(k) <= 200 for _, k in facts))
+
+    def test_yaml_line_rules(self):
+        text = ("openapi: 3.0.0\npaths:\n  /a:\n    get:\n# c\n  # c\n\n    post: {}\n    get:\n    getter:\n"
+                "      put:\n  /b :\n    delete:\n  /c:\n x:\n    head:\n  /d/{id}: \r\n    patch:\r\n"
+                "  /e:\ncomponents:\n    trace:\n")
+        _, facts = self.one("a.yaml", text)
+        self.assertEqual(self.keys("data.endpoint"), ["GET /a", "PATCH /d/{id}", "POST /a"])
+        self.assertEqual({tuple(r["limitations"]) for r in self.records()}, {(datafiles.YAML_NOTE,)})
+        self.assertEqual({r["source"]["line"] for r in self.records()}, {4, 8, 18})
+        study, facts = self.one("b.yaml", "  openapi: 3\nswagger: '2'\n")
+        self.assertEqual((study["coverage"]["skipped"], facts), ({"unsupported": 1}, {}))
+
+    def test_yaml_paths_sit_at_two_spaces(self):
+        _, facts = self.one("a.yaml", "openapi: 3\n/root:\n    get:\n /one:\n    put:\n")
+        self.assertEqual(facts, {})
+
+    def test_a_directive_named_like_a_keyword_declares_nothing(self):
+        self.one("a.graphql", "type A @input { x: Int }\ntype B { y: Int }\n")
+        self.assertEqual(self.keys("data.schema-type"), ["A", "B"])
+
+    def test_proto_declarations_only_at_file_or_message_level(self):
+        self.one("a.proto", "service S { message Inside {} }\nmessage M { oneof o { enum No {} } }")
+        self.assertEqual(self.keys("data.schema-type"), ["M"])
+
+    def test_proto_a_block_after_a_finished_statement_declares_nothing(self):
+        self.one("a.proto", "message Stale; { } message Real {}")
+        self.assertEqual(self.keys("data.schema-type"), ["Real"])
+
+    def test_proto_declaration_after_a_long_statement(self):
+        self.one("a.proto", "import " + "word " * 40 + "message Late {}")
+        self.assertEqual(self.keys("data.schema-type"), ["Late"])
+
+    def test_records_carry_an_excerpt_of_their_line(self):
+        self.one("a.yaml", "openapi: 3\npaths:\n  /a:\n    get:\n")
+        self.assertIn("get:", self.records()[0]["source"]["excerpt"])
+
+    def test_one_record_per_key_and_file(self):
+        self.one("a.graphql", "type Query { a: Int a: Int }\nextend type Query { a: Int }")
+        self.assertEqual(len(self.records()), 2)
+
+
+# ------------------------------------------------------------------------------------------------ secrets and leaks
+
+SECRETS = [FT.SECRETS[k] for k in ("aws-key", "google-api-key", "jwt", "stripe-live", "slack", "github-token")]
+SECRETS += [FT.SECRETS["bearer"], PEM]
+
+
+def hostile_files():
+    """Every secret pattern in names, defaults, comments, descriptions and examples of every format."""
+    a, g, j, st, sl, gh, be, pem = SECRETS
+    flat = [a, g, j, st, sl, gh]
+    files = {}
+    paths = {f"/x/{s}": {"get": {"operationId": s, "tags": [s], "description": s}} for s in flat}
+    files["api.json"] = json.dumps({"openapi": "3", "info": {"description": pem + " " + be}, "paths": paths,
+                                    "components": {"schemas": {s: {"example": s} for s in flat},
+                                                   "securitySchemes": {s: {"type": s} for s in flat + [pem, be]}}})
+    files["api.yaml"] = "openapi: 3\npaths:\n" + "".join(
+        f"  /{s}:\n    get:  # {s} {be}\n" for s in flat) + "# " + pem.replace("\n", "\n# ") + "\n"
+    names = [a, g, st, gh]
+    files["s.graphql"] = "".join(f'"""{j} {be}"""\ntype {s} {{ x: Int }}\ntype Query {{ {s}: Int }} # {sl}\n'
+                                 for s in names) + f'scalar Z @x(k: """{pem}""")\n'
+    files["s.proto"] = "".join(f"message {s} {{}} // {j} {be}\nservice V {{ rpc {s}({s}) returns ({s}); }}\n"
+                               for s in names) + f"/* {pem} */ {sl}"
+    files["i.plist"] = plistlib.dumps({s: s for s in flat + [pem, be]}).decode("utf-8")
+    files[f"{a}.proto"] = f"message M {{}} // {gh}\n"
+    return files
+
+
+class LeakTest(TempProject):
+    def assert_clean(self, text):
+        for s in SECRETS + [FT.TOKEN, FT.PEM_BODY]:
+            for form in walk_strings(s):
+                self.assertNotIn(form, text, s[:6])
+
+    def test_the_fixture_is_dirty(self):
+        text = "".join(hostile_files().values())
+        for s in SECRETS[:7]:
+            self.assertTrue(any(f in text for f in walk_strings(s)), s[:6])
+        with self.assertRaises(AssertionError):
+            self.assert_clean(json.dumps({"claim": PEM}))
+
+    def test_nothing_of_a_secret_is_stored_or_printed(self):
+        for name, text in hostile_files().items():
+            self.put(name, text)
+        self.sql("s.db", *[f'CREATE TABLE "{s}" ("{s}" "{s}" DEFAULT \'{s}\')'
+                           for s in SECRETS[:6]], f'CREATE TABLE p ("{PEM}" INT, "{FT.SECRETS["bearer"]}" TEXT)')
+        r = self.cli("study", "data", self.tmp / "target", "--id", "S-t", "--own")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r2 = self.cli("study", "data", self.tmp / "target", "--id", "S-u", "--own", "--json")
+        r3 = self.cli("study", "compare", "S-t", "S-u", "--json")
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assert_clean(self.stored_text() + r.stdout + r.stderr + r2.stdout + r3.stdout)
+        kinds = {r["key"].split("@")[0] for r in self.records() if r["kind"] == "secret.embedded"}
+        self.assertEqual(kinds, set(safety.SECRET_PATTERNS))
+
+    def test_the_secret_record(self):
+        self.put("a.proto", f"// {SECRETS[0]} {SECRETS[0]}\n")
+        self.study(self.tmp / "target")
+        [r] = self.records()
+        self.assertEqual((r["key"], r["data"]), ("aws-key" + "@a.proto", {"count": 2}))
+        self.assertEqual(r["claim"], "A credential-like string (aws-key) is embedded in a.proto.")
+
+    def test_nothing_machine_specific_is_stored(self):
+        for name, build in BUILDERS.items():
+            build(self.tmp / "target" / name)
+        r = self.cli("study", "data", self.tmp / "target", "--id", "S-t", "--own", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.cli("study", "compare", "S-t", "S-t")
+        text = self.stored_text()
+        machine = {str(self.tmp), str(self.tmp.resolve()), tempfile.gettempdir(), str(S.SKILL),
+                   os.path.expanduser("~")}
+        machine |= {m.replace(BS, "/") for m in machine}
+
+        def found(value):
+            return [m for m in machine for form in walk_strings(m) if form in value]
+
+        self.assertTrue(found(json.dumps(str(self.tmp / "x"))))  # positive control
+        self.assertEqual(found(text), [])
+
+
+# ------------------------------------------------------------------------------------------------ determinism, limits
+
+class DeterminismTest(TempProject):
+    def test_two_runs_give_the_same_bytes(self):
+        for order, sid in ((list(BUILDERS), "S-a"), (list(reversed(list(BUILDERS))), "S-b")):
+            target = self.tmp / sid / "target"
+            for name in order:
+                BUILDERS[name](target / name)
+            if sid == "S-b":
+                shutil.copy(self.tmp / "S-a" / "target" / "app.db", target / "app.db")
+            self.study(target, sid=sid)
+        a, b = [(self.root / ".blueprint/studies" / s / "evidence.jsonl").read_bytes() for s in ("S-a", "S-b")]
+        self.assertEqual(a.replace(b'"S-a"', b'"S-b"'), b)
+
+    def test_a_directory_listing_in_another_order_changes_nothing(self):
+        for name, build in BUILDERS.items():
+            build(self.tmp / "target" / name)
+        self.study(self.tmp / "target")
+        first = (self.root / ".blueprint/studies/S-t/evidence.jsonl").read_bytes()
+        real = os.walk
+
+        def backwards(*a, **k):
+            for dirpath, dirs, files in real(*a, **k):
+                files.reverse()
+                yield dirpath, dirs, files
+
+        with mock.patch.object(safety.os, "walk", backwards):
+            self.study(self.tmp / "target", replace=True)
+        self.assertEqual((self.root / ".blueprint/studies/S-t/evidence.jsonl").read_bytes(), first)
+
+    def test_the_time_limit_stops_between_records(self):
+        self.put("a.proto", "".join("message M%d {}\n" % i for i in range(3000)))
+        ticks = [0.0]
+
+        def clock():
+            ticks[0] += 1.0
+            return ticks[0]
+
+        study = self.study(self.tmp / "target", time_limit=200, clock=clock)
+        self.assertEqual(study["coverage"]["stoppedBy"], "time-limit")
+        self.assertLess(len(self.records()), 200)
+
+    def test_the_text_cap(self):
+        self.put("big.proto", b"message A {}\n" + b" " * safety.LIMITS["textBytes"])
+        self.assertEqual(self.study(self.tmp / "target")["coverage"]["skipped"], {"too-large": 1})
+
+    def test_a_parser_error_costs_one_file(self):
+        self.put("a.proto", "message A {}")
+        self.put("b.proto", "message B {}")
+        real = datafiles._proto
+
+        def proto(f, text):
+            if f.path == "a.proto":
+                raise KeyError("x")
+            real(f, text)
+
+        with mock.patch.dict(datafiles._TEXT, {"proto": proto}):
+            study = self.study(self.tmp / "target")
+        self.assertEqual((study["coverage"]["skipped"], self.keys("data.schema-type")), ({"malformed": 1}, ["B"]))
+
+    def test_a_file_that_goes_away(self):
+        self.put("a.proto", "message A {}")
+        real = engine.Target.head
+
+        def head(target, rel, n):
+            (target.path / rel).unlink()
+            return real(target, rel, n)
+
+        with mock.patch.object(engine.Target, "head", head):
+            study = self.study(self.tmp / "target")
+        self.assertEqual(study["coverage"]["skipped"], {"error": 1})
+        self.assertIn("disappeared while reading", study["coverage"]["notes"])
+        self.assertIn("the data lane did not read 1 file(s): error", study["coverage"]["notes"])
+
+
+# ------------------------------------------------------------------------------------------------ damaged input
+
+class MutationFuzzTest(TempProject):
+    """10.7 item 3: 1,000 seeded byte mutations of each binary fixture: no exception but Skip, Stop, PARSE_ERRORS."""
+
+    def mutations(self, good, seed, trailer=False):
+        rng = random.Random(seed)
+        for n in range(1000):
+            data = bytearray(good)
+            for _ in range(rng.choice((1, 1, 2, 4, 16))):
+                i = rng.randrange(len(data))
+                if trailer and rng.random() < 0.3:
+                    i = len(data) - rng.randrange(1, 60)
+                data[i] = rng.choice((0, 1, 0xFF, 0x7F, 0xD0, 0xAF, rng.randrange(256)))
+            if n % 7 == 0:
+                data = data[:rng.randrange(8, len(data))]
+            yield bytes(data)
+
+    def emitter(self):
+        budget = safety.Budget()
+        return engine.Emitter("S-t", "a", budget, "tool:data@1")
+
+    def test_binary_plist(self):
+        good = plistlib.dumps(FT.DEFAULT_PLIST, fmt=plistlib.FMT_BINARY)
+        for data in self.mutations(good, 1, True):
+            em = self.emitter()
+            f = datafiles._File(em, ".", None)
+            try:
+                source = datafiles._Binary(data)
+                datafiles._plist_records(f, source, source.top)
+            except (safety.Skip, safety.Stop) + safety.PARSE_ERRORS:
+                pass
+
+    def test_sqlite(self):
+        path, _ = FT.make_sqlite(self.tmp / "g.db")
+        good = path.read_bytes()
+        target = self.tmp / "m.db"
+        for data in self.mutations(good, 2):
+            target.write_bytes(data)
+            t = engine.Target(target, safety.Budget())
+            try:
+                datafiles._sqlite(t, self.emitter(), ".", data[:datafiles.HEAD])
+            except (safety.Skip, safety.Stop) + safety.PARSE_ERRORS:
+                pass
+
+    def test_text_formats(self):
+        rng = random.Random(3)
+        for name, build in BUILDERS.items():
+            if name in ("app.db", "binary.plist"):
+                continue
+            path, _ = build(self.tmp / "t" / name)
+            text = path.read_text(encoding="utf-8")
+            parse = datafiles._TEXT[datafiles._sniff(text.encode()[:1024]) or datafiles._by_extension(name)]
+            for _ in range(150):
+                chars = list(text)
+                for _ in range(rng.choice((1, 3, 10))):
+                    i = rng.randrange(len(chars))
+                    chars[i] = rng.choice(list('{}[]()<>"\'`*/#\n :;,=\\-.@') + ["\x00", "\ud800", "é", ""])
+                em = self.emitter()
+                try:
+                    parse(datafiles._File(em, ".", None), "".join(chars))
+                except (safety.Skip, safety.Stop) + safety.PARSE_ERRORS:
+                    pass
+
+
+# ------------------------------------------------------------------------------------------------ timing (10.7 item 2)
+
+# every regex of the two modules: pattern -> (how, literal prefix, filler of its class, terminator)
+REGEX_CASES = {
+    r"\s+": ("match", " ", " ", "a"),
+    r"[\w$]+": ("match", "a", "$", "!"),
+    r"\w+": ("match", "a", "a", "!"),
+    r"[\w.]+": ("match", "a", ".", "!"),
+    r"'[^']*(?:''[^']*)*'?": ("match", "'", "a", "'"),
+    r'"[^"]*(?:""[^"]*)*"?': ("match", '"', "a", '"'),
+    r"`[^`]*(?:``[^`]*)*`?": ("match", "`", "a", "`"),
+    r"\[[^\]]*\]?": ("match", "[", "a", "]"),
+    r'"[^"\\\n]*(?:\\.[^"\\\n]*)*"?': ("match", '"', "\\a", '"'),
+    r"'[^'\\\n]*(?:\\.[^'\\\n]*)*'?": ("match", "'", "\\a", "'"),
+}
+# hand-written scanners: (dialect or parser, prefix, filler, terminator)
+SCANNER_CASES = [
+    (datafiles._SQL, "'", "'", "x"), (datafiles._SQL, "/*", "*", "x"), (datafiles._SQL, "[", "[", "x"),
+    (datafiles._SQL, "--", "-", "\n"), (datafiles._GRAPHQL, '"""', BS + '"""', "x"), (datafiles._GRAPHQL, '"', BS, "x"),
+    (datafiles._PROTO, "/*", "/*", "x"), (datafiles._PROTO, "'", BS * 2, "x"),
+]
+
+
+def worst_cases(prefix, filler, term, n=FIVE_MIB):
+    a = (prefix * (n // len(prefix) + 1))[:n]
+    b = (prefix + filler * n)[:n]
+    return a, b, b[:n - len(term)] + term
+
+
+class LinearTest(unittest.TestCase):
+    def test_every_regex_is_in_the_table(self):
+        seen = set()
+        for path in MODULES:
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and \
+                        isinstance(node.func.value, ast.Name) and node.func.value.id == "re" and node.args:
+                    self.assertIsInstance(node.args[0], ast.Constant)
+                    seen.add(node.args[0].value)
+        self.assertEqual(seen, set(REGEX_CASES))
+
+    def test_every_regex_is_linear(self):
+        for pattern, (how, prefix, filler, term) in REGEX_CASES.items():
+            rx = re.compile(pattern)
+            for i, text in enumerate(worst_cases(prefix, filler, term)):
+                started = time.monotonic()
+                getattr(rx, how)(text)
+                self.assertLess(time.monotonic() - started, 10, (pattern, i))
+
+    def test_every_scanner_is_linear(self):
+        for dialect, prefix, filler, term in SCANNER_CASES:
+            for i, text in enumerate(worst_cases(prefix, filler, term)):
+                started = time.monotonic()
+                for _ in datafiles._tokens(text, dialect):
+                    pass
+                self.assertLess(time.monotonic() - started, 30, (prefix, filler, i))
+
+    def test_parsers_on_hostile_texts(self):
+        em = engine.Emitter("S-t", "a", safety.Budget(), "tool:data@1")
+        texts = {"_yaml": "openapi: 3\n  /" + ":" * FIVE_MIB + " x\n" + "  /a:" + " " * 1000 + "x\n",
+                 "_graphql": "type Query {" * 60_000, "_proto": "message a {" * 60_000 + "rpc x(" * 60_000}
+        for name, text in texts.items():
+            started = time.monotonic()
+            getattr(datafiles, name)(datafiles._File(em, ".", None), text)
+            self.assertLess(time.monotonic() - started, 30, name)
+
+
+# ------------------------------------------------------------------------------------------------ the package scan
+
+class PackageScanTest(unittest.TestCase):
+    def test_the_lanes_run_load_and_fetch_nothing(self):
+        for path in MODULES:
+            src = path.read_text(encoding="utf-8")
+            for bad in ("import subprocess", "subprocess.", "os.system", "ctypes", "importlib", "git_ls_files", "_git(",
+                        "extractall", ".extract(", "socket", "urlopen", "load_extension", "executescript"):
+                self.assertNotIn(bad, src, f"{path.name}: {bad}")
+            self.assertIsNone(re.search(r"(?<![\w.])(exec|eval|compile|__import__)\(", src), path.name)
+            for node in ast.walk(ast.parse(src, feature_version=(3, 10))):
+                if isinstance(node, ast.ImportFrom) and node.module == "bp.study":
+                    self.assertTrue({a.name for a in node.names} <= {"engine", "keys", "safety"}, path.name)
+
+
+# ------------------------------------------------------------------------------------------------ compare
+
+STATEMENT = "the vendor's licence allows analysis"
+
+
+class CompareBase(TempProject):
+    def args(self, a="S-a", b="S-b", id=None, replace=False, json_=False):
+        return argparse.Namespace(study1=a, study2=b, id=id, replace=replace, json=json_, cmd="study compare")
+
+    def compare(self, *args, **kw):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = compare.command("compare", self.args(*args, **kw), self.root)
+        self.assertEqual(code, 0)
+        return out.getvalue()
+
+    def fails(self, error, *args, **kw):
+        with self.assertRaises(BlueprintError) as cm:
+            self.compare(*args, **kw)
+        self.assertEqual(cm.exception.error, error, cm.exception.message)
+        return cm.exception
+
+    def versions(self, own=True, **kw):
+        a, b, facts = FT.make_version_pair(self.tmp / "vp")
+        self.study(a, sid="S-a", own=own, authorization=None if own else STATEMENT)
+        self.study(b, sid="S-b", own=own, authorization=None if own else STATEMENT)
+        return facts
+
+    def path(self, sid, name):
+        return self.root / ".blueprint" / "studies" / sid / name
+
+    def study_json(self, sid):
+        return json.loads(self.path(sid, "study.json").read_text(encoding="utf-8"))
+
+    def write_study(self, sid, obj):
+        self.path(sid, "study.json").write_text(json.dumps(obj), encoding="utf-8")
+
+    def make(self, sid, records, kind="data", **changes):
+        """A hand-written study: records are (kind, key, path, data) or dicts."""
+        lines = []
+        for r in records:
+            if isinstance(r, tuple):
+                rkind, key, path, data = r
+                r = evidence.make_record(sid, rkind, key, "A claim.", "observed",
+                                         {"artifact": "a", "path": path, "line": None, "offset": None,
+                                          "digest": "sha256:" + "a" * 64, "excerpt": None}, data, by="agent:t")
+            lines.append(json.dumps(r))
+        study = dict(evidence.notes_study(), id=sid, kind=kind, lanes=["data"])
+        study["coverage"] = evidence.empty_coverage()
+        study.update(changes)
+        folder = self.path(sid, "")
+        folder.mkdir(parents=True, exist_ok=True)
+        self.write_study(sid, study)
+        self.path(sid, "evidence.jsonl").write_text("".join(x + "\n" for x in lines), encoding="utf-8")
+
+    def behaviours(self, sid, items):
+        self.path(sid, "behaviours.json").write_text(json.dumps({"study": sid, "behaviours": items}), encoding="utf-8")
+
+    def out(self, sid="S-a-vs-b"):
+        return {(r["kind"], r["key"], r["source"]["path"]): r for r in self.records(sid)}
+
+
+class CompareTest(CompareBase):
+    def test_added_removed_changed_from_two_versions(self):
+        facts = self.versions()
+        out = self.compare()
+        got = self.out()
+        for name in ("added", "removed", "changed"):
+            want = sorted(f"{x['kind']} {x['key']}" for x in facts[name])
+            self.assertEqual(sorted(k for kind, k, _ in got if kind == f"compare.{name}"), want, name)
+        self.assertEqual(len(got), 5)
+        changed = got[("compare.changed", "data.endpoint GET /items", ".")]
+        self.assertEqual(changed["data"], {"before": facts["changed"][0]["before"],
+                                           "after": facts["changed"][0]["after"]})
+        old = next(r for r in self.records("S-a") if r["key"] == "GET /items")
+        new = next(r for r in self.records("S-b") if r["key"] == "GET /items")
+        self.assertEqual(changed["links"], [old["id"], new["id"]])
+        self.assertEqual(changed["source"], new["source"])
+        self.assertEqual(changed["basis"], "derived")
+        self.assertEqual(changed["by"], f"tool:compare@{compare.TOOL_VERSION}")
+        removed = got[("compare.removed", "data.schema-type Error", ".")]
+        self.assertEqual(removed["source"]["digest"], self.records("S-a")[0]["source"]["digest"])
+        self.assertEqual(removed["data"], {"before": {"kind": "schema"}, "after": None})
+        self.assertEqual(removed["limitations"], [])
+        self.assertIn("2 added, 2 removed, 1 changed", out)
+        self.assertIn("  data.schema-type ArchiveRequest", out)
+        self.assertNotIn("Not committed", out)
+        self.assertNotIn("Truncated", out)
+
+    def test_the_study_it_writes(self):
+        self.versions()
+        self.compare()
+        s = self.study_json("S-a-vs-b")
+        self.assertEqual((s["kind"], s["lanes"], s["limits"]), ("compare", ["compare"], safety.LIMITS))
+        self.assertEqual(s["target"], {"name": "S-a vs S-b", "path": None, "digest": None, "size": None, "own": True})
+        self.assertEqual(s["authorization"]["statement"],
+                         "comparison of S-a (the user's own software) and S-b (the user's own software)")
+        self.assertIsNone(s["authorization"]["by"])
+        self.assertEqual(s["coverage"], dict(evidence.empty_coverage()))
+        self.assertEqual(s["counts"]["evidence"], 5)
+        self.assertFalse(self.path("S-a-vs-b", ".gitignore").exists())
+        self.assertIn('"study": "S-a-vs-b"', (self.root / ".blueprint/log.jsonl").read_text(encoding="utf-8"))
+
+    def test_own_only_when_both_are(self):
+        self.versions()
+        for a, b in ((False, True), (True, False), (False, False)):
+            for sid, own in (("S-a", a), ("S-b", b)):
+                s = self.study_json(sid)
+                s["target"]["own"] = own
+                self.write_study(sid, s)
+            out = self.compare(replace=True)
+            self.assertIs(self.study_json("S-a-vs-b")["target"]["own"], False)
+            self.assertEqual(self.path("S-a-vs-b", ".gitignore").read_bytes(), b"*\n")
+            self.assertIn("Not committed: remove .gitignore in the study folder to share it.", out)
+
+    def test_the_statement_is_cut_after_scrubbing(self):
+        self.versions()
+        secret = SECRETS[0]
+        for sid in ("S-a", "S-b"):
+            s = self.study_json(sid)
+            s["authorization"]["statement"] = "w " * 82 + "see " + secret + "\nmore text " * 20
+            self.write_study(sid, s)
+        self.compare()
+        text = self.study_json("S-a-vs-b")["authorization"]["statement"]
+        self.assertLess(len(text), 500)
+        self.assertNotIn("AKIA", text)
+        self.assertNotIn("\n", text)
+        part = text.split("S-a (", 1)[1].split(") and S-b", 1)[0]
+        self.assertGreater(len(part), 160)
+        self.assertLessEqual(len(part), compare.STATEMENT_CUT)
+
+    def test_a_statement_that_names_a_path_is_redacted(self):
+        self.versions()
+        s = self.study_json("S-a")
+        s["authorization"]["statement"] = "I wrote the app kept in /home/someone/private/app today"
+        self.write_study("S-a", s)
+        self.compare()
+        self.assertNotIn("/home/someone", self.study_json("S-a-vs-b")["authorization"]["statement"])
+
+    def test_not_authorized_without_a_statement(self):
+        self.versions()
+        clean = self.study_json("S-b")
+        for value in (None, {}, {"statement": None}, {"statement": "   "}, {"statement": 7}, {"statement": ["x" * 20]},
+                      {"statement": "x" * 2001}, "own"):
+            self.write_study("S-b", dict(clean, authorization=value))
+            e = self.fails("not-authorized")
+            self.assertEqual((e.code, e.entry), (3, "study S-b"))
+            self.assertEqual(e.next, "study it again with --authorization or --own, then run the same command again")
+        self.assertFalse(self.path("S-a-vs-b", "").exists())
+
+    def test_the_default_id(self):
+        self.assertEqual(compare._default_id("S-acme-1", "S-acme-2"), "S-acme-1-vs-acme-2")
+        long = "S-" + "a" * 20 + "-" + "b" * 20
+        self.assertEqual(compare._default_id(long, long), "S-" + "a" * 20 + "-vs-" + "a" * 20)
+        self.make(long, [])
+        self.make("S-" + "c" * 48, [])
+        self.compare(long, "S-" + "c" * 48)
+        self.assertTrue(self.path("S-" + "a" * 20 + "-vs-" + "c" * 21, "study.json").is_file())
+
+    def test_id_replace_and_refusals(self):
+        self.versions()
+        self.compare(id="S-mine")
+        self.assertEqual(self.fails("study-exists", id="S-mine").code, 1)
+        self.compare(id="S-mine", replace=True)
+        for bad in ("", "x", "S-notes", "S-A"):
+            self.assertEqual(self.fails("usage", id=bad).code, 64, bad)
+        for own in ("S-a", "S-b"):
+            self.assertEqual(self.fails("usage", id=own, replace=True).code, 64)
+        self.assertEqual(self.records("S-a")[0]["study"], "S-a")
+        self.fails("study-not-found", "S-a", "S-none")
+        self.fails("study-not-found", "../x", "S-a")
+        self.make("S-web", [], kind="web")
+        self.assertEqual(self.fails("compare-mismatch", "S-a", "S-web").code, 1)
+
+    def test_replace_keeps_cited_records(self):
+        self.versions()
+        self.compare()
+        cited = self.records("S-a-vs-b")[0]["id"]
+        self.behaviours("S-a", [{"id": "B-x", "evidence": [cited]}])
+        self.make("S-b", [], authorization={"statement": STATEMENT})
+        self.make("S-a", [], authorization={"statement": STATEMENT})
+        self.compare(replace=True)
+        kept = self.records("S-a-vs-b")
+        self.assertEqual([(r["id"], r["superseded"]) for r in kept if r["kind"].startswith("compare.")
+                          and "behaviour" not in r["kind"]], [(cited, True)])
+
+    def test_same_key_in_several_files_and_aggregates(self):
+        self.make("S-a", [("source.env", "K", "a.js", {}), ("source.env", "K", "b.js", {}),
+                          ("source.language", "Go", None, {"files": 1}), ("web.route", "/x", "moved.js", {})])
+        self.make("S-b", [("source.env", "K", "a.js", {}), ("source.env", "K", "c.js", {}),
+                          ("source.language", "Go", None, {"files": 2}), ("web.route", "/x", "new.js", {})])
+        self.compare()
+        self.assertEqual(sorted((k, key, p or "") for k, key, p in self.out()), [
+            ("compare.added", "source.env K", "c.js"), ("compare.added", "web.route /x", "new.js"),
+            ("compare.changed", "source.language Go", ""), ("compare.removed", "source.env K", "b.js"),
+            ("compare.removed", "web.route /x", "moved.js")])
+
+    def test_several_records_of_one_identity(self):
+        def rec(sid, n):
+            return evidence.make_record(sid, "note.x", "k", f"Claim {n}.", "observed",
+                                        {"artifact": "a", "path": "p", "line": n + 1, "offset": None,
+                                         "digest": None, "excerpt": None}, {"v": n}, by="agent:t")
+        self.make("S-a", [rec("S-a", 1), rec("S-a", 2), rec("S-a", 3)])
+        self.make("S-b", [rec("S-b", 3), rec("S-b", 4)])
+        self.compare()
+        got = sorted((r["kind"], json.dumps(r["data"], sort_keys=True)) for r in self.records("S-a-vs-b"))
+        self.assertEqual([k for k, _ in got], ["compare.changed", "compare.removed"])
+        self.assertEqual(compare._pairs([(b"1", "a"), (b"1", "b")], [(b"1", "c")]), ([], [(b"1", "b")], []))
+
+    def test_trace_and_superseded_records_are_ignored(self):
+        old = evidence.make_record("S-a", "note.x", "k", "C.", "observed", {"artifact": "a", "path": "p"}, {},
+                                   by="agent:t")
+        self.make("S-a", [dict(old, superseded=True), ("trace.file", "s -> a", "a", {})])
+        self.make("S-b", [("trace.file", "s -> b", "b", {})])
+        self.assertIn("0 added, 0 removed, 0 changed", self.compare())
+        self.assertEqual(self.records("S-a-vs-b"), [])
+
+    def test_truncated_sides_say_so(self):
+        self.versions()
+        for sid, value in (("S-a", True), ("S-b", True), ("S-a", None), ("S-b", "no")):
+            clean = self.study_json(sid)
+            changed = copy.deepcopy(clean)
+            changed["coverage"]["truncated"] = value
+            self.write_study(sid, changed)
+            out = self.compare(replace=True)
+            records = self.records("S-a-vs-b")
+            self.assertTrue(all(compare.TRUNCATED_NOTE in r["limitations"] and r["coverage"] == "partial"
+                                for r in records), (sid, value))
+            self.assertTrue(self.study_json("S-a-vs-b")["coverage"]["truncated"])
+            self.assertIn("Truncated", out)
+            self.write_study(sid, clean)
+
+    def test_a_side_that_skipped_files_says_so(self):
+        self.versions()
+        clean = self.study_json("S-b")
+        for skipped, noted in (({"too-large": 1}, True), ({"unsupported": 3}, False), (None, True)):
+            changed = copy.deepcopy(clean)
+            changed["coverage"]["skipped"] = skipped
+            self.write_study("S-b", changed)
+            self.compare(replace=True)
+            for r in self.records("S-a-vs-b"):
+                # S-b lacks only what was removed
+                want = noted and r["kind"] == "compare.removed"
+                self.assertEqual(compare.UNREAD_NOTE in r["limitations"], want, (skipped, r["kind"]))
+        self.write_study("S-b", clean)
+        a = self.study_json("S-a")
+        a["coverage"]["skipped"] = {"malformed": 1}
+        self.write_study("S-a", a)
+        self.compare(replace=True)
+        for r in self.records("S-a-vs-b"):
+            self.assertEqual(compare.UNREAD_NOTE in r["limitations"], r["kind"] == "compare.added")
+
+    def test_damaged_lines_are_counted_and_said(self):
+        self.versions()
+        with self.path("S-b", "evidence.jsonl").open("a", encoding="utf-8") as f:
+            f.write("{nope\n")
+            base = {"id": "ev-" + "0" * 16, "study": "S-b", "kind": "note.x", "key": "k", "claim": "c",
+                    "basis": "observed"}
+            for n, change in enumerate(({"source": {"artifact": "a", "path": "/abs"}},
+                                        {"source": {"artifact": "a/b"}}, {"source": {"artifact": 1}},
+                                        {"source": {"artifact": "a"}, "data": [1]},
+                                        {"source": {"artifact": "a"}, "data": {"x": 1}, "superseded": "yes",
+                                         "claim": ""}), 1):
+                f.write(json.dumps(dict(base, id="ev-%016x" % n, **change)) + "\n")
+        self.compare()
+        notes = self.study_json("S-a-vs-b")["coverage"]["notes"]
+        self.assertEqual(notes, ["5 line(s) of the evidence of S-b could not be used"])
+        records = self.records("S-a-vs-b")
+        self.assertTrue(records and all(compare.DAMAGED_NOTE in r["limitations"] for r in records))
+
+    def test_a_bad_digest_or_a_value_with_no_canonical_form(self):
+        rec = evidence.make_record("S-b", "note.x", "k", "C.", "observed", {"artifact": "a", "path": "p"}, {},
+                                   by="agent:t")
+        self.make("S-a", [])
+        self.make("S-b", [dict(rec, source=dict(rec["source"], digest="nonsense"))])
+        self.compare()
+        [r] = self.records("S-a-vs-b")
+        self.assertIsNone(r["source"]["digest"])
+        real = core.canonical_json
+        for error in (ValueError, RecursionError):
+            def canonical(value):
+                if value == {"odd": 1}:
+                    raise error("x")
+                return real(value)
+
+            self.make("S-b", [("note.x", "k", "p", {}), ("note.x", "j", "p", {})])
+            text = self.path("S-b", "evidence.jsonl").read_text(encoding="utf-8")
+            self.path("S-b", "evidence.jsonl").write_text(text.replace('"data": {}', '"data": {"odd": 1}', 1),
+                                                           encoding="utf-8")
+            with mock.patch.object(compare.core, "canonical_json", canonical):
+                self.assertIsNone(compare._canonical({"odd": 1}), error)
+
+    def test_a_study_that_appears_meanwhile_is_not_overwritten(self):
+        self.versions()
+        self.compare()
+        with mock.patch.object(engine, "check_new_id", lambda root, sid, replace: sid):
+            self.fails("study-exists")
+
+    def test_equal_duplicates_pair_from_the_lowest_id(self):
+        self.assertEqual(compare._pairs([(b"1", "b"), (b"1", "a")], [(b"1", "c")]), ([], [(b"1", "b")], []))
+
+    def test_damaged_studies_are_bad_study(self):
+        self.versions()
+        self.path("S-b", "evidence.jsonl").unlink()
+        self.fails("bad-study")
+        self.path("S-b", "evidence.jsonl").mkdir()
+        self.fails("bad-study")
+        self.path("S-b", "evidence.jsonl").rmdir()
+        self.path("S-b", "evidence.jsonl").write_bytes(b"")
+        self.compare()
+        for body in ("{", "[]", '{"behaviours": 1}', "\xff"):
+            self.path("S-a", "behaviours.json").write_text(body, encoding="latin-1")
+            self.fails("bad-study", replace=True)
+        self.path("S-a", "behaviours.json").unlink()
+        self.path("S-a", "behaviours.json").mkdir()
+        self.fails("bad-study", replace=True)
+        self.path("S-a", "behaviours.json").rmdir()
+        self.path("S-a", "study.json").write_text("{", encoding="utf-8")
+        self.fails("bad-study", replace=True)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
+    def test_named_pipes_are_not_opened(self):
+        self.versions()
+        for name in ("evidence.jsonl", "behaviours.json"):
+            keep = self.path("S-b", name)
+            data = keep.read_bytes() if keep.exists() else None
+            if data is not None:
+                keep.unlink()
+            os.mkfifo(keep)
+            self.fails("bad-study")
+            keep.unlink()
+            if data is not None:
+                keep.write_bytes(data)
+
+    def test_behaviours(self):
+        def beh(n, key, then, **more):
+            return dict({"id": f"B-{n}", "trigger": {"kind": "route", "key": key}, "when": "w", "then": then,
+                         "evidence": [], "status": "candidate"}, **more)
+        self.make("S-a", [])
+        self.make("S-b", [])
+        self.behaviours("S-a", [beh(1, "GET /same", "t", title="old"), beh(2, "GET /gone", "t"),
+                                beh(3, "GET /change", "t"), {"id": "B-x"}, 7, beh(4, "", "t")])
+        self.behaviours("S-b", [beh(9, "GET /same", "t", title="new", evidence=["ev-" + "1" * 16]),
+                                beh(5, "GET /change", "u"), beh(6, "GET /new", "t", mustNot=5)])
+        self.compare()
+        got = {(r["kind"], r["key"]): r["data"] for r in self.records("S-a-vs-b")}
+        blank = {"given": None, "when": "w", "mustNot": None}
+        self.assertEqual(got, {
+            ("compare.behaviour-added", "route GET /new"): {"before": None, "after": dict(blank, then="t")},
+            ("compare.behaviour-removed", "route GET /gone"): {"before": dict(blank, then="t"), "after": None},
+            ("compare.behaviour-changed", "route GET /change"): {"before": dict(blank, then="t"),
+                                                                 "after": dict(blank, then="u")}})
+        self.assertIn("3 behaviour(s) of S-a without a usable trigger were not compared",
+                      self.study_json("S-a-vs-b")["coverage"]["notes"])
+
+    def test_the_caps(self):
+        self.make("S-a", [])
+        self.make("S-b", [("note.x", "k%d" % i, "p", {}) for i in range(6)])
+        with mock.patch.dict(safety.LIMITS, {"evidencePerKind": 4}):
+            self.compare()
+        all_ids = []
+        with mock.patch.dict(safety.LIMITS, {"evidence": 3}):
+            self.compare(replace=True)
+        self.assertEqual(len(self.records("S-a-vs-b")), 3)
+        s = self.study_json("S-a-vs-b")
+        self.assertEqual((s["coverage"]["truncated"], s["coverage"]["stoppedBy"]), (True, "evidence-limit"))
+        self.assertIn("more than 3 records; the 3 with the lowest ids were kept", s["coverage"]["notes"])
+        low = [r["id"] for r in self.records("S-a-vs-b")]
+        self.compare(replace=True)
+        all_ids = [r["id"] for r in self.records("S-a-vs-b")]
+        self.assertEqual(low, sorted(all_ids)[:3])
+        with mock.patch.dict(safety.LIMITS, {"evidencePerKind": 4}):
+            self.compare(replace=True)
+        self.assertEqual([r["id"] for r in self.records("S-a-vs-b")], sorted(all_ids)[:4])
+        self.assertIn("compare.added: more than 4 records; the 4 with the lowest ids were kept",
+                      self.study_json("S-a-vs-b")["coverage"]["notes"])
+
+    def test_long_lists_are_cut_in_the_output(self):
+        self.make("S-a", [])
+        self.make("S-b", [("note.x", "k%02d" % i, "dir/p", {}) for i in range(23)])
+        out = self.compare()
+        self.assertIn("added (23):", out)
+        self.assertIn("  note.x k19 (dir/p)", out)
+        self.assertNotIn("k20", out)
+        self.assertIn("  and 3 more", out)
+        self.assertIn("evidence list --study S-a-vs-b", out)
+
+    def test_values_the_record_rules_refuse_are_said(self):
+        self.make("S-a", [])
+        self.make("S-b", [("note.x", "k", "p", {})])
+        with mock.patch.object(evidence, "make_record", side_effect=ValueError):
+            self.compare()
+        self.assertIn("1 difference(s) were not stored: a value the record rules refuse",
+                      self.study_json("S-a-vs-b")["coverage"]["notes"])
+
+    def test_the_cli_and_determinism(self):
+        self.versions()
+        r = self.cli("study", "compare", "S-a", "S-b", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        env = json.loads(r.stdout)
+        self.assertEqual((env["ok"], env["command"]), (True, "study compare"))
+        data = env["data"]
+        self.assertEqual((data["added"], data["removed"], data["changed"], data["study"]["id"]),
+                         (2, 2, 1, "S-a-vs-b"))
+        first = self.path("S-a-vs-b", "evidence.jsonl").read_bytes()
+        lines = self.path("S-b", "evidence.jsonl").read_text(encoding="utf-8").splitlines(True)
+        self.path("S-b", "evidence.jsonl").write_text("".join(reversed(lines)), encoding="utf-8")
+        r = self.cli("study", "compare", "S-a", "S-b")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--replace", r.stderr)
+        r = self.cli("study", "compare", "S-a", "S-b", "--replace")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.path("S-a-vs-b", "evidence.jsonl").read_bytes(), first)
+        s = self.study_json("S-a")
+        del s["authorization"]
+        self.write_study("S-a", s)
+        r = self.cli("study", "compare", "S-a", "S-b", "--replace", "--json")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["error"]["code"]), (3, "not-authorized"))
+
+
+# ------------------------------------------------------------------------------------------------ the sweep (10.7)
+
+def keys_compare_reads():
+    out = set()
+    for node in ast.walk(ast.parse(MODULES[1].read_text(encoding="utf-8"))):
+        found = []
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+            found = node.args[:1]
+        elif isinstance(node, ast.Subscript):
+            found = [node.slice]
+        elif isinstance(node, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops):
+            found = [node.left]
+        elif isinstance(node, ast.Assign) and isinstance(node.value, (ast.Tuple, ast.List)):
+            found = node.value.elts
+        elif isinstance(node, (ast.For, ast.comprehension)) and isinstance(node.iter, (ast.Tuple, ast.List)):
+            found = node.iter.elts
+        out.update(n.value for n in found if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                   and re.fullmatch(r"[A-Za-z]{2,20}", n.value))
+    return sorted(out)
+
+
+class CompareSweepTest(CompareBase):
+    def seed(self):
+        for sid in ("S-a", "S-b"):
+            self.make(sid, [("note.x", "k", "p", {"n": 1})], authorization={"statement": STATEMENT, "by": None},
+                      coverage=dict(evidence.empty_coverage(), skipped={"binary": 1}))
+            self.behaviours(sid, [{"id": "B-x", "status": "candidate", "given": "g", "when": "w", "then": "t",
+                                   "mustNot": "m", "evidence": [], "trigger": {"kind": "route", "key": "GET /x"}}])
+
+    def attempt(self, what):
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                compare.command("compare", self.args(replace=True), self.root)
+        except BlueprintError as e:
+            self.assertIn(e.error, ("bad-study", "not-authorized", "compare-mismatch", "study-not-found",
+                                    "write-failed"), what)
+        except Exception as e:  # noqa: BLE001 (the point of the sweep)
+            self.fail(f"{what}: {type(e).__name__}: {e}")
+
+    def test_the_keys_are_generated(self):
+        for key in ("authorization", "statement", "coverage", "truncated", "skipped", "trigger", "kind", "key",
+                    "data", "source", "artifact", "path", "digest", "line", "offset", "excerpt", "superseded",
+                    "target", "own"):
+            self.assertIn(key, keys_compare_reads())
+
+    def test_every_json_type_at_every_key(self):
+        self.seed()
+        for sid in ("S-a", "S-b"):
+            study = self.study_json(sid)
+            text = self.path(sid, "evidence.jsonl").read_text(encoding="utf-8")
+            record = dict(json.loads(text), superseded=False)
+            behs = json.loads(self.path(sid, "behaviours.json").read_text(encoding="utf-8"))
+            # a key the seeded files already hold is damaged where it is; one they lack is added everywhere
+            held = {spot[-1] for obj in (study, record, behs) for spot in places(obj)}
+            extra = [k for k in keys_compare_reads() if k not in held]
+            for spot, value, changed in damaged(study, extra):
+                self.write_study(sid, changed)
+                self.attempt((sid, "study", spot, value))
+            self.write_study(sid, study)
+            for spot, value, changed in damaged(record, extra):
+                self.path(sid, "evidence.jsonl").write_text(json.dumps(changed) + "\n", encoding="utf-8")
+                self.attempt((sid, "record", spot, value))
+            for value in JSON_VALUES:
+                self.path(sid, "evidence.jsonl").write_text(json.dumps(value) + "\n", encoding="utf-8")
+                self.attempt((sid, "line", value))
+                self.write_study(sid, value)
+                self.attempt((sid, "study file", value))
+                self.write_study(sid, study)
+            self.path(sid, "evidence.jsonl").write_text(text, encoding="utf-8")
+            for spot, value, changed in damaged(behs, extra):
+                self.behaviours(sid, [])
+                self.path(sid, "behaviours.json").write_text(json.dumps(changed), encoding="utf-8")
+                self.attempt((sid, "behaviours", spot, value))
+            for value in JSON_VALUES:
+                self.path(sid, "behaviours.json").write_text(json.dumps(value), encoding="utf-8")
+                self.attempt((sid, "behaviours file", value))
+            deep = json.dumps(record)[:-1] + ', "data": ' + '{"a":' * 3000 + "1" + "}" * 3000 + "}"
+            self.path(sid, "evidence.jsonl").write_text(deep + "\n", encoding="utf-8")
+            self.path(sid, "behaviours.json").write_text(json.dumps(behs), encoding="utf-8")
+            self.attempt((sid, "deep"))
+            self.path(sid, "evidence.jsonl").write_text(text, encoding="utf-8")
+
+    def test_earlier_commands_answer_as_in_a_clean_twin(self):
+        self.seed()
+        commands = (["status"], ["status", "--json"], ["validate"], ["export", "json"])
+        self.compare()
+
+        def answers():
+            out = []
+            for c in commands:
+                r = self.cli(*c)
+                out.append((r.returncode, re.sub(r'"(at|generatedAt)": "[^"]*"', "", r.stdout), r.stderr))
+            return out
+
+        clean = answers()
+        for sid in ("S-a", "S-b", "S-a-vs-b"):
+            self.path(sid, "evidence.jsonl").write_text('[1]\n{"data": []}\n', encoding="utf-8")
+            study = self.study_json(sid)
+            self.write_study(sid, dict(study, coverage=[1], authorization=5, counts="x"))
+        self.assertEqual(answers(), clean)
+        r = self.cli("study", "compare", "S-a", "S-b", "--replace")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
