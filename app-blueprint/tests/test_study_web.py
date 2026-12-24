@@ -734,7 +734,8 @@ class GuardTest(Project):
         for url in ("https://ad:S3cr#et1" "@" "db.test/x", "https://ad:S3c?ret" "@" "h/x", "https://ad:S3/cr" "@" "h/x",
                     "https://ad:123456/TAIL" "@" "h.test/", "https://ad:0/TAIL" "@" "h.test/",
                     "https://ad:/TAIL" "@" "h.test/", "https://ad:S3/api/TAIL" "@" "h.test/",
-                    "https://ad:pw:12/TAIL" "@" "h.test/"):
+                    "https://ad:pw:12/TAIL" "@" "h.test/", "https://u:p" "@" "ss.test/api/TAIL" "@" "h/x",
+                    "https://ad:12#TAIL" "@" "h.test/", "https://ad:12?TAIL" "@" "h.test/"):
             with self.subTest(url=url):
                 self.assertMasked(url, url[8:url.rindex("@")])
                 self.assertEqual(list(jsscan.endpoint_literals(f'a="{url}"')), [])
@@ -745,21 +746,25 @@ class GuardTest(Project):
             'c="http://' '@' '/x";d="https://h.test/a;k=1#f"')],
             ["https://h.test/x", "https://api.x.test/u/{id}", "https://h.test/a"])
         self.assertEqual(jsscan.endpoint_literals("a='/api/u/a" "@" "b.cd;k=1?q'").__next__()[2], "/api/u/{id}")
-        study, got = self.har([FT.har_entry("GET", "https://ad:S3#TAIL" "@" "h.test/"),
+        study, got = self.har([FT.har_entry("GET", "https://u:p" "@" "ss.test/api/TAIL" "@" "h/x"),
+                               FT.har_entry("GET", "https://ad:12#TAIL" "@" "h.test/"),
+                               FT.har_entry("GET", "https://ad:S3#TAIL" "@" "h.test/"),
                                FT.har_entry("GET", "https://ad:S3cr"), FT.har_entry("GET", "data:x,y")])
         self.assertEqual(got, {})
-        self.assertIn("2 URLs could not be read safely and were left out", study["coverage"]["notes"])
+        self.assertIn("4 URLs could not be read safely and were left out", study["coverage"]["notes"])
         self.assertIn("1 HAR entries without an http or websocket URL were not recorded", study["coverage"]["notes"])
 
     def test_ports_and_one_label_hosts_with_a_later_at_sign(self):
         at = "@"
         urls = [f"http://localhost:5173/{at}vite/client", f"http://localhost:3000/node_modules/{at}scope/p/i.js",
                 f"https://api.test:8443/users?email=a{at}x.com", f"http://intranet/users/x?e=a{at}b.cd",
-                "https://[::1]:8080/y", "https://h.test:65535/z"]
+                "https://[::1]:8080/y", "https://h.test:65535/z", f"https://unpkg.com/{at}scope/pkg{at}1.2.3/x.js",
+                f"https://h/users/{at}me", f"https://u:p{at}h.test/plain"]
         study, got = self.har([FT.har_entry("GET", u) for u in urls])
         self.assertEqual(set(got["web.endpoint"]), {
             f"GET localhost:5173/{at}vite/client", f"GET localhost:3000/node_modules/{at}scope/p/i.js",
-            "GET api.test:8443/users", "GET intranet/users/x", "GET [::1]:8080/y", "GET h.test:65535/z"})
+            "GET api.test:8443/users", "GET intranet/users/x", "GET [::1]:8080/y", "GET h.test:65535/z",
+            f"GET unpkg.com/{at}scope/pkg{at}1.2.3/x.js", f"GET h/users/{at}me", "GET h.test/plain"})
         self.assertNotIn("could not be read", " ".join(study["coverage"]["notes"]))
         self.assertEqual(jsscan.mask(f'"{urls[0]}"'), f'"{urls[0]}"')
         self.assertEqual([v for _, _, v in jsscan.endpoint_literals(f'a="https://ad.min?TAIL{at}h/x"')],

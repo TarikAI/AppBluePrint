@@ -146,7 +146,8 @@ def _split_url(url):
     """(scheme, host with its port, rest) of an absolute URL, or None when it cannot be read safely. The authority is
     what stands between '://' and the first '/', '?' or '#'. A user part (up to its last '@') is dropped and never
     returned. What is left must be a host, or host:port with a port from 1 to 65535 (in a JavaScript literal also a
-    ${...} or {...} placeholder); what comes after the authority does not matter."""
+    ${...} or {...} placeholder). What follows may hold an '@', except when that could be the end of a user part: after
+    an authority that already had one, or after a port with a '?' or '#' and no path."""
     scheme, sep, rest = url.partition("://")
     end = min([i for i in (rest.find(c) for c in "/?#") if i >= 0], default=len(rest))
     authority, tail = rest[:end], rest[end:]
@@ -161,6 +162,8 @@ def _split_url(url):
     if colon and not (port.startswith(("{", "${")) and port.endswith("}")):
         if not (0 < len(port) <= 5 and port.isascii() and port.isdigit() and 0 < int(port) <= 65535):
             return None
+    if "@" in tail and ("@" in authority or (colon and tail.startswith(("?", "#")))):
+        return None
     return scheme, host, tail
 
 
