@@ -273,7 +273,7 @@ class RateLimitTest(Sandbox):
         code = ("import sys,time,os\nsys.path.insert(0, sys.argv[1])\nfrom pathlib import Path\nfrom bp import signals\n"
                 "go=Path(sys.argv[3])\nwhile not go.exists(): time.sleep(0.001)\n"
                 "signals.record(Path(sys.argv[2]), sys.argv[4], sys.argv[5])\n")
-        env = dict(os.environ, PYTHONPATH="")
+        env = dict(os.environ, PYTHONPATH="", PYTHONDONTWRITEBYTECODE="1")  # no __pycache__ inside scripts/bp
         procs = []
         for i in range(n):
             signal, c = codes[i % len(codes)]
@@ -309,6 +309,11 @@ class RateLimitTest(Sandbox):
             signals.record(self.root, signal, code)
         got = self.check_no_line_lost_or_doubled()
         self.assertEqual(sorted(k.split(":")[1] for k in got), sorted(c for _, c in ALL))
+
+    def test_the_parallel_processes_leave_no_bytecode(self):
+        before = sorted(S.PACKAGE.rglob("*.pyc"))
+        self._burst(2, [("guard", "guard-unplanned")])
+        self.assertEqual(sorted(S.PACKAGE.rglob("*.pyc")), before)
 
     def test_the_record_is_appended_while_the_lock_is_held(self):
         """Appends are not atomic between processes on Windows (O_APPEND is a seek and then a write)."""
