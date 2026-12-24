@@ -28,6 +28,7 @@ from pathlib import Path
 LEARN_VERSION = "1.0.0"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STACKS_REL = Path("app-blueprint") / "references" / "stacks"
+TOOL_PACKAGE = REPO_ROOT / "app-blueprint" / "scripts" / "bp"
 
 EXIT_OK = 0
 EXIT_FINDINGS = 1
@@ -168,21 +169,24 @@ def store_dir():
 
 
 def _lines(path):
-    """The lines of a file, one at a time, so a huge file is never held whole. A line over LINE_MAX bytes is dropped."""
+    """The lines of a file, one at a time, so a huge file is never held whole. LF, CRLF and a lone CR each end a
+    line (a writer that sees a final CR adds no newline). A line over LINE_MAX bytes is dropped."""
     with open(path, "rb") as f:
-        first = True
+        rest, skipping, first = b"", False, True
         while True:
-            raw = f.readline(LINE_MAX + 1)
-            if not raw:
-                return
-            if len(raw) > LINE_MAX:
-                while raw and not raw.endswith(b"\n"):
-                    raw = f.readline(LINE_MAX)
+            block = f.read(65536)
+            parts = (rest + block).splitlines(True)  # bytes split at LF, CRLF and CR only
+            rest = parts.pop() if block and parts and not parts[-1].endswith((b"\n", b"\r")) else b""
+            for raw in parts:
+                if skipping:  # the tail of an over-long line
+                    skipping = False
+                elif len(raw.rstrip(b"\r\n")) <= LINE_MAX:
+                    yield raw.decode("utf-8-sig" if first else "utf-8", "replace")
                 first = False
-                continue
-            text = raw.decode("utf-8-sig" if first else "utf-8", "replace")
-            first = False
-            yield text
+            if len(rest) > LINE_MAX:
+                rest, skipping = b"", True
+            if not block:
+                return
 
 
 def read_jsonl(path):
@@ -276,16 +280,55 @@ def private_terms_regex(terms):
 
 # ----------------------------------------------------------------------------- observations
 
+_FUNCTION = re.compile(r"[\w<>.]+")
+_BARE_FILE = re.compile(r"[^\\/:]+")  # a file name: no separator of either kind, no drive
+_LINE_NUMBER = re.compile(r"\d+")
+
+
 def frame_key(frame):
-    """'rules.py:88:validate' -> 'rules.py:validate' (the file's base name and the function; never a folder, never a
-    line number). A frame in any other shape gives its last part."""
+    """'rules.py:88:validate' -> 'rules.py:validate' (the file's name and the function; no line number). A bare
+    function name gives itself. Anything else, a folder or a drive in the file part included, is unusable: ''. A key
+    is built only from what this returns, so no frame can put a path into one."""
     parts = _s(frame).rsplit(":", 2)
-    func = parts[-1].strip()
-    if len(parts) == 3 and parts[1].strip().isdigit():
-        file = re.split(r"[\\/]", parts[0])[-1].strip()
-        if file and func:
-            return f"{file}:{func}"
-    return func
+    if len(parts) == 1:
+        return parts[0] if _FUNCTION.fullmatch(parts[0]) else ""
+    if (len(parts) == 3 and _BARE_FILE.fullmatch(parts[0]) and ".." not in parts[0]
+            and _LINE_NUMBER.fullmatch(parts[1]) and _FUNCTION.fullmatch(parts[2])):
+        return f"{parts[0]}:{parts[2]}"
+    return ""
+
+
+_TOOL_FILES = {}
+
+
+def tool_files():
+    """The file names of the tool's own code: the launcher and every module of this checkout's bp package.
+    `__init__.py` is left out: the package's hold no function, and the standard library's would pass for them."""
+    if TOOL_PACKAGE not in _TOOL_FILES:
+        names = {p.name for p in TOOL_PACKAGE.rglob("*.py")} - {"__init__.py"}
+        _TOOL_FILES[TOOL_PACKAGE] = names | {"blueprint.py"} if names else set()
+    return _TOOL_FILES[TOOL_PACKAGE]
+
+
+def tool_key(frames):
+    """'file:function' of the innermost frame in the tool's own code, so one failure has one key on every Python
+    version; 'external:<innermost function>' when no frame is the tool's; '' without a usable frame."""
+    keys = [k for k in map(frame_key, reversed(frames)) if k]  # innermost first (SPEC: frames are innermost last)
+    if not keys:
+        return ""
+    files = tool_files()
+    if not files:  # no checkout around this file: nothing to tell the frames apart by
+        return keys[0]
+    for key in keys:
+        file, sep, _ = key.partition(":")
+        if sep and file in files:
+            return key
+    return "external:" + keys[0].rsplit(":", 1)[-1]
+
+
+def _frames(evidence):
+    frames = evidence.get("frames") if isinstance(evidence, dict) else None
+    return [f for f in frames if isinstance(f, str)] if isinstance(frames, list) else []
 
 
 def _is_1x_tool(rec):
@@ -295,12 +338,13 @@ def _is_1x_tool(rec):
 
 
 def incident_observation(rec):
-    frames = [f for f in rec.get("frames") or [] if isinstance(f, str)] if isinstance(rec.get("frames"), list) else []
+    frames = _frames(rec)
     error = _s(rec.get("error")).strip() or "Error"
     command = _s(rec.get("command")).strip() or "unknown"
-    inner = frame_key(frames[-1]) if frames else ""  # SPEC: frames are innermost last
-    if inner and _is_1x_tool(rec):  # 1.x incidents keep their old key, so earlier candidates and decisions still hold
-        inner = inner.rsplit(":", 1)[-1]
+    if frames and _is_1x_tool(rec):  # 1.x incidents keep their old key, so earlier candidates and decisions hold
+        inner = frame_key(frames[-1]).rsplit(":", 1)[-1]
+    else:
+        inner = tool_key(frames)
     summary = f"{error} in {inner} during {command}" if inner else f"{error} during {command}"
     return {"id": "inc-" + rec["id"], "source": "incident", "kind": "bug", "part": f"command:{command}",
             "key": f"incident:{error}@{inner or '?'}", "summary": truncate(summary),
@@ -517,6 +561,59 @@ def _is_bug_issue(obs):
     return "bug" in [_s(x).lower() for x in labels]
 
 
+# a key with a file part, which the current rule can recompute; "<error>@<function>" keys (1.x) are left alone
+_FILE_KEY = re.compile(r"incident:([^@]*)@(?:[^:@]+\.py|external):.*", re.S)
+
+
+def current_key(obs):
+    """The key today's rule gives an observation, from its stored frames; its stored key when that cannot be told."""
+    m = _FILE_KEY.fullmatch(obs["key"])
+    inner = tool_key(_frames(obs.get("evidence"))) if m else ""
+    return f"incident:{m.group(1)}@{inner}" if inner else obs["key"]
+
+
+_AT_SHAPE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+
+
+def _date(record):
+    """A record's `at` when it is a time in the store's form, else '' (older than every time)."""
+    at = record.get("at")
+    return at if isinstance(at, str) and _AT_SHAPE.fullmatch(at) else ""
+
+
+def group_keys(observations, decisions):
+    """The group of each observation (same order). Observations keep their stored keys; grouping joins the old and
+    new keys of one failure (SPEC.md, "candidate"):
+    - an observation whose stored key has a decision stays under that key;
+    - any other joins the key decided last (by date) among the decided stored and current keys of its failure, else
+      goes under its current key;
+    - one exception to the first rule: a report filed after its own key's decision, already stored under its current
+      key, was covered by no decision, so it follows a later decision on the same failure.
+    Only local observations take part in choosing: a community record never decides where a local one goes."""
+    now = [current_key(o) for o in observations]
+    latest = {}  # current key -> (date, decided key)
+    for obs, current in zip(observations, now):
+        if obs.get("source") == "community":
+            continue
+        for key in (obs["key"], current):
+            dec = decisions.get(candidate_id(key))
+            if dec:
+                rank = (_date(dec), key)
+                if current not in latest or rank > latest[current]:
+                    latest[current] = rank
+    groups = []
+    for obs, current in zip(observations, now):
+        own = decisions.get(candidate_id(obs["key"]))
+        home = latest[current][1] if current in latest else None
+        if own is None:
+            groups.append(home or current)
+        elif obs["key"] == current and home not in (None, current) and "" < _date(own) < _date(obs):
+            groups.append(home)
+        else:
+            groups.append(obs["key"])
+    return groups
+
+
 def build_candidates(observations, min_projects=DEFAULT_MIN_PROJECTS, decisions=None):
     """Group observations by key and apply the promotion rule from SPEC.md.
 
@@ -527,10 +624,10 @@ def build_candidates(observations, min_projects=DEFAULT_MIN_PROJECTS, decisions=
     """
     decisions = decisions or {}
     groups = {}
-    for obs in observations:
-        key = obs.get("key")
-        if isinstance(key, str) and key and isinstance(obs.get("id"), str):
-            groups.setdefault(key, []).append(obs)
+    usable = [o for o in observations
+              if isinstance(o.get("key"), str) and o["key"] and isinstance(o.get("id"), str)]
+    for obs, key in zip(usable, group_keys(usable, decisions)):
+        groups.setdefault(key, []).append(obs)
     out = []
     for key, members in groups.items():
         local = [m for m in members if m.get("source") in LOCAL_SOURCES]
@@ -562,7 +659,19 @@ def build_candidates(observations, min_projects=DEFAULT_MIN_PROJECTS, decisions=
                     "part": most_common([m.get("part") for m in primary]), "qualifies": bool(reasons),
                     "reason": reason, "projects": projects, "members": [m["id"] for m in members],
                     "decision": decision.get("decision") if decision else None})
-    out.sort(key=lambda c: (not c["qualifies"], c["decision"] is not None, -c["projects"], -len(c["members"]), c["key"]))
+        merged = sorted({m["key"] for m in members} - {key})
+        if merged:
+            out[-1]["mergedKeys"] = merged
+    # a decision is never dropped silently: one whose candidate has no observations is listed without members
+    listed = {c["id"] for c in out}
+    orphans = [cid for cid in decisions if cid not in listed]
+    if orphans:
+        known = {candidate_id(k): k for o in usable for k in (current_key(o), o["key"])}
+        for cid in orphans:
+            out.append({"id": cid, "key": known.get(cid, ""), "kind": "", "part": "", "qualifies": False,
+                        "reason": "decided; no observations left under this decision", "projects": 0, "members": [],
+                        "decision": decisions[cid].get("decision")})
+    out.sort(key=lambda c: (not c["qualifies"], c["decision"] is not None, -c["projects"], -len(c["members"]), c["key"], c["id"]))
     return out
 
 
@@ -631,10 +740,15 @@ def cmd_promote(args):
         return EXIT_OK
     by_id = {o["id"]: o for o in observations}
     decisions = load_decisions()
+    empty = [c for c in cands if not c["members"]]
+    cands = [c for c in cands if c["members"]]
+    shown = [c for c in shown if c["members"]]
     qualifying = sum(1 for c in cands if c["qualifies"])
     decided = sum(1 for c in cands if c["decision"] is not None)
     print(f"{len(cands)} group{'s' if len(cands) != 1 else ''} from {len(observations)} observations: "
           f"{qualifying} qualif{'y' if qualifying != 1 else 'ies'}, {decided} decided (min projects {args.min_projects}).")
+    for c in empty:
+        print(f"decided, no observations left: {c['id']} {c['decision']}" + (f" (key: {c['key']})" if c["key"] else ""))
     if not shown:
         print("Nothing to decide." + ("" if args.all else " Use --all to list every group."))
         return EXIT_OK
@@ -646,6 +760,8 @@ def cmd_promote(args):
         print(f"  {'qualifies' if c['qualifies'] else 'does not qualify'}: {c['reason']} · "
               f"{c['projects']} project{'s' if c['projects'] != 1 else ''}")
         print(f"  key: {c['key']}")
+        if c.get("mergedKeys"):
+            print(f"  also harvested as: {', '.join(c['mergedKeys'])}")
         dec = decisions.get(c["id"])
         if dec:
             who = f" by {_s(dec.get('by'))}" if _s(dec.get("by")) else ""
@@ -664,7 +780,7 @@ def cmd_decide(args):
     if not CANDIDATE_RE.fullmatch(cid):
         raise UsageError(f"candidate ids look like c-1a2b3c4d, got {cid!r}")
     if not args.force:
-        ids = {c["id"] for c in build_candidates(read_observations(), DEFAULT_MIN_PROJECTS, {})}
+        ids = {c["id"] for c in build_candidates(read_observations(), DEFAULT_MIN_PROJECTS, load_decisions())}
         if cid not in ids:
             raise LearnError(f"no candidate {cid} in the current promote output "
                              "(list them with: learn.py promote --all; record anyway with --force)")
@@ -874,9 +990,15 @@ def build_export(observations, decisions=None, salt="", terms=(), project_names=
         return out
 
     def clean_key(key):
-        # part by part: the error, "@" and the file together read as an email address
-        m = re.fullmatch(r"incident:([^@\s]*)@([^:\s]*\.py):(.*)", _s(key))
-        return f"incident:{clean(m[1])}@{clean(m[2])}:{clean(m[3])}" if m else clean(key)
+        # part by part: the error, "@" and the file together read as an email address. A tail that is not exactly
+        # "<bare file>:<function>" (a damaged record's path) is replaced whole.
+        m = re.fullmatch(r"incident:([^@]*)@(.*)", _s(key), re.S)
+        if not m:
+            return clean(key)
+        tail = m.group(2)
+        if ".." in tail or not re.fullmatch(r"(?:[^\\/:]+:)?(?:[\w<>.]+|\?)", tail):
+            tail = "<path>"
+        return f"incident:{clean(m.group(1))}@" + ":".join(clean(p) if p != "<path>" else p for p in tail.split(":"))
 
     by_id = {o["id"]: o for o in observations}
     candidates = []
@@ -892,7 +1014,7 @@ def build_export(observations, decisions=None, salt="", terms=(), project_names=
                       "key": clean_key(o.get("key")), "summary": truncate(clean(o.get("summary"))),
                       "projectId": resalt(salt, _s(o.get("projectId")))}
             ev = o.get("evidence") if isinstance(o.get("evidence"), dict) else {}
-            frames = [clean(f) for f in ev.get("frames") or [] if isinstance(f, str)] if isinstance(ev.get("frames"), list) else []
+            frames = [clean(f) if frame_key(f) else "<path>" for f in _frames(ev)]
             if frames:
                 member["evidence"] = {"frames": frames}
             members.append(member)
@@ -969,32 +1091,31 @@ def _mask_url(url):
 
 
 def dedupe_jsonl(path):
-    """Drop repeated ids (keep the first) and blank lines. Unparseable lines are kept. Returns lines removed."""
+    """Drop repeated ids (keep the first) and blank lines. Unparseable lines are kept, byte for byte. Lines end where
+    read_jsonl ends them (LF, CRLF, CR), never inside a string (U+2028). Returns lines removed."""
     path = Path(path)
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = path.read_bytes().splitlines()  # bytes split at LF, CRLF and CR only
     except OSError:
         return 0
     kept, seen = [], set()
     for line in lines:
-        text = line.strip()
-        if not text:
+        if not line.strip():
             continue
         try:
-            rec = json.loads(text)
-        except ValueError:
+            rec = json.loads(line.decode("utf-8-sig", "replace").strip())
+        except (ValueError, RecursionError):
             rec = None
         rid = rec.get("id") if isinstance(rec, dict) else None
         if isinstance(rid, str) and rid:
             if rid in seen:
                 continue
             seen.add(rid)
-        kept.append(line.rstrip("\r"))
+        kept.append(line)
     if kept == lines:
         return 0
-    removed = len(lines) - len(kept)
-    path.write_text("".join(x + "\n" for x in kept), encoding="utf-8", newline="\n")
-    return removed
+    path.write_bytes(b"".join(x + b"\n" for x in kept))
+    return len(lines) - len(kept)
 
 
 def _resolve_pull_conflicts(store, conflicted):
