@@ -9,3 +9,4 @@
 {"event": "sync", "head": "f4950ef", "counts": {"planned": 47, "claimed": 0, "ondisk": 94, "built": 0, "verified": 0, "blocked": 0}, "unplanned": 0, "dataIssues": 0, "at": "2026-11-20T17:55:45Z"}
 {"event": "sync", "head": "6658827", "counts": {"planned": 47, "claimed": 0, "ondisk": 94, "built": 0, "verified": 0, "blocked": 0}, "unplanned": 0, "dataIssues": 0, "at": "2026-11-21T13:00:48Z"}
 {"event": "sync", "head": "715b0b7", "counts": {"planned": 47, "claimed": 0, "ondisk": 94, "built": 0, "verified": 0, "blocked": 0}, "unplanned": 0, "dataIssues": 0, "at": "2026-11-21T15:57:48Z"}
+{"event": "sync", "head": "a0564c9", "counts": {"planned": 32, "claimed": 0, "ondisk": 109, "built": 0, "verified": 0, "blocked": 0}, "unplanned": 0, "dataIssues": 0, "at": "2026-12-24T05:20:44Z"}

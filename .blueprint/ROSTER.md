@@ -300,16 +300,16 @@ Ownership follows the rules below in order; **the last matching rule wins**, as 
 
 **W2 Evidence and study**
 
-- ○ `app-blueprint/scripts/bp/evidence.py`
-- ○ `app-blueprint/scripts/bp/study/__init__.py`
-- ○ `app-blueprint/scripts/bp/study/engine.py`
-- ○ `app-blueprint/scripts/bp/study/safety.py`
-- ○ `app-blueprint/scripts/bp/study/keys.py`
-- ○ `app-blueprint/scripts/bp/commands/evidence.py`
-- ○ `app-blueprint/scripts/bp/commands/study.py`
-- ○ `app-blueprint/assets/tab-studies.js`
-- ○ `app-blueprint/tests/test_evidence.py`
-- ○ `app-blueprint/tests/test_study_core.py`
+- ◑ `app-blueprint/scripts/bp/evidence.py`
+- ◑ `app-blueprint/scripts/bp/study/__init__.py`
+- ◑ `app-blueprint/scripts/bp/study/engine.py`
+- ◑ `app-blueprint/scripts/bp/study/safety.py`
+- ◑ `app-blueprint/scripts/bp/study/keys.py`
+- ◑ `app-blueprint/scripts/bp/commands/evidence.py`
+- ◑ `app-blueprint/scripts/bp/commands/study.py`
+- ◑ `app-blueprint/assets/tab-studies.js`
+- ◑ `app-blueprint/tests/test_evidence.py`
+- ◑ `app-blueprint/tests/test_study_core.py`
 
 ### W2-S
 
@@ -373,9 +373,9 @@ Ownership follows the rules below in order; **the last matching rule wins**, as 
 
 **W3 Verification, agents, docs**
 
-- ○ `app-blueprint/scripts/bp/records.py`
-- ○ `app-blueprint/scripts/bp/commands/records.py`
-- ○ `app-blueprint/tests/test_records.py`
+- ◑ `app-blueprint/scripts/bp/records.py`
+- ◑ `app-blueprint/scripts/bp/commands/records.py`
+- ◑ `app-blueprint/tests/test_records.py`
 
 ### W3-A
 
@@ -408,8 +408,8 @@ Ownership follows the rules below in order; **the last matching rule wins**, as 
 
 **W3 Verification, agents, docs**
 
-- ○ `app-blueprint/scripts/bp/signals.py`
-- ○ `app-blueprint/tests/test_signals.py`
+- ◑ `app-blueprint/scripts/bp/signals.py`
+- ◑ `app-blueprint/tests/test_signals.py`
 - ◑ `maintainers/learn.py` (modify)
 - ◑ `maintainers/tests/test_learn.py` (modify)
 - ◑ `maintainers/SPEC.md` (modify)

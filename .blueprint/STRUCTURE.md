@@ -4,7 +4,7 @@
 
 The repository's own plan: who builds which file of app-blueprint 2.0, taken from section 11 of the contract.
 
-**141 planned files, 7 patterns.** Status: ○ planned 47, ◑ on disk 94. Last sync: 2026-11-21T15:57:48Z at `715b0b7`.
+**141 planned files, 7 patterns.** Status: ○ planned 32, ◑ on disk 109. Last sync: 2026-12-24T05:20:44Z at `a0564c9`.
 
 ## Build approach
 
@@ -36,7 +36,7 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   │   ├── mindmap.js [modify]  ◑ Mind map of the map, with the by-feature mode (W1-F, W1)
 │   │   ├── tab-features.js  ◑ Features tab of the map (W1-F, W1)
 │   │   ├── tab-roadmap.js  ◑ Roadmap tab of the map (W1-R, W1)
-│   │   ├── tab-studies.js  ○ Studies tab of the map (W2-E, W2)
+│   │   ├── tab-studies.js  ◑ Studies tab of the map (W2-E, W2)
 │   │   └── tab-unknowns.js  ◑ Unknowns tab of the map (W1-U, W1)
 │   ├── references/  # Reference documents and example plans the skill points to [references]
 │   │   ├── stacks/
@@ -53,16 +53,16 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   │   │   ├── commands/
 │   │   │   │   ├── __init__.py  ◑ Package marker for the command modules (W0-A2, W0)
 │   │   │   │   ├── data.py  ◑ The db-check command (W0-A2, W0)
-│   │   │   │   ├── evidence.py  ○ The evidence command (W2-E, W2)
+│   │   │   │   ├── evidence.py  ◑ The evidence command (W2-E, W2)
 │   │   │   │   ├── learn.py  ◑ feedback, report and doctor commands (W0-A2, W0)
 │   │   │   │   ├── migrate.py  ◑ The migrate command (W0-B, W0)
 │   │   │   │   ├── plan.py  ◑ init, validate, render, contracts and export commands (W0-A2, W0)
 │   │   │   │   ├── progress.py  ◑ sync, status, owner, claim, mark, verify, guard and hook commands (W0-A2, W0)
-│   │   │   │   ├── records.py  ○ The accept command (W3-V, W3)
+│   │   │   │   ├── records.py  ◑ The accept command (W3-V, W3)
 │   │   │   │   ├── roadmap.py  ◑ The task command (W1-R, W1)
-│   │   │   │   └── study.py  ○ The study command (W2-E, W2)
+│   │   │   │   └── study.py  ◑ The study command (W2-E, W2)
 │   │   │   ├── study/
-│   │   │   │   ├── __init__.py  ○ Package marker for the study engine (W2-E, W2)
+│   │   │   │   ├── __init__.py  ◑ Package marker for the study engine (W2-E, W2)
 │   │   │   │   ├── aabproto.py  ○ Reader for protobuf manifests of app bundles (W2-M, W2)
 │   │   │   │   ├── adopt.py  ○ study adopt: evidence into plan entries (W2-SY, W2)
 │   │   │   │   ├── asar.py  ○ Reader for Electron asar archives (W2-D, W2)
@@ -72,12 +72,12 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   │   │   │   ├── datafiles.py  ○ Data lane: data files (W2-DA, W2)
 │   │   │   │   ├── desktop.py  ○ Desktop lane: Electron (W2-D, W2)
 │   │   │   │   ├── dex.py  ○ Reader for dex files (W2-M, W2)
-│   │   │   │   ├── engine.py  ○ Lane interface and the study run (W2-E, W2)
+│   │   │   │   ├── engine.py  ◑ Lane interface and the study run (W2-E, W2)
 │   │   │   │   ├── importers.py  ○ Tier C: importers for foreign tools (W2-T, W2)
 │   │   │   │   ├── jsscan.py  ○ JavaScript scanner shared by the web, desktop and mobile lanes (W2-W, W2)
-│   │   │   │   ├── keys.py  ○ Record keys shared by the lanes (W2-E, W2)
+│   │   │   │   ├── keys.py  ◑ Record keys shared by the lanes (W2-E, W2)
 │   │   │   │   ├── mobile.py  ○ Mobile lane: APK, AAB, XAPK, IPA (W2-M, W2)
-│   │   │   │   ├── safety.py  ○ Read limits, hostile-input rules and secret scanning (W2-E, W2)
+│   │   │   │   ├── safety.py  ◑ Read limits, hostile-input rules and secret scanning (W2-E, W2)
 │   │   │   │   ├── source.py  ○ Source lane: repositories and the import graph (W2-S, W2)
 │   │   │   │   ├── synth.py  ○ Synthesis of behaviours from evidence (W2-SY, W2)
 │   │   │   │   ├── trace.py  ○ study trace: roles and depth (W2-S, W2)
@@ -95,7 +95,7 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   │   │   ├── cli.py  ◑ Argument parser, start-up completeness check and command dispatch (W0-A2, W0)
 │   │   │   ├── core.py ★  ◑ Paths, JSON and git helpers, BlueprintError and the envelope, proofs (W0-A2, W0)
 │   │   │   ├── data.py  ◑ Stores and resources: SQL, Prisma and code scanning for the data checks (W0-A2, W0)
-│   │   │   ├── evidence.py  ○ Evidence store and records (W2-E, W2)
+│   │   │   ├── evidence.py  ◑ Evidence store and records (W2-E, W2)
 │   │   │   ├── export.py  ◑ Export formats: codeowners, csv, json, AgenticTeam commands (W0-A2, W0)
 │   │   │   ├── features.py  ◑ Features, criteria, file links and derived status (W1-F, W1)
 │   │   │   ├── globs.py  ◑ Glob matching for owner rules, patterns and ignores (W0-A2, W0)
@@ -103,11 +103,11 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   │   │   ├── learn.py  ◑ Learning-loop store, redaction and incident records (W0-A2, W0)
 │   │   │   ├── migrate.py  ◑ In-memory upgrade of plans and state from version 1 to 2 (W0-A2, W0)
 │   │   │   ├── plan.py  ◑ Plan loading, shape checks and the skeleton (W0-A2, W0)
-│   │   │   ├── records.py  ○ Verification records, criterion checks and acceptance (W3-V, W3)
+│   │   │   ├── records.py  ◑ Verification records, criterion checks and acceptance (W3-V, W3)
 │   │   │   ├── registry.py ★  ◑ Module registry, hook collection and validation code ownership (W0-A2, W0)
 │   │   │   ├── roadmap.py  ◑ Milestones and tasks: rules, ladder, owner actions (W1-R, W1)
 │   │   │   ├── rules.py  ◑ Owner rules, roster and team validation (W0-A2, W0)
-│   │   │   ├── signals.py  ○ Automatic loop signals (W3-L, W3)
+│   │   │   ├── signals.py  ◑ Automatic loop signals (W3-L, W3)
 │   │   │   ├── status.py  ◑ Status computation, claim rules and the guard decision (W0-A2, W0)
 │   │   │   ├── unknowns.py  ◑ Unknowns, experiments, blocking and claim refusal (W1-U, W1)
 │   │   │   ├── validate.py  ◑ Validation findings, codes and the schema checks (W0-A2, W0)
@@ -130,7 +130,7 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   │   ├── test_data_and_learning.py  ◑ The 1.3.0 tests of the data checks and the learning loop (W0-A2, W0)
 │   │   ├── test_docs.py  ○ Checks that the docs match the real CLI (W3-R2, W3)
 │   │   ├── test_e2e.py  ○ End-to-end tests (W4-E2E, W4)
-│   │   ├── test_evidence.py  ○ Tests of the evidence store (W2-E, W2)
+│   │   ├── test_evidence.py  ◑ Tests of the evidence store (W2-E, W2)
 │   │   ├── test_features.py  ◑ Tests of features and FEATURES.md (W1-F, W1)
 │   │   ├── test_fixtures_archives.py [modify]  ◑ Structural self-checks of the archive builders (W2-FX1, W2)
 │   │   ├── test_fixtures_text.py [modify]  ◑ Self-checks of the text builders (W2-FX2, W2)
@@ -142,13 +142,13 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   │   ├── test_plan_fuzz_v2.py  ◑ Fuzz tests of version 2 plans, run with each module loaded (W0-A2, W0)
 │   │   ├── test_plan_shapes.py  ◑ Tests of plan shape errors (W0-A2, W0)
 │   │   ├── test_presets.py  ◑ Tests of the stack presets (W0-A2, W0)
-│   │   ├── test_records.py  ○ Tests of verification records (W3-V, W3)
+│   │   ├── test_records.py  ◑ Tests of verification records (W3-V, W3)
 │   │   ├── test_registry.py  ○ Tests of the registry across all modules (W4-E2E, W4)
 │   │   ├── test_registry_hooks.py  ◑ Tests of the registry and every hook with a stub module (W0-A2, W0)
 │   │   ├── test_roadmap.py  ◑ Tests of milestones, tasks and ROADMAP.md (W1-R, W1)
-│   │   ├── test_signals.py  ○ Tests of signals (W3-L, W3)
+│   │   ├── test_signals.py  ◑ Tests of signals (W3-L, W3)
 │   │   ├── test_state_integrity.py  ◑ Tests of state locking, atomic writes and a broken state.json (W0-A2, W0)
-│   │   ├── test_study_core.py  ○ Tests of the study engine and its safety rules (W2-E, W2)
+│   │   ├── test_study_core.py  ◑ Tests of the study engine and its safety rules (W2-E, W2)
 │   │   ├── test_study_data.py  ○ Tests of the data and compare lanes (W2-DA, W2)
 │   │   ├── test_study_desktop.py  ○ Tests of the desktop lane (W2-D, W2)
 │   │   ├── test_study_import.py  ○ Tests of capture and importers (W2-T, W2)
@@ -163,7 +163,7 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   ├── */
 │   │   └── .blueprint/
 │   │       └── **  ⟨pattern example-plan: The example's own plan, state, views and tool copy; 0 on disk⟩ (orchestrator, W0)
-│   └── **  ⟨pattern example-project: The generated example project, rebuilt by maintainers/make_example.py; 61 on disk⟩ (orchestrator, W0)
+│   └── **  ⟨pattern example-project: The generated example project, rebuilt by maintainers/make_example.py; 72 on disk⟩ (orchestrator, W0)
 ├── learning/
 │   └── LESSONS.md [modify]  ◑ Lessons the learning loop has adopted (maintainers, W0)
 ├── maintainers/  # Maintainers' tools, specification, design contract and learning-loop agents [maintainers]
@@ -251,7 +251,7 @@ These files are depended on by several owners. Change them only through their ow
 | Pattern | Glob | One instance contains | Owner | Phase | On disk |
 |---|---|---|---|---|---|
 | dogfood-views | `.blueprint/*` | One file init, sync or render writes in .blueprint/ (README.md, blueprint.json, state.json, log.jsonl, STRUCTURE.md, ROSTER.md, map.html, and later ROADMAP.md and FEATURES.md). The tool copy in .blueprint/bin is not committed. | orchestrator | W0 | 7 |
-| example-project | `examples/**` | One file of the example, including its own .blueprint folder and tool copy; never edited by hand. | orchestrator | W0 | 61 |
+| example-project | `examples/**` | One file of the example, including its own .blueprint folder and tool copy; never edited by hand. | orchestrator | W0 | 72 |
 | example-plan | `examples/*/.blueprint/**` | One file under an example's .blueprint folder, written by the tool when make_example.py runs. | orchestrator | W0 | 0 |
 | v1-goldens | `app-blueprint/tests/data/v1/**` | One frozen input, golden or generator script of the version 1 behaviour tests. | W0-A2 | W0 | 4 |
 | android-goldens | `app-blueprint/tests/data/android/**` | One manifest source or aapt2 output (text, binary AXML or proto). | W2-FX1 | W2 | 3 |
@@ -325,16 +325,16 @@ These files are depended on by several owners. Change them only through their ow
 | `app-blueprint/tests/data/README.md` | modify | tests | W2 | W2-FX1 | ◑ on disk | Where the golden files came from and how to rebuild them |  |  | `python -m unittest discover -s app-blueprint/tests` |
 | `app-blueprint/tests/fixtures_text.py` | modify | tests | W2 | W2-FX2 | ◑ on disk | Builders for HAR, source map, bundle, SQLite, OpenAPI, GraphQL, proto, repo, rea, JADX, apktool and capture fixtures |  |  | `python -m unittest discover -s app-blueprint/tests` |
 | `app-blueprint/tests/test_fixtures_text.py` | modify | tests | W2 | W2-FX2 | ◑ on disk | Self-checks of the text builders |  |  | `python -m unittest discover -s app-blueprint/tests` |
-| `app-blueprint/scripts/bp/evidence.py` | create | tool | W2 | W2-E | ○ planned | Evidence store and records |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/scripts/bp/study/__init__.py` | create | tool | W2 | W2-E | ○ planned | Package marker for the study engine |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/scripts/bp/study/engine.py` | create | tool | W2 | W2-E | ○ planned | Lane interface and the study run |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/scripts/bp/study/safety.py` | create | tool | W2 | W2-E | ○ planned | Read limits, hostile-input rules and secret scanning |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/scripts/bp/study/keys.py` | create | tool | W2 | W2-E | ○ planned | Record keys shared by the lanes |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/scripts/bp/commands/evidence.py` | create | tool | W2 | W2-E | ○ planned | The evidence command |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/scripts/bp/commands/study.py` | create | tool | W2 | W2-E | ○ planned | The study command |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/assets/tab-studies.js` | create | assets | W2 | W2-E | ○ planned | Studies tab of the map |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/tests/test_evidence.py` | create | tests | W2 | W2-E | ○ planned | Tests of the evidence store |  |  | `python -m unittest discover -s app-blueprint/tests` |
-| `app-blueprint/tests/test_study_core.py` | create | tests | W2 | W2-E | ○ planned | Tests of the study engine and its safety rules |  |  | `python -m unittest discover -s app-blueprint/tests` |
+| `app-blueprint/scripts/bp/evidence.py` | create | tool | W2 | W2-E | ◑ on disk | Evidence store and records |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/scripts/bp/study/__init__.py` | create | tool | W2 | W2-E | ◑ on disk | Package marker for the study engine |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/scripts/bp/study/engine.py` | create | tool | W2 | W2-E | ◑ on disk | Lane interface and the study run |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/scripts/bp/study/safety.py` | create | tool | W2 | W2-E | ◑ on disk | Read limits, hostile-input rules and secret scanning |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/scripts/bp/study/keys.py` | create | tool | W2 | W2-E | ◑ on disk | Record keys shared by the lanes |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/scripts/bp/commands/evidence.py` | create | tool | W2 | W2-E | ◑ on disk | The evidence command |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/scripts/bp/commands/study.py` | create | tool | W2 | W2-E | ◑ on disk | The study command |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/assets/tab-studies.js` | create | assets | W2 | W2-E | ◑ on disk | Studies tab of the map |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/tests/test_evidence.py` | create | tests | W2 | W2-E | ◑ on disk | Tests of the evidence store |  |  | `python -m unittest discover -s app-blueprint/tests` |
+| `app-blueprint/tests/test_study_core.py` | create | tests | W2 | W2-E | ◑ on disk | Tests of the study engine and its safety rules |  |  | `python -m unittest discover -s app-blueprint/tests` |
 | `app-blueprint/scripts/bp/study/source.py` | create | tool | W2 | W2-S | ○ planned | Source lane: repositories and the import graph |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/scripts/bp/study/trace.py` | create | tool | W2 | W2-S | ○ planned | study trace: roles and depth |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/tests/test_study_source.py` | create | tests | W2 | W2-S | ○ planned | Tests of the source lane and trace |  |  | `python -m unittest discover -s app-blueprint/tests` |
@@ -358,9 +358,9 @@ These files are depended on by several owners. Change them only through their ow
 | `app-blueprint/scripts/bp/study/synth.py` | create | tool | W2 | W2-SY | ○ planned | Synthesis of behaviours from evidence |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/scripts/bp/study/adopt.py` | create | tool | W2 | W2-SY | ○ planned | study adopt: evidence into plan entries |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/tests/test_synth.py` | create | tests | W2 | W2-SY | ○ planned | Tests of synth, check and adopt |  |  | `python -m unittest discover -s app-blueprint/tests` |
-| `app-blueprint/scripts/bp/records.py` | create | tool | W3 | W3-V | ○ planned | Verification records, criterion checks and acceptance |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/scripts/bp/commands/records.py` | create | tool | W3 | W3-V | ○ planned | The accept command |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/tests/test_records.py` | create | tests | W3 | W3-V | ○ planned | Tests of verification records |  |  | `python -m unittest discover -s app-blueprint/tests` |
+| `app-blueprint/scripts/bp/records.py` | create | tool | W3 | W3-V | ◑ on disk | Verification records, criterion checks and acceptance |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/scripts/bp/commands/records.py` | create | tool | W3 | W3-V | ◑ on disk | The accept command |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/tests/test_records.py` | create | tests | W3 | W3-V | ◑ on disk | Tests of verification records |  |  | `python -m unittest discover -s app-blueprint/tests` |
 | `app-blueprint/agents/blueprint-surveyor.md` | create | skill | W3 | W3-A | ○ planned | Surveyor agent |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/agents/blueprint-evaluator.md` | create | skill | W3 | W3-A | ○ planned | Evaluator agent |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `install.py` | modify | repo | W3 | W3-A | ◑ on disk | Installer of the skill and its agents |  |  | `python -c "pass"` |
@@ -373,8 +373,8 @@ These files are depended on by several owners. Change them only through their ow
 | `app-blueprint/references/integrations.md` | modify | references | W3 | W3-R2 | ◑ on disk | Integrations with other tools |  |  | `python app-blueprint/scripts/blueprint.py validate --root examples/snag-desk` |
 | `README.md` | modify | docs | W3 | W3-R2 | ◑ on disk | Project README |  |  | `python -c "pass"` |
 | `app-blueprint/tests/test_docs.py` | create | tests | W3 | W3-R2 | ○ planned | Checks that the docs match the real CLI |  |  | `python -m unittest discover -s app-blueprint/tests` |
-| `app-blueprint/scripts/bp/signals.py` | create | tool | W3 | W3-L | ○ planned | Automatic loop signals |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/tests/test_signals.py` | create | tests | W3 | W3-L | ○ planned | Tests of signals |  |  | `python -m unittest discover -s app-blueprint/tests` |
+| `app-blueprint/scripts/bp/signals.py` | create | tool | W3 | W3-L | ◑ on disk | Automatic loop signals |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/tests/test_signals.py` | create | tests | W3 | W3-L | ◑ on disk | Tests of signals |  |  | `python -m unittest discover -s app-blueprint/tests` |
 | `maintainers/learn.py` | modify | maintainers | W3 | W3-L | ◑ on disk | Maintainers' learning-loop command |  |  | `python -m unittest discover -s maintainers/tests` |
 | `maintainers/tests/test_learn.py` | modify | maintainers | W3 | W3-L | ◑ on disk | Tests of the maintainers' learning-loop command |  |  | `python -m unittest discover -s maintainers/tests` |
 | `maintainers/SPEC.md` | modify | maintainers | W3 | W3-L | ◑ on disk | Specification of the learning loop |  |  | `python -m unittest discover -s maintainers/tests` |
