@@ -1,0 +1,1407 @@
+"""W2-D: the desktop lane (study/desktop.py) and the asar reader (study/asar.py), contract 6.6.
+
+Good and hostile archives come from fixtures_archives; the rest is built here. Only this lane is used, so the tests
+hold whether the other study lanes exist or not. Every secret-looking value is built from pieces."""
+import ast
+import json
+import random
+import re
+import shutil
+import struct
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import support as S
+
+import fixtures_archives as FA
+import fixtures_text as FT
+from bp import evidence
+from bp.study import asar, desktop, engine, jsscan, safety
+from test_study_core import isolated_launcher, leaks, machine_strings, worst_cases
+
+OWN_SOURCES = [S.PACKAGE / "study" / "desktop.py", S.PACKAGE / "study" / "asar.py"]
+LANE_FILES = {f"study/{n}.py": (S.PACKAGE / "study" / f"{n}.py").read_text(encoding="utf-8")
+              for n in ("desktop", "asar", "jsscan")}
+RESOLVERS = {".asar": asar.resolve}
+UTF8 = safety.UTF8_NOTE
+FIVE_MIB = 5 * 2 ** 20
+EMAIL = "planted.person" + "@" + "mail.example.test"
+
+
+def entry(size=5, offset="0", **more):
+    return dict({"size": size, "offset": offset}, **more)
+
+
+def raw_asar(tree, data=b"hello"):
+    return FA._asar_assemble(tree, data)
+
+
+def package(**fields):
+    return json.dumps(dict({"name": "demo", "version": "1.0.0"}, **fields))
+
+
+def window(preferences):
+    return "new BrowserWindow({ webPreferences: { " + preferences + " } });\n"
+
+
+class Project(unittest.TestCase):
+    """A planned project in a folder whose path has spaces and non-ASCII letters; targets lie outside it."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="bp desk é ü "))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = self.project("proj")
+        self.n = 0
+
+    def project(self, name):
+        root = self.tmp / name
+        (root / ".blueprint").mkdir(parents=True)
+        (root / ".blueprint" / "blueprint.json").write_text(
+            json.dumps({"version": 2, "app": {"name": "T"}, "files": []}), encoding="utf-8")
+        return root
+
+    def put(self, rel, data):
+        p = self.tmp / "in" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+        return p
+
+    def study(self, target, root=None, sid=None, **kw):
+        self.n += 1
+        root = root or self.root
+        record = engine.run_study(root, "desktop", target, study_id=sid or f"S-t{self.n}", own=True, lanes=[desktop],
+                                  **kw)
+        return record, evidence.load(root, record["id"])
+
+    def app(self, files, **kw):
+        """(coverage, records) of a study of an app.asar that holds files."""
+        self.n += 1
+        study, records = self.study(FA.make_asar(self.tmp / "in" / f"a{self.n}" / "app.asar", files, **kw))
+        return study["coverage"], records
+
+    def js(self, text, **files):
+        return self.app(dict({"package.json": package(), "m.js": text}, **files))
+
+    def stored(self, root=None):
+        root = root or self.root
+        return "\n".join(p.read_text(encoding="utf-8") for p in sorted((root / ".blueprint").rglob("*"))
+                         if p.is_file())
+
+
+def run_lane(path, limits=None, root=None):
+    """The lane alone, with the engine's Target and Emitter and nothing written: (coverage, records, budget)."""
+    budget = safety.Budget(limits)
+    target = engine.Target(path, budget)
+    em = engine.Emitter("S-fuzz", target.name, budget, "tool:desktop@1")
+    target.on_skip, target.on_note = em.skip, em.note
+    try:
+        desktop.run(target, em, {"projectRoot": root})
+    except safety.Stop as e:
+        em.coverage["stoppedBy"] = e.stoppedBy
+    records, coverage = em.finish()
+    return coverage, records, budget
+
+
+def keys(records, kind):
+    return sorted(r["key"] for r in records if r["kind"] == kind)
+
+
+def data(records, kind):
+    return sorted((r["key"], r["data"]) for r in records if r["kind"] == kind)
+
+
+def one(records, kind, key=None):
+    found = [r for r in records if r["kind"] == kind and key in (None, r["key"])]
+    if len(found) != 1:
+        raise AssertionError(f"{len(found)} records {kind} {key}")
+    return found[0]
+
+
+# ------------------------------------------------------------------------------------------------ the reader
+
+class ReaderTest(Project):
+    def listed(self, blob, budget=None):
+        skips = []
+        files = list(asar.iter_files(blob, budget or safety.Budget(), lambda *a: skips.append(a)))
+        return files, skips
+
+    def test_header_files_and_bytes_from_bytes_and_from_a_path(self):
+        files = {"b.js": "bee", "a.js": "a", "lib/deep/c.js": "sea", "z/y.txt": ""}
+        path = FA.make_asar(self.tmp / "in" / "app.asar", files, unpacked=["lib/deep/c.js"])
+        blob = path.read_bytes()
+        for source in (path, blob, bytearray(blob), memoryview(blob)):
+            tree, start = asar.read_header(source)
+            self.assertEqual((sorted(tree["files"]), start), (["a.js", "b.js", "lib", "z"],
+                                                              8 + struct.unpack_from("<I", blob, 4)[0]))
+            got = list(asar.iter_files(source, safety.Budget()))
+            self.assertEqual([(e[0], e[1], e[3]) for e in got],
+                             [("a.js", 1, False), ("b.js", 3, False), ("z/y.txt", 0, False), ("lib/deep/c.js", 3, True)])
+            self.assertIsNone(got[-1][2])
+            for e in got[:-1]:
+                self.assertEqual(asar.read_file(source, e, 10), files[e[0]].encode())
+                self.assertEqual(blob[e[2]:e[2] + e[1]], files[e[0]].encode())
+            with self.assertRaises(safety.Skip) as caught:
+                asar.read_file(source, got[-1], 10)
+            self.assertEqual(caught.exception.reason, "unsupported")
+        self.assertIsInstance(asar.read_file(bytearray(blob), got[0], 1), bytes)
+
+    def test_read_file_checks_the_cap_and_the_bounds(self):
+        blob = raw_asar({"files": {"a": entry()}})
+        found = self.listed(blob)[0][0]
+        self.assertEqual(asar.read_file(blob, found, 5), b"hello")
+        with self.assertRaises(safety.Skip) as caught:
+            asar.read_file(blob, found, 4)
+        self.assertEqual(caught.exception.reason, "too-large")
+        for bad in (("a", 6, found[2], False), ("a", 5, found[2] + 1, False), ("a", 5, -5, False),
+                    ("a", -1, found[2], False)):
+            with self.assertRaises(ValueError):
+                asar.read_file(blob, bad, 100)
+
+    def test_a_damaged_header(self):
+        good = raw_asar({"files": {"a": entry()}})
+        first, header, payload, length = struct.unpack_from("<4I", good)
+
+        def head(a=first, b=header, c=payload, d=length):
+            return struct.pack("<4I", a, b, c, d) + good[16:]
+        cases = {"empty": b"", "short": good[:15], "cut": good[:20], "first": head(a=5), "zeros": bytes(64),
+                 "json past the header": head(d=header + 1), "header past the end": head(b=len(good) - 7),
+                 "json past the end": head(b=2 ** 32 - 1, d=2 ** 32 - 1), "utf-8": good.replace(b'"a"', b'"\xff"'),
+                 "no files": raw_asar({}), "files is a list": raw_asar({"files": []}), "a list": raw_asar([]),
+                 "bad json": FA._asar_assemble(None, b"", raw=b'{"files":')}
+        for name, blob in cases.items():
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    asar.read_header(blob)
+                with self.assertRaises(ValueError):
+                    asar.resolve(blob, "a", safety.Budget())
+        self.assertEqual(asar.read_header(head())[1], 8 + header)
+        whole = raw_asar({"files": {}}, b"")  # the data may be empty: it then begins at the end
+        self.assertEqual(asar.read_header(whole)[1], len(whole))
+
+    def test_the_limits_are_these(self):
+        self.assertEqual((asar.DEPTH, asar.NAME_MAX, asar.PATH_MAX, asar.JSON_VALUES), (64, 255, 1024, 2_000_000))
+        self.assertEqual((desktop.NAME_MAX, desktop.DEPENDENCIES_BYTES, desktop.OBJECT_MAX, desktop.SHARE,
+                          desktop._TAG_MAX), (200, 3000, 2 ** 20, 4, 8192))
+        self.assertEqual([f[0] for f in asar.iter_files(raw_asar({"files": {"a": 1, "b": entry()}}), safety.Budget())],
+                         ["b"])  # without a skip function
+
+    def test_the_header_limits(self):
+        blob = raw_asar({"files": {"a": entry()}})
+        length = struct.unpack_from("<4I", blob)[3]
+        with mock.patch.dict(safety.LIMITS, asarHeader=length):
+            asar.read_header(blob)
+        with mock.patch.dict(safety.LIMITS, asarHeader=length - 1), self.assertRaises(safety.Skip) as caught:
+            asar.read_header(blob)
+        self.assertEqual((caught.exception.reason, "size limit" in caught.exception.note), ("too-large", True))
+        for tree, count in (({"files": {"a": {"x": [1, 2]}}}, 5), ({"files": {}, "x": [[], []]}, 7)):
+            blob = raw_asar(tree)
+            with mock.patch.object(asar, "JSON_VALUES", count):
+                asar.read_header(blob)
+            with mock.patch.object(asar, "JSON_VALUES", count - 1), self.assertRaises(safety.Skip) as caught:
+                asar.read_header(blob)
+            self.assertEqual(caught.exception.reason, "limit")
+
+    def test_entries_that_do_not_fit(self):
+        good = {"plain": entry(), "zero": entry(0, "5"), "exec": entry(executable=True), "flag": entry(unpacked=False),
+                "digits": entry(1, "0" * 19 + "4"), "beside": {"size": 9, "unpacked": True}}
+        bad = {"none": None, "list": [], "text": "x", "no-size": {"offset": "0"}, "size-true": entry(True),
+               "size-float": entry(1.0), "size-text": entry("5"), "negative": entry(-1), "no-offset": {"size": 1},
+               "offset-number": entry(1, 0), "offset-negative": entry(1, "-1"), "offset-hex": entry(1, "0x1"),
+               "offset-empty": entry(1, ""), "offset-digits": entry(1, "\u0661"), "offset-long": entry(1, "0" * 21),
+               "offset-super": entry(1, "\u00b2"), "past": entry(6), "past-offset": entry(1, "5"),
+               "unpacked-text": entry(unpacked="yes"), "unpacked-size": {"size": -1, "unpacked": True},
+               "files-list": {"files": []}, "huge": entry(10 ** 30)}
+        blob = raw_asar({"files": dict(good, **bad)})
+        files, skips = self.listed(blob)
+        self.assertEqual({f[0] for f in files}, set(good))
+        self.assertEqual({(p, r) for p, r, _ in skips}, {(n, "malformed") for n in bad})
+        for name in bad:
+            with self.subTest(name=name), self.assertRaises((ValueError, safety.Skip)):
+                asar.resolve(blob, name, safety.Budget())
+        for name in ("past", "offset-hex", "size-true", "none"):
+            with self.assertRaises(ValueError):
+                asar.resolve(blob, name, safety.Budget())
+
+    def test_names(self):
+        bad = ["..", ".", "", "a/b", "/a", "a\\b", "a\0b", "a\nb", "a\x1fb", "a\x7fb", "a\x85b", "a\u2028b", "a\u2029b",
+               "\ud800", "a\udfffb", "C:", "c:x"]
+        good = ["...", "a..b", "[...slug].js", "..a", "cc:x", "1:x", "é.js", " a", "a!", "CON"]
+        blob = raw_asar({"files": {n: entry() for n in good + bad}})
+        files, skips = self.listed(blob)
+        self.assertEqual({f[0] for f in files}, set(good))
+        self.assertEqual([(p, r) for p, r, _ in skips], [(".", "unsafe-path")] * len(bad))
+        for name in bad:
+            if "/" not in name:
+                with self.subTest(name=name), self.assertRaises(safety.Skip) as caught:
+                    asar.resolve(blob, name, safety.Budget())
+                self.assertEqual(caught.exception.reason, "unsafe-path")
+
+    def test_long_names_and_paths(self):
+        n255, n256 = "n" * 255, "m" * 256
+        blob = raw_asar({"files": {n255: entry(), n256: entry()}})
+        files, skips = self.listed(blob)
+        self.assertEqual(([f[0] for f in files], skips), ([n255], [(".", "limit", asar.TOO_LONG)]))
+        tree = {"files": {"f" * 4: entry(), "g" * 5: entry()}}
+        for letter in "abcd":
+            tree = {"files": {letter * 254: tree}}
+        files, skips = self.listed(raw_asar(tree))
+        self.assertEqual(([len(f[0]) for f in files], [s[1] for s in skips]), ([1024], ["limit"]))
+
+    def test_links_folders_and_depth(self):
+        blob = raw_asar({"files": {"l": {"link": "../x"}, "both": {"link": "x", "files": {"in": entry()}},
+                                   "bang!": {"files": {"in": entry()}}, "d": {"files": {"in": entry()}}}})
+        files, skips = self.listed(blob)
+        self.assertEqual([f[0] for f in files], ["d/in"])
+        self.assertEqual(skips, [("bang!", "unsupported", asar.BANG), ("both", "symlink", None), ("l", "symlink", None)])
+        tree = {"files": {"f": entry()}}
+        for _ in range(64):
+            tree = {"files": {"d": tree}}
+        files, skips = self.listed(raw_asar(tree))
+        self.assertEqual((files, [(s[1], s[2]) for s in skips]), ([], [("depth", safety.deeper_note(64))]))
+        files, skips = self.listed(raw_asar(tree["files"]["d"]))
+        self.assertEqual(([f[0].count("/") for f in files], skips), ([63], []))
+        with self.assertRaises(RecursionError):
+            asar.read_header(FA._asar_assemble(None, b"", raw=b'{"files":' + b"[" * 100000 + b"]" * 100000 + b"}"))
+
+    def test_the_entry_limit_and_the_order(self):
+        blob = raw_asar({"files": {"d": {"files": {f"f{i}": entry() for i in range(5)}}, "z": entry(), "y": 1}})
+        for limit, want, over in ((3, ["z"], True), (5, ["z", "d/f0", "d/f1"], True),
+                                  (8, ["z"] + [f"d/f{i}" for i in range(5)], False)):
+            files, skips = self.listed(blob, safety.Budget({"archiveEntries": limit}))
+            self.assertEqual([f[0] for f in files], want)
+            self.assertEqual([s for s in skips if s[1] == "limit"],
+                             [(".", "limit", asar.TOO_MANY.format(limit))] if over else [])
+
+    def test_the_time_is_checked_while_listing(self):
+        blob = raw_asar({"files": {f"f{i}": entry() for i in range(1024)}})
+        calls = []
+        real = safety.Budget.check_time
+        with mock.patch.object(safety.Budget, "check_time", lambda self: calls.append(1) or real(self)):
+            list(asar.iter_files(blob, safety.Budget()))
+        self.assertGreaterEqual(len(calls), 6)
+        late = safety.Budget(clock=iter([0] + [9999] * 9).__next__)
+        with self.assertRaises(safety.Stop):
+            next(asar.iter_files(blob, late))
+        with self.assertRaises(safety.Stop):
+            asar.resolve(blob, "f1", safety.Budget(clock=iter([0] + [9999] * 9).__next__))
+
+    def test_resolve(self):
+        blob, _ = FA.asar_bytes({"a/b.js": "bee", "c.js": "sea", "u.js": "you"}, {"u.js"}, {"l": "c.js"})
+        budget = safety.Budget()
+        self.assertEqual(asar.resolve(blob, "a/b.js", budget), b"bee")
+        self.assertEqual(asar.resolve(bytearray(blob), "c.js", budget), b"sea")
+        for name, reason in (("a/x.js", safety.MISSING), ("x/b.js", safety.MISSING), ("c.js/x", safety.MISSING),
+                             ("a", "unsupported"), ("l", "symlink"), ("l/x", "symlink"), ("u.js", "unsupported"),
+                             ("../c.js", "unsafe-path"), ("a//b.js", "unsafe-path")):
+            with self.subTest(name=name), self.assertRaises(safety.Skip) as caught:
+                asar.resolve(blob, name, budget)
+            self.assertEqual(caught.exception.reason, reason)
+        with self.assertRaises(safety.Skip) as caught:
+            asar.resolve(blob, "c.js", safety.Budget({"memberBytes": 2}))
+        self.assertEqual(caught.exception.reason, "too-large")
+
+    def test_resolve_reads_a_header_once_and_never_an_old_one(self):
+        one_, two = raw_asar({"files": {"a": entry()}}), raw_asar({"files": {"a": entry(4)}})
+        with mock.patch.object(asar.json, "loads", wraps=json.loads) as loads:
+            asar._LAST[:] = [None, None]
+            for _ in range(5):
+                self.assertEqual(asar.resolve(one_, "a", safety.Budget()), b"hello")
+            self.assertEqual(loads.call_count, 1)
+            self.assertEqual(asar.resolve(two, "a", safety.Budget()), b"hell")
+            self.assertEqual(asar.resolve(one_[:-5] + b"HELLO", "a", safety.Budget()), b"HELLO")
+        with self.assertRaises(ValueError):  # the same header over less data
+            asar.resolve(one_[:-1], "a", safety.Budget())
+
+
+# ------------------------------------------------------------------------------------------------ the lane
+
+FACTS = {
+    "desktop.exposed-api": {"api.closeTicket": {}, "api.listTickets": {}},
+    "desktop.protocol": {"snagdesk": {}},
+    "desktop.setting": {"contextIsolation": {"value": "false"}, "nodeIntegration": {"value": "true"},
+                        "webSecurity": {"value": "false"}},
+    "desktop.package": {"snagdesk-desktop@3.4.5": {"main": "main.js", "dependencies": ["electron-updater", "ws"]}},
+    "web.api-call": {"ANY /v1/tickets": {"host": "api.example.test"}},
+}
+IPC = [("app:ready", "main", "send"), ("tickets:close", "main", "on"), ("tickets:close", "preload", "send"),
+       ("tickets:list", "main", "handle"), ("tickets:list", "preload", "invoke")]
+
+
+class FixtureTest(Project):
+    def assertFacts(self, records, prefix):
+        for kind, want in FACTS.items():
+            self.assertEqual(data(records, kind), sorted(want.items()), kind)
+        self.assertEqual(sorted((r["key"], r["data"]["side"], r["data"]["style"]) for r in records
+                                if r["kind"] == "desktop.ipc"), IPC)
+        self.assertEqual(data(records, "desktop.process"), sorted(
+            (role + ":" + prefix + path, {}) for role, path in (
+                ("main", "main.js"), ("preload", "preload.js"), ("renderer", "renderer/index.html"),
+                ("renderer", "renderer/renderer.js"))))
+        self.assertEqual(sorted((r["key"], r["source"]["path"]) for r in records if r["kind"] == "desktop.updater"),
+                         [("autoUpdater", prefix + "main.js"), ("electron-updater", prefix + "main.js"),
+                          ("electron-updater", prefix + "package.json")])
+        self.assertEqual({r["kind"] for r in records} - set(FACTS),
+                         {"desktop.ipc", "desktop.process", "desktop.updater"})
+        for r in records:
+            self.assertIn(r["kind"], desktop.KINDS)
+            self.assertEqual((r["coverage"], r["limitations"], r["basis"], r["by"].split("@")[0]),
+                             ("complete", [], "observed", "tool:desktop"))
+
+    def test_an_archive_and_the_three_folder_layouts(self):
+        archive = FA.make_asar(self.tmp / "in/one/app.asar", FA.ELECTRON_FILES)
+        packed = self.tmp / "in/packed"
+        FA.make_asar(packed / "resources/app.asar", FA.ELECTRON_FILES)
+        for rel, text in FA.ELECTRON_FILES.items():
+            self.put("plain/resources/app/" + rel, text)
+        FA.make_asar(self.tmp / "in/bundle/Demo.app/Contents/Resources/app.asar", FA.ELECTRON_FILES)
+        for target, prefix in ((archive, ""), (packed, "resources/app.asar!/"),
+                               (self.tmp / "in/plain", "resources/app/"),
+                               (self.tmp / "in/bundle", "Demo.app/Contents/Resources/app.asar!/"),
+                               (self.tmp / "in/bundle/Demo.app", "Contents/Resources/app.asar!/")):
+            with self.subTest(prefix=prefix):
+                self.assertTrue(desktop.detect(target))
+                study, records = self.study(target)
+                self.assertFacts(records, prefix)
+                cov = study["coverage"]
+                self.assertEqual((cov["skipped"], cov["notes"], cov["missing"]), ({}, [], []))
+                members = 5 + (prefix != "resources/app/")  # and the archive
+                self.assertEqual((cov["filesSeen"], cov["filesScanned"]), (members, members))
+                states = evidence.freshness_all(self.root, study, records, target, RESOLVERS)
+                self.assertEqual(set(states.values()), {"fresh"})
+
+    def test_lines_excerpts_and_digests(self):
+        _, records = self.app(FA.ELECTRON_FILES)
+        want = {("desktop.ipc", "app:ready"): (8, 'webContents.send("app:ready"'),
+                ("desktop.protocol", "snagdesk"): (3, 'setAsDefaultProtocolClient("snagdesk"'),
+                ("desktop.setting", "webSecurity"): (6, "webSecurity: false"),
+                ("desktop.updater", "autoUpdater"): (12, "autoUpdater.setFeedURL("),
+                ("desktop.process", "preload:preload.js"): (5, 'preload "/preload.js" nodeIntegration: true'),
+                ("desktop.process", "main:main.js"): (None, "main.js"),
+                ("desktop.process", "renderer:renderer/renderer.js"): (1, '<script src="renderer.js'),
+                ("desktop.exposed-api", "api.listTickets"): (3, 'listTickets ipcRenderer.invoke("tickets:list"')}
+        for (kind, key), (line, excerpt) in want.items():
+            r = one(records, kind, key)
+            self.assertEqual((r["source"]["line"], r["source"]["excerpt"]), (line, excerpt))
+        for r in records:
+            text = FA.ELECTRON_FILES[r["source"]["path"]]
+            self.assertEqual(r["source"]["digest"], evidence.sha256_bytes(text.encode()))
+            self.assertIsNone(r["source"]["offset"])
+        self.assertEqual({r["source"]["path"] for r in records if r["kind"] == "desktop.process"},
+                         {"package.json", "main.js", "renderer/index.html"})
+
+    def test_unpacked_files(self):
+        path = FA.make_asar(self.tmp / "in/app/resources/app.asar", FA.ELECTRON_FILES,
+                            unpacked=["renderer/renderer.js", "preload.js"])
+        study, records = self.study(path)
+        cov = study["coverage"]
+        self.assertEqual((cov["skipped"], cov["notes"]), ({"unsupported": 2}, [desktop.UNPACKED]))
+        self.assertEqual((cov["filesSeen"], cov["filesScanned"]), (6, 4))
+        self.assertNotIn("desktop.exposed-api", {r["kind"] for r in records})
+        self.assertEqual(one(records, "desktop.process", "preload:preload.js")["limitations"], [])
+        study, records = self.study(self.tmp / "in/app")
+        cov = study["coverage"]
+        self.assertEqual((cov["skipped"], cov["notes"]), ({}, []))
+        beside = "resources/app.asar.unpacked/"
+        self.assertEqual(one(records, "desktop.exposed-api", "api.listTickets")["source"]["path"], beside + "preload.js")
+        one(records, "desktop.process", f"preload:{beside}preload.js")
+        self.assertEqual({r["data"]["side"] for r in records if r["source"]["path"] == beside + "preload.js"
+                          and r["kind"] == "desktop.ipc"}, {"preload"})
+        self.assertEqual(one(records, "web.api-call")["source"]["path"], beside + "renderer/renderer.js")
+        (self.tmp / "in/app" / beside / "preload.js").unlink()
+        states = evidence.freshness_all(self.root, study, records, self.tmp / "in/app", RESOLVERS)
+        gone = {r["id"] for r in records if r["source"]["path"] == beside + "preload.js"}
+        self.assertEqual({i for i, s in states.items() if s == "missing"}, gone)
+        study, _ = self.study(self.tmp / "in/app")
+        self.assertEqual((study["coverage"]["skipped"], study["coverage"]["notes"]), ({"error": 1}, [desktop.NOT_THERE]))
+
+    def test_an_unpacked_folder_that_is_a_link(self):
+        path = self.tmp / "in/esc/resources/app.asar"
+        try:
+            FA.make_asar_hostile(path, "unpacked-escape")
+        except FA.SymlinkUnavailable as e:
+            self.skipTest(str(e))
+        (self.tmp / "in/esc/resources/app.asar.outside/leak.js").write_text('ipcMain.on("leak")', encoding="utf-8")
+        study, records = self.study(self.tmp / "in/esc")
+        self.assertEqual(records, [])
+        self.assertEqual(study["coverage"]["skipped"], {"error": 1, "symlink": 1})
+
+    def test_the_archive_and_the_folder_beside_it_both_hold_a_file(self):
+        self.put("two/resources/app.asar", raw_asar(
+            {"files": {"x.js": entry(18), "d": {"files": {"z.js": entry(1, "17")}}}}, b'ipcMain.on("in");  '))
+        self.put("two/resources/app.asar.unpacked/x.js", 'ipcMain.on("beside")')
+        self.put("two/resources/app.asar.unpacked/d/z.js", window("preload: 'q.js'"))
+        self.put("two/resources/app.asar.unpacked/p.html", "<script>ipcMain.on('page')</script>")
+        self.put("two/resources/app/y.js", 'ipcMain.on("folder")')
+        _, records = self.study(self.tmp / "in/two")
+        self.assertEqual(keys(records, "desktop.process")[0], "preload:resources/app.asar!/d/q.js")
+        self.assertEqual({r["key"]: r["source"]["path"] for r in records if r["kind"] == "desktop.ipc"},
+                         {"in": "resources/app.asar!/x.js", "beside": "resources/app.asar.unpacked/x.js",
+                          "page": "resources/app.asar.unpacked/p.html", "folder": "resources/app/y.js"})
+
+    def test_an_archive_that_cannot_be_read_leaves_what_lies_beside_it(self):
+        self.put("bad/resources/app.asar", b"junk" * 9)
+        self.put("bad/resources/app.asar.unpacked/x.js", 'ipcMain.on("beside")')
+        study, records = self.study(self.tmp / "in/bad")
+        self.assertEqual(keys(records, "desktop.ipc"), ["beside"])
+        self.assertEqual((study["coverage"]["skipped"], study["coverage"]["missing"]), ({"malformed": 1}, []))
+        self.put("alone/resources/app.asar.unpacked/x.js", 'ipcMain.on("beside")')
+        study, records = self.study(self.put("alone/resources/app/package.json", package()).parents[2])
+        self.assertEqual(keys(records, "desktop.ipc"), ["beside"])
+
+    def test_every_hostile_archive(self):
+        want = {"traversal": "unsafe-path", "separator": "unsafe-path", "slash": "unsafe-path", "nul-name": "unsafe-path",
+                "offset-oob": "malformed", "size-oob": "malformed", "json-too-long": "malformed",
+                "offset-negative": "malformed", "offset-hex": "malformed", "too-deep": "depth", "link-outside": "symlink",
+                "bad-json": "malformed"}
+        for kind, reason in want.items():
+            with self.subTest(kind=kind):
+                study, records = self.study(FA.make_asar_hostile(self.tmp / "in" / kind / "app.asar", kind))
+                self.assertEqual((records, study["coverage"]["skipped"]), ([], {reason: 1}))
+        for name, blob, reason in (("empty", b"", "malformed"), ("binary", bytes(range(256)) * 9, "malformed"),
+                                   ("deep", FA._asar_assemble(None, b"", raw=b"[" * 100000), "depth")):
+            with self.subTest(name=name):
+                study, records = self.study(self.put(name + ".asar", blob))
+                cov = study["coverage"]
+                self.assertEqual((records, cov["skipped"], cov["missing"]), ([], {reason: 1}, []))
+                self.assertEqual(cov["notes"], [desktop.WHY[reason]])
+
+    def test_an_archive_cut_at_every_place(self):
+        blob = FA.asar_bytes(FA.ELECTRON_FILES)[0]
+        start = asar.read_header(blob)[1]
+        for n in list(range(0, start, 97)) + [start - 1]:
+            cov, records, _ = run_lane(self.put("cut.asar", blob[:n]))
+            self.assertEqual((records, cov["skipped"]), ([], {"malformed": 1}), n)
+        cov, records, _ = run_lane(self.put("cut.asar", blob[:-10]))
+        self.assertEqual(cov["skipped"], {"malformed": 1})
+        self.assertIn("desktop.package", {r["kind"] for r in records})
+
+    def test_a_large_archive(self):
+        path = FA.make_asar(self.tmp / "in/app.asar", {"package.json": package()})
+        size = path.stat().st_size
+        cov, records, _ = run_lane(path, {"totalBytes": size})
+        self.assertEqual((cov["skipped"], len(records)), ({}, 1))
+        cov, records, _ = run_lane(path, {"totalBytes": size - 1})
+        self.assertEqual(records, [])
+        self.assertTrue(cov["skipped"] == {"too-large": 1} or cov["stoppedBy"] == "byte-limit")
+
+    def test_the_folders_that_are_no_app(self):
+        self.put("deep/a/b/c/resources/app.asar", b"")
+        self.put("deep/readme.txt", b"")
+        self.assertFalse(desktop.detect(self.tmp / "in/deep"))
+        cov, records, _ = run_lane(self.tmp / "in/deep")
+        self.assertEqual((records, cov["missing"]), ([], ["resources/app.asar or resources/app/"]))
+        self.assertEqual(cov["notes"], [desktop.DEEPER.format(1)])
+        self.put("own/resources/app.asar.unpacked/x.js", b"")
+        self.put("own/resources/other/app/x.js", b"")
+        self.assertFalse(desktop.detect(self.tmp / "in/own"))
+        self.put("file/resources/app", b"")  # a file named app, a folder named app.asar
+        self.put("file/resources/app.asar/x", b"")
+        self.assertFalse(desktop.detect(self.tmp / "in/file"))
+        self.assertTrue(desktop.detect(self.put("X.ASAR", b"")))
+        self.assertFalse(desktop.detect(self.put("x.asar.txt", b"")))
+        self.put("inner/a/Contents/resources/app/x", b"")
+        self.assertTrue(desktop.detect(self.tmp / "in/inner"))
+        self.assertTrue(desktop.detect(self.tmp / "in/inner/a"))
+        self.assertFalse(desktop.detect(self.tmp / "in"))
+        self.assertFalse(desktop.detect(self.tmp / "in/none"))
+        with mock.patch.object(Path, "iterdir", side_effect=PermissionError):
+            self.assertFalse(desktop.detect(self.tmp / "in/inner"))
+
+    def test_detect_follows_no_link(self):
+        real = self.put("real/x/resources/app/package.json", package()).parents[3]
+        for rel, target in (("l1/x", real / "x"), ("l2/resources", real / "x/resources")):
+            link = self.tmp / "in" / rel
+            link.parent.mkdir(parents=True)
+            if not FA._link(link, target, True):
+                self.skipTest("no links here")
+            self.assertFalse(desktop.detect(link.parent))
+        self.assertTrue(desktop.detect(real))
+
+    def test_places_at_each_depth_in_any_letter_case(self):
+        for i, base in enumerate(("RESOURCES/APP/", "x/Resources/App/", "x/y/resources/app/")):
+            self.put(f"case{i}/{base}m.js", 'ipcMain.on("x")')
+            _, records, _ = run_lane(self.tmp / f"in/case{i}")
+            self.assertEqual([r["source"]["path"] for r in records], [base + "m.js"])
+        FA.make_asar(self.tmp / "in/up/Resources/App.asar", {"m.js": 'ipcMain.on("x")', "u.js": 'ipcMain.on("u")'},
+                     unpacked=["u.js"])
+        cov, records, _ = run_lane(self.tmp / "in/up")
+        self.assertEqual((keys(records, "desktop.ipc"), cov["skipped"]), (["u", "x"], {}))
+
+    def test_the_file_limit_studies_what_was_listed(self):
+        for i in range(9):
+            self.put(f"many/resources/app/m{i}.js", f'ipcMain.on("c{i}")')
+        self.assertEqual(run_lane(self.tmp / "in/many")[0]["missing"], ["resources/app/package.json"])
+        cov, records, _ = run_lane(self.tmp / "in/many", {"files": 4})
+        self.assertEqual((keys(records, "desktop.ipc"), cov["stoppedBy"]), (["c0", "c1", "c2", "c3"], "file-limit"))
+        self.assertEqual(cov["missing"], [])  # not all was listed: nothing is said to be missing
+        for i in range(3):
+            self.put(f"later/a{i}", "")
+        self.assertEqual(run_lane(self.tmp / "in/later", {"files": 2})[0]["missing"], [])
+        self.assertEqual(len(run_lane(self.tmp / "in/later")[0]["missing"]), 1)
+        blob = FA.asar_bytes({f"m{i}.js": f'ipcMain.on("c{i}")' for i in range(9)})[0]
+        cov, records, _ = run_lane(self.put("many.asar", blob), {"files": 4})
+        self.assertEqual((keys(records, "desktop.ipc"), cov["stoppedBy"]), (["c0", "c1", "c2"], "file-limit"))
+        blob = FA.asar_bytes({f"m{i}.txt": "" for i in range(9)}, {f"m{i}.txt" for i in range(9)})[0]
+        cov, _, budget = run_lane(self.put("side.asar", blob), {"files": 4})
+        self.assertEqual((budget.files_seen, cov["stoppedBy"]), (4, "file-limit"))
+
+    def test_fresh_stale_missing_and_damaged(self):
+        def build(files):
+            FA.make_asar(self.tmp / "in/s/resources/app.asar", files)
+        build(FA.ELECTRON_FILES)
+        target = self.tmp / "in/s"
+        study, records = self.study(target)
+
+        def states():
+            out = {}
+            for r in records:
+                out.setdefault(r["source"]["path"].split("!/")[1], set()).add(
+                    evidence.freshness_all(self.root, study, records, target, RESOLVERS)[r["id"]])
+            return out
+        names = {r["source"]["path"].split("!/")[1] for r in records}
+        self.assertEqual(states(), {n: {"fresh"} for n in names})
+        files = dict(FA.ELECTRON_FILES, **{"main.js": "changed", "added.js": "x"})
+        del files["preload.js"]
+        build(files)
+        self.assertEqual(states(), dict({n: {"fresh"} for n in names}, **{"main.js": {"stale"},
+                                                                          "preload.js": {"missing"}}))
+        (target / "resources/app.asar").write_bytes(b"damaged archive, not an asar")
+        self.assertEqual(states(), {n: {"stale"} for n in names})
+
+
+class PackageTest(Project):
+    def pack(self, doc, **files):
+        text = doc if isinstance(doc, (str, bytes)) else json.dumps(doc)
+        return self.app(dict({"package.json": text}, **files))
+
+    def test_the_record_of_odd_documents(self):
+        cases = [({"name": "a"}, "a", {"main": None, "dependencies": []}, [desktop.NO_VERSION]),
+                 ({"name": "a", "version": "2", "main": "x.js", "dependencies": {"z": 1, "@s/b": "1"}}, "a@2",
+                  {"main": "x.js", "dependencies": ["@s/b", "z"]}, []),
+                 ({"name": "a", "version": 2, "main": 3, "dependencies": ["x"]}, "a",
+                  {"main": None, "dependencies": []}, [desktop.NO_VERSION])]
+        for doc, key, want, limits in cases:
+            _, records = self.pack(doc)
+            r = one(records, "desktop.package")
+            self.assertEqual((r["key"], r["data"], r["limitations"], r["coverage"]), (key, want, limits, "complete"))
+        for doc in ({}, {"name": ""}, {"name": 1}, {"name": " "}, {"name": "x" * 201}, {"name": "a\nb"},
+                    {"name": "/opt/x"}, {"name": "a.b" + "@" + "mail.example.test"}):
+            cov, records = self.pack(doc)
+            self.assertEqual(records, [], doc)
+            self.assertTrue(any("no usable name" in n for n in cov["notes"]))
+        self.assertEqual(keys(self.pack({"name": "x" * 200})[1], "desktop.package"), ["x" * 200])
+
+    def test_documents_that_are_none(self):
+        for text, reason in (("", "malformed"), ("[]", "malformed"), ("{", "malformed"), (b"\x00\x01", "binary"),
+                             ("[" * 100000, "depth"), ("9" * 5000, "malformed"), (b"\xff" * 9, "malformed")):
+            cov, records = self.pack(text, **{"m.js": 'ipcMain.on("x")'})
+            self.assertEqual((cov["skipped"], keys(records, "desktop.ipc")), ({reason: 1}, ["x"]))
+            self.assertIn(desktop.WHY[reason], cov["notes"])
+        cov, records = self.app({"m.js": 'ipcMain.on("x")', "sub/package.json": package()})
+        self.assertEqual((cov["missing"], [r["kind"] for r in records]), (["package.json"], ["desktop.ipc"]))
+        self.put("p/resources/app/m.js", "")
+        self.assertEqual(run_lane(self.tmp / "in/p")[0]["missing"], ["resources/app/package.json"])
+        _, records = self.pack('{"name":"a","n":' + "9" * 5000 + ',"f":' + "1" * 5000 + ".5}")
+        self.assertEqual(keys(records, "desktop.package"), ["a"])
+
+    def test_replaced_bytes_make_it_partial(self):
+        doc = json.dumps({"name": "a", "version": "1", "x": "?", "main": "m.js"}).encode()
+        _, records = self.pack(doc.replace(b"?", b"\xff"), **{"m.js": ""})
+        for r in records:
+            self.assertEqual((r["coverage"], r["limitations"][0]), ("partial", UTF8))
+        self.assertEqual(len(records), 2)
+
+    def test_many_dependencies_are_cut(self):
+        names = [f"package-{i:04d}" for i in range(600)]
+        cov, records = self.pack({"name": "a", "version": "1", "dependencies": dict.fromkeys(names, "1")})
+        r = one(records, "desktop.package")
+        kept = r["data"]["dependencies"]
+        self.assertEqual(kept, names[:len(kept)])
+        self.assertEqual(len(kept), 3000 // 15)
+        self.assertEqual((r["coverage"], r["limitations"]), ("partial", ["400 more dependency names not kept"]))
+        self.assertIn(desktop.LEFT["names"].format(400), cov["notes"])
+
+    def test_main(self):
+        cases = [("main.js", "main.js", True), ("./dist/main.js", "dist/main.js", True), ("dist/main", "dist/main.js", True),
+                 ("lib", "lib/index.js", True), ("a/../main.js", "main.js", True), ("esm", "esm.mjs", True),
+                 ("com", "com.cjs", True), ("gone.js", "gone.js", False), (".", None, None), ("../x.js", None, None),
+                 ("/abs/x.js", None, None), ("C:/x/main.js", None, None), ("..\\x.js", None, None),
+                 ("file:///x.js", None, None)]
+        files = dict.fromkeys(("main.js", "dist/main.js", "lib/index.js", "esm.mjs", "com.cjs"), "")
+        for main, path, there in cases:
+            with self.subTest(main=main):
+                cov, records = self.pack({"name": "a", "version": "1", "main": main}, **files)
+                self.assertEqual(keys(records, "desktop.process"), [f"main:{path}"] if path else [])
+                if path:
+                    r = one(records, "desktop.process")
+                    self.assertEqual((r["limitations"], r["claim"]),
+                                     ([] if there else [desktop.NOT_IN_APP], f"The main process runs {path}."))
+                else:
+                    self.assertTrue(cov["notes"])
+
+    def test_the_updater_dependency(self):
+        _, records = self.pack({"name": "a", "dependencies": {"electron-updater": "1"}})
+        r = one(records, "desktop.updater")
+        self.assertEqual((r["key"], r["source"]["path"], r["source"]["excerpt"]),
+                         ("electron-updater", "package.json", "electron-updater"))
+        _, records = self.pack({"name": "a", "dependencies": {"electron-updater-x": "1"},
+                                "devDependencies": {"electron-updater": "1"}})
+        self.assertEqual(keys(records, "desktop.updater"), [])
+
+
+class ScriptTest(Project):
+    def test_ipc(self):
+        text = ("ipcMain.handle('a', f); ipcMain?.on( `b` ,f); ipcRenderer\n.invoke(\"c\"); ipcRenderer.send('d');\n"
+                "w.webContents.send('e'); win.webContents?.send('f')\n"
+                "ipcMain.send('no1'); ipcRenderer.handle('no2'); ipcRenderer.on('no3'); webContents.on('no4');\n"
+                "myipcMain.on('no5'); $ipcMain.on('no6'); ipcMain.on(no7); ipcMain.on(''); ipcMain.once('no8')\n"
+                "x.ipcMain.on('g'); ipcMain.on('two words'); ipcMain.on('user:${id}');")
+        cov, records = self.js(text)
+        self.assertEqual(sorted((r["key"], r["data"]["side"], r["data"]["style"]) for r in records
+                                if r["kind"] == "desktop.ipc"),
+                         [("a", "main", "handle"), ("b", "main", "on"), ("c", "renderer", "invoke"),
+                          ("d", "renderer", "send"), ("e", "main", "send"), ("f", "main", "send"), ("g", "main", "on"),
+                          ("two words", "main", "on")])
+        self.assertEqual(cov["notes"], [desktop.LEFT["built"].format(1)])
+        r = one(records, "desktop.ipc", "c")
+        self.assertEqual((r["source"]["line"], r["claim"]), (1, "The renderer side uses the channel c (invoke)."))
+
+    def test_names_built_by_code(self):
+        cov, records = self.js("ipcMain.on('user:' + id); ipcMain.on('a' /* x */ + b); ipcMain.on(`job:${a.id}`);\n"
+                               "ipcMain.on(`x:${f(1)}`); ipcMain.on(`y:${a}:${b}`); ipcMain.on(`z:${`q`}`);\n"
+                               "ipcMain.on('<b>'); ipcMain.on('" + "n" * 201 + "'); ipcMain.on('" + "n" * 200 + "')")
+        self.assertEqual(keys(records, "desktop.ipc"), ["job:{id}", "n" * 200, "x:{param}", "y:{a}:{b}"])
+        self.assertIn(desktop.LEFT["built"].format(5), cov["notes"])
+        self.assertNotIn("f(1)", self.stored())
+        self.assertIn("job:${a.id}", one(records, "desktop.ipc", "job:{id}")["source"]["excerpt"])
+
+    def test_exposed_api(self):
+        cases = {
+            "{ a: 1, 'b-c': 2, \"d\": 3, e, f() {}, async g() {}, get h() { return 1 }, *i() {}, async *j() {}, }":
+                (["a", "b-c", "d", "e", "f", "g", "h", "i", "j"], []),
+            "{ async: 1, get: 2, set: x => x, async() {}, 5: 1, $x: 1, _y: 1, é: 1 }":
+                (["async", "get", "set", "5", "$x", "_y", "é"], []),
+            "{ a: { inner: 1, b: [ { c: 1 } ] }, z: (x, y) => ({ q: 1 }) }": (["a", "z"], []),
+            "{ a: '}', b: \"\\\"},x:\", c: `},${ { k: `}` } },d:`, e: /[}/]\\/},x/g, f: 4 / 2 / 1, g: 1 }":
+                (["a", "b", "c", "e", "f", "g"], []),
+            "{ // no: 1,\n a: 1, /* b: 2, */ c /* } */ : 3 // }\n }": (["a", "c"], []),
+            "{ ...rest, [name]: 1, a: 1, 'x\\y': 2, '': 3 }": (["a"], [desktop.LEFT["built"].format(4)]),
+            "{ get [x]() {}, a: 1 }": (["a"], [desktop.LEFT["built"].format(1)]),
+            "{ r: () => { return /},/ }, a: 1 }": (["r", "a"], []),
+            "{ }": ([], []),
+        }
+        for text, (names, notes) in cases.items():
+            with self.subTest(text=text):
+                cov, records = self.js(f"contextBridge.exposeInMainWorld('w', {text});")
+                self.assertEqual(keys(records, "desktop.exposed-api"), sorted("w." + n for n in names))
+                self.assertEqual(cov["notes"], notes)
+                self.assertEqual({r["coverage"] for r in records}, {"complete"})
+
+    def test_an_object_that_is_not_one_or_has_no_end(self):
+        for text in ("api", "makeApi({a: 1})", "", "Object.freeze({a: 1})"):
+            cov, records = self.js(f"contextBridge.exposeInMainWorld('w', {text});")
+            self.assertEqual((keys(records, "desktop.exposed-api"), cov["notes"]),
+                             ([], [desktop.LEFT["object"].format(1)]))
+        for text in ("{ a: 1, b: 2", "{ a: 1, b: (2 }, c: 3 }", "{ a: 1, b: `", "{ a: 1, b: 2 ]"):
+            cov, records = self.js(f"contextBridge.exposeInMainWorld('w', {text}")
+            self.assertEqual(keys(records, "desktop.exposed-api"), ["w.a", "w.b"])
+            for r in records:
+                if r["kind"] == "desktop.exposed-api":
+                    self.assertEqual((r["coverage"], r["limitations"]), ("partial", [desktop.CUT_OBJECT]))
+            self.assertIn(desktop.LEFT["cut"].format(1), cov["notes"])
+        with mock.patch.object(desktop, "OBJECT_MAX", 12):
+            cov, records = self.js("contextBridge.exposeInMainWorld('w', { a: 1, b: 2, c: 3 })")
+        self.assertEqual(one(records, "desktop.exposed-api", "w.a")["coverage"], "partial")
+        self.assertNotIn("w.c", keys(records, "desktop.exposed-api"))
+
+    def test_what_stands_inside_an_exposed_object_is_no_second_one(self):
+        _, records = self.js("contextBridge.exposeInMainWorld('w', { a: \"contextBridge.exposeInMainWorld('v', {b: 1})\" });"
+                             "contextBridge.exposeInMainWorld('u', { c: 1 }); xcontextBridge.exposeInMainWorld('t', {d: 1})")
+        self.assertEqual(keys(records, "desktop.exposed-api"), ["u.c", "w.a"])
+
+    def test_settings(self):
+        text = ("a({nodeIntegration: true, contextIsolation:!1, 'sandbox': false, \"webSecurity\" : !1,\n"
+                "allowRunningInsecureContent: true})")
+        _, records = self.js(text)
+        self.assertEqual(data(records, "desktop.setting"),
+                         [("allowRunningInsecureContent", {"value": "true"}), ("contextIsolation", {"value": "!1"}),
+                          ("nodeIntegration", {"value": "true"}), ("sandbox", {"value": "false"}),
+                          ("webSecurity", {"value": "!1"})])
+        self.assertEqual(one(records, "desktop.setting", "contextIsolation")["claim"],
+                         "A window sets contextIsolation to !1.")
+        _, records = self.js("a({nodeIntegration: false, contextIsolation: true, sandbox: !0, webSecurity: true,"
+                             "allowRunningInsecureContent: !1}); b({nodeIntegration: true && x, sandbox: falsey,"
+                             "xsandbox: false, webSecurity: false || y})")
+        self.assertEqual(keys(records, "desktop.setting"), [])
+        self.assertEqual(keys(self.js("sandbox: false")[1], "desktop.setting"), ["sandbox"])
+        self.assertEqual(keys(self.js("sandbox: false // why\n}")[1], "desktop.setting"), ["sandbox"])
+
+    def test_two_values_on_one_line_are_two_records(self):
+        text = "\ufeffé; a({nodeIntegration: true}); b({nodeIntegration: !0})\nc({nodeIntegration: true})"
+        _, records = self.js(text)
+        got = sorted((r["data"]["value"], r["source"]["line"], r["source"]["offset"]) for r in records
+                     if r["kind"] == "desktop.setting")
+        self.assertEqual(got, [("!0", 1, text.encode().index(b"nodeIntegration: !0")), ("true", 1, None)])
+        cov, records = self.js(text.encode() + b"\xff")
+        self.assertEqual(data(records, "desktop.setting"), [("nodeIntegration", {"value": "true"})])
+        self.assertIn(desktop.LEFT["place"].format(1), cov["notes"])
+        self.assertEqual({r["coverage"] for r in records if r["source"]["path"] == "m.js"}, {"partial"})
+
+    def test_protocols(self):
+        text = ("app.setAsDefaultProtocolClient('one'); app.setAsDefaultProtocolClient(name);\n"
+                "protocol.registerSchemesAsPrivileged([{ scheme: 'two', privileges: { a: [1] } }, { 'scheme': \"th+3\" },"
+                " { scheme: x }]); other({ scheme: 'not-this' }); app.setAsDefaultProtocolClient('9x');\n"
+                "app.setAsDefaultProtocolClient('" + "s" * 64 + "'); app.setAsDefaultProtocolClient('" + "s" * 65 + "');"
+                "xregisterSchemesAsPrivileged([{ scheme: 'no' }]); app.setAsDefaultProtocolClient('a b');"
+                "app.setAsDefaultProtocolClient('')")
+        cov, records = self.js(text)
+        self.assertEqual(keys(records, "desktop.protocol"), ["one", "s" * 64, "th+3", "two"])
+        self.assertEqual(cov["notes"], [desktop.LEFT["built"].format(3)])
+        self.assertEqual(one(records, "desktop.protocol", "th+3")["source"]["line"], 2)
+        _, records = self.js("registerSchemesAsPrivileged([{ scheme: 'a' }, { scheme: 'b' }]);"
+                             "registerSchemesAsPrivileged([{ scheme: 'c' }]); contextBridge.exposeInMainWorld('w', { x: 1 })")
+        self.assertEqual(keys(records, "desktop.protocol"), ["a", "b", "c"])
+        cov, records = self.js("protocol.registerSchemesAsPrivileged([{ scheme: 'two' }")
+        self.assertEqual((keys(records, "desktop.protocol"), cov["notes"]), (["two"], [desktop.LEFT["cut"].format(1)]))
+
+    def test_updaters(self):
+        for text in ("import { autoUpdater } from 'electron-updater'", "require(\"electron-updater\")",
+                     "import('electron-updater')", "import 'electron-updater'", "from 'electron-updater/out/x'"):
+            self.assertEqual(keys(self.js(text)[1], "desktop.updater"), ["electron-updater"], text)
+        for text in ("'electron-updater'", "myrequire('electron-updater')", "from 'electron-updater-x'",
+                     "xautoUpdater.setFeedURL(1)", "autoUpdater.feed()"):
+            self.assertEqual(keys(self.js(text)[1], "desktop.updater"), [], text)
+        self.assertEqual(keys(self.js("autoUpdater .setFeedURL ({})")[1], "desktop.updater"), ["autoUpdater"])
+
+    def test_preload_scripts(self):
+        files = {"src/pre.js": "", "pre.js": "", "dist/pre.js": "", "a/index.js": ""}
+        cases = [("path.join(__dirname, 'pre.js')", ["src/pre.js"]), ("'pre.js'", ["src/pre.js"]),
+                 ("path.join(__dirname, '..', 'dist', 'pre.js')", ["dist/pre.js"]),
+                 ("`${__dirname}/../pre.js`", ["pre.js"]), ("__dirname + '/pre.js'", ["src/pre.js"]),
+                 ("join(app.getAppPath(), 'dist/pre.js')", ["dist/pre.js"]),
+                 ("dev ? 'dist/pre.js' : path.join(__dirname, 'pre.js')", ["dist/pre.js", "src/pre.js"]),
+                 ("path.join(__dirname, 'gone.js')", ["src/gone.js"]), ("require('path').join(__dirname, 'pre.js')",
+                                                                       ["src/pre.js"]),
+                 ("path.join(__dirname, '../a')", ["a/index.js"]),
+                 ("PRELOAD_ENTRY", []), ("path.join(x, `${y}.js`)", None), ("'../../x.js'", None),
+                 ("'/opt/x/pre.js'", None), ("'C:/x/pre.js'", None), ("dev ? 'q.js' : 'r.js'", None), ("'..'", None),
+                 ("dev || 'pre.js'", ["src/pre.js"]), (f"'{EMAIL}/p.js'", None), ("'a\tb.js'", None)]
+        for value, want in cases:
+            with self.subTest(value=value):
+                cov, records = self.app(dict(files, **{"package.json": package(),
+                                                       "src/m.js": window(f"preload: {value}, x: 1")}))
+                self.assertEqual(keys(records, "desktop.process"), ["preload:" + w for w in want or ()])
+                self.assertEqual(bool(cov["notes"]), want is None)
+                for r in records:
+                    if r["kind"] == "desktop.process":
+                        self.assertEqual((r["source"]["path"], r["limitations"]),
+                                         ("src/m.js", [desktop.NOT_IN_APP] if "gone" in value else []))
+        _, records = self.js("other({ preload: 'pre.js' }); xwebPreferences: { preload: 'pre.js' }", **files)
+        self.assertEqual(keys(records, "desktop.process"), [])
+        cov, records = self.js("webPreferences: { preload: 'pre.js', y: (", **files)
+        self.assertEqual((keys(records, "desktop.process"), cov["notes"]),
+                         (["preload:pre.js"], [desktop.LEFT["cut"].format(1)]))
+
+    def test_a_choice_shows_the_literal_that_was_used(self):
+        _, records = self.js(window("preload: dev ? 'other-canary' : 'p.js'"), **{"p.js": ""})
+        self.assertEqual(one(records, "desktop.process")["source"]["excerpt"], "preload 'p.js'")
+
+    def test_the_side_of_ipc_renderer(self):
+        send = "ipcRenderer.send('x')"
+        files = {"package.json": package(), "a-pre.js": send, "b.js": send, "node_modules/p/z.js": send,
+                 "c.js": send + ";contextBridge.exposeInMainWorld('w', api)",
+                 "z.js": window("preload: 'a-pre.js'") + window("preload: 'node_modules/p/z.js'")}
+        _, records = self.app(files)
+        self.assertEqual({r["source"]["path"]: r["data"]["side"] for r in records if r["kind"] == "desktop.ipc"},
+                         {"a-pre.js": "preload", "b.js": "renderer", "c.js": "preload", "node_modules/p/z.js": "preload"})
+        files = {"package.json": package(), "a.js": send, "b.js": send + ";" + window("preload: 'a.js'"),
+                 "p.html": "<script>" + window("preload: 'q.js'") + "</script>", "k.js": send, "q.js": send}
+        _, records = self.app(files)
+        self.assertEqual({r["source"]["path"]: r["data"]["side"] for r in records if r["kind"] == "desktop.ipc"},
+                         {"a.js": "preload", "b.js": "renderer", "k.js": "renderer", "q.js": "preload"})
+
+    def test_a_waiting_file_counts_what_it_leaves_out_once(self):
+        cov, _ = self.js("ipcRenderer.send('x');" + window("preload: '/abs/x.js'"))
+        self.assertEqual(cov["notes"], [desktop.LEFT["local"].format(1)])
+
+    def test_the_first_place_of_a_fact(self):
+        _, records = self.js("\n\nipcMain.on('x');\nipcMain.on('x');ipcMain.handle('x')")
+        self.assertEqual(sorted((r["data"]["style"], r["source"]["line"]) for r in records if r["kind"] == "desktop.ipc"),
+                         [("handle", 4), ("on", 3)])
+
+    def test_scripts_go_through_jsscan(self):
+        _, records = self.js('fetch("/api/x"); t("a.b.c")', **{"b.mjs": 'fetch("/api/y")', "c.CJS": 'fetch("/api/z")',
+                                                               "d.ts": 'fetch("/api/no")'})
+        self.assertEqual(keys(records, "web.api-call"), ["ANY /api/x", "ANY /api/y", "ANY /api/z"])
+
+    def test_which_files_are_read(self):
+        cov, records = self.app({"package.json": package(), "a.js": b"\x00", "b.js": b"x" * (FIVE_MIB + 1),
+                                 "c.json": 'ipcMain.on("no")', "d.node": b"\x00", "e.js": b'ipcMain.on("y")\xff'})
+        self.assertEqual((cov["skipped"], cov["filesSeen"], cov["filesScanned"]), ({"binary": 1, "too-large": 1}, 7, 4))
+        self.assertEqual(sorted(cov["notes"]), sorted([desktop.WHY["binary"], desktop.WHY["too-large"]]))
+        r = one(records, "desktop.ipc", "y")
+        self.assertEqual((r["coverage"], r["limitations"]), ("partial", [UTF8]))
+
+    def test_own_files_come_before_dependencies(self):
+        files = {f"node_modules/a/{i}.js": f'ipcMain.on("d{i}")' for i in range(5)}
+        files.update({"z/node_modules/b.js": 'ipcMain.on("e")', "zz.js": 'ipcMain.on("own")', "package.json": package()})
+        _, records, _ = run_lane(FA.make_asar(self.tmp / "in/a.asar", files), {"files": 3})
+        self.assertEqual(keys(records, "desktop.ipc"), ["own"])
+
+    def test_package_json_that_is_named_but_not_read_is_not_missing(self):
+        for files, limits in (({"package.json": entry(99)}, None), ({"package.json": {"link": "x"}}, None),
+                              ({"package.json": {"size": 1, "unpacked": True}}, None),
+                              ({"a.js": entry(), "b.js": entry(), "package.json": entry()}, {"archiveEntries": 2})):
+            cov, _, _ = run_lane(self.put("n.asar", raw_asar({"files": files})), limits)
+            self.assertEqual((cov["missing"], cov["filesSkipped"]), ([], 1))
+
+    def test_a_waiting_file_of_a_folder(self):
+        self.put("w/resources/app/a.js", "ipcRenderer.send('x')")
+        self.put("w/resources/app/b.js", window("preload: 'a.js'"))
+        cov, records, _ = run_lane(self.tmp / "in/w")
+        self.assertEqual((one(records, "desktop.ipc")["data"]["side"], cov["filesScanned"]), ("preload", 2))
+
+    def test_members_that_share_bytes(self):
+        body = b'ipcMain.on("x");' + b" " * 100000
+        tree = {"files": {f"f{i}.js": entry(len(body)) for i in range(50)}}
+        cov, records, budget = run_lane(self.put("share.asar", raw_asar(tree, body)))
+        self.assertEqual(len(records) + cov["skipped"]["limit"], 50)
+        self.assertLessEqual(len(records), 5)
+        self.assertIn(desktop.SHARED, cov["notes"])
+        big = {"files": {"a.js": entry(3), "b.js": entry(FIVE_MIB + 9)}}
+        cov, _, _ = run_lane(self.put("big.asar", raw_asar(big, b"x" * (FIVE_MIB + 9))))
+        self.assertEqual(cov["skipped"], {"too-large": 1})
+
+
+class PageTest(Project):
+    def page(self, html, **files):
+        return self.app(dict({"package.json": package(), "ui/p.html": html}, **files))
+
+    def test_the_scripts_a_page_loads(self):
+        files = {"ui/a.js": "", "root.js": "", "ui/b/c.js": ""}
+        cases = [('src="a.js"', "ui/a.js", True), ("src='./a.js?v=1#x'", "ui/a.js", True), ("src=b/c.js", "ui/b/c.js", True),
+                 ('src="../root.js"', "root.js", True), ('src="/root.js"', "root.js", True), ('defer src="g.js"', "ui/g.js",
+                                                                                              False),
+                 ('src="https://cdn.example.test/x.js"', None, None), ('src="//cdn.example.test/x.js"', None, None),
+                 ('src=""', None, None), ('src="app://x/y.js"', None, None), ('data-src="a.js"', None, None),
+                 ('src="../../x.js"', None, "note"), (f'src="{EMAIL}/x.js"', None, "note"),
+                  ('src="file:///x/a.js"', None, "note"), ('src="C:/x/a.js"', None, "note")]
+        for tag, path, there in cases:
+            with self.subTest(tag=tag):
+                cov, records = self.page(f"<SCRIPT {tag}></SCRIPT>", **files)
+                want = ["renderer:ui/p.html"] + (["renderer:" + path] if path else [])
+                self.assertEqual(keys(records, "desktop.process"), sorted(want))
+                self.assertEqual(bool(cov["notes"]), there == "note")
+                if path:
+                    r = one(records, "desktop.process", "renderer:" + path)
+                    self.assertEqual((r["source"]["path"], r["source"]["line"], r["limitations"]),
+                                     ("ui/p.html", 1, [] if there else [desktop.NOT_IN_APP]))
+            self.assertNotIn("v=1", self.stored())
+            self.assertNotIn("#x", self.stored())
+        _, records = self.page("<p>")
+        r = one(records, "desktop.process")
+        self.assertEqual((r["claim"], r["source"]["line"], r["source"]["excerpt"]),
+                         ("The app has the page ui/p.html.", None, None))
+        self.assertEqual(keys(self.app({"package.json": package(), "a.HTM": ""})[1], "desktop.process"),
+                         ["renderer:a.HTM"])
+
+    def test_inline_scripts_have_the_lines_of_the_page(self):
+        html = ('<html>\nipcMain.on("no-text")\n<script>\nipcRenderer.send("x"); fetch("/api/a")\n</script>\n'
+                '<script type="application/json">ipcMain.on("no-json")</script><script type="module">\n'
+                'ipcRenderer.invoke("y")</script><script id="__NEXT_DATA__">ipcMain.on("no-next")</script>\n'
+                '<scripts>ipcMain.on("no-tag")</scripts><script>ipcRenderer.send("open")')
+        _, records = self.page(html)
+        self.assertEqual(sorted((r["key"], r["source"]["line"], r["data"]["side"]) for r in records
+                                if r["kind"] == "desktop.ipc"),
+                         [("open", 8, "renderer"), ("x", 4, "renderer"), ("y", 7, "renderer")])
+        self.assertEqual(keys(records, "web.api-call"), ["ANY /api/a"])
+        _, records = self.page('<script>var a = "<script>"; ipcMain.on("x")</script><script')
+        self.assertEqual(keys(records, "desktop.ipc"), ["x"])
+
+    def test_places_in_a_page_of_several_scripts(self):
+        _, records = self.page('<html>\n<script>\nipcRenderer.send("x")\n</script>\n\n\n<script type="module">\n'
+                               'ipcRenderer.send("y")</script>\n\n<script>\n\nipcRenderer.send("z")</script>\n')
+        self.assertEqual([(k, r["source"]["line"], r["source"]["excerpt"]) for k in "xyz"
+                          for r in records if r["key"] == k],
+                         [(k, n, f'ipcRenderer.send("{k}"') for k, n in (("x", 3), ("y", 8), ("z", 12))])
+
+    def test_a_framework_of_a_page_is_one_record(self):
+        _, records = self.page('<div id="__next"></div><script>var a="__NEXT_DATA__"</script>')
+        self.assertLessEqual(len(keys(records, "web.framework")), 1)
+        _, records = self.page('<script id="__NEXT_DATA__" type="application/json">{}</script>')
+        self.assertEqual(len(keys(records, "web.framework")), 1)
+
+
+# ------------------------------------------------------------------------------------------------ privacy
+
+SECRETS = {name: value for name, value in FT.SECRETS.items()}
+PEM_LINE = next(line for line in SECRETS["private-key"].split("\n") if "-----" not in line)
+
+
+def pieces(name):
+    """What of a secret must never be stored: a private key's body line, else the whole value and its tail."""
+    if name == "private-key":
+        return [PEM_LINE]
+    value = SECRETS[name].split(" ")[-1]
+    return [value, value[-12:]]
+
+
+class PrivacyTest(Project):
+    def positions(self, secret):
+        """Files with a secret in every place a name can stand."""
+        js = json.dumps(secret)[1:-1]
+        q = "`" if "\n" in secret else "'"
+        script = "\n".join([
+            f"ipcMain.on({q}{secret}{q});", f"ipcRenderer.send({q}a:{secret}{q});",
+            f"contextBridge.exposeInMainWorld({q}{secret}{q}, {{ a: 1 }});",
+            f"contextBridge.exposeInMainWorld('w', {{ '{js}': 1, ok: 2 }});",
+            f"app.setAsDefaultProtocolClient({q}{secret}{q});",
+            f"protocol.registerSchemesAsPrivileged([{{ scheme: {q}{secret}{q} }}]);",
+            window(f"preload: {q}{secret}{q}"), window(f"preload: path.join(__dirname, {q}{secret}{q}, 'p.js')"),
+            f"nodeIntegration: true, /* {secret} */ x; ipcMain.on('beside'); // {secret}",
+            f"require('electron-updater/{js}')"])
+        flat = secret.replace("\n", " ").replace("/", "_")
+        return {"package.json": json.dumps({"name": secret, "version": secret, "main": secret,
+                                            "dependencies": {secret: "1", "good": secret}}),
+                "m.js": script, f"{flat[:200]}.js": "ipcMain.on('named')",
+                "p.html": f'<script src="{secret}"></script><script src="x.js?k={secret}"></script><p>{secret}</p>'
+                          f"<script>{script}</script>", f"{flat[:200]}.html": "<p>"}
+
+    def assertClean(self, name):
+        text = self.stored()
+        for piece in pieces(name):
+            self.assertNotIn(piece, text, name)
+            self.assertNotIn(json.dumps(piece)[1:-1], text, name)
+
+    def test_every_secret_in_every_name_position(self):
+        for name, secret in SECRETS.items():
+            forms = [secret] + [f"{a}{sep}{secret}{sep}{b}" for sep in "-. " for a, b in (("pre", "post"),)]
+            for i, form in enumerate(forms):
+                with self.subTest(name=name, form=i):
+                    files = self.positions(form)
+                    self.assertTrue(any(pieces(name)[-1] in t for t in files.values()))
+                    cov, records = self.app(files)
+                    self.assertClean(name)
+                    self.assertIn("beside", keys(records, "desktop.ipc"))
+                    self.assertIn("w.ok", keys(records, "desktop.exposed-api"))
+                    found = [r for r in records if r["kind"] == "secret.embedded"]
+                    self.assertTrue({f"{name}@m.js", f"{name}@p.html"} <= {r["key"] for r in found})
+                    self.assertTrue(any("credential-like string" in n for n in cov["notes"]))
+                    self.assertEqual(keys(records, "desktop.protocol"), [])
+        with self.assertRaises(AssertionError):  # a positive control: the search finds a stored one
+            (self.root / ".blueprint/planted.txt").write_text(PEM_LINE, encoding="utf-8")
+            self.assertClean("private-key")
+
+    def test_each_name_left_out_is_counted_once(self):
+        k = FT.SECRETS["aws-key"]
+        cases = [({"m.js": f"ipcMain.on('{k}')"}, "secret", 1), ({"m.js": window(f"preload: '{k}.js'")}, "secret", 1),
+                 ({"p.html": f'<script src="{k}.js"></script>'}, "secret", 1),
+                 ({"p.html": f'<script src="x.js?k={k}"></script>'}, "secret", 1), ({f"{k}.html": ""}, "secret", 1),
+                 ({"m.js": "ipcMain.on('a\tb')"}, "built", 1),
+                 ({"m.js": "ipcMain.on('a\x01b')", "p.html": "<script>ipcMain.on('a\tb')</script>"}, "built", 2),
+                 ({"m.js": "contextBridge.exposeInMainWorld('" + k[:9] + "', { '" + k[9:] + "': 1 })"}, None, 0)]
+        for files, why, count in cases:
+            with self.subTest(files=str(files)[:60]):
+                cov, records = self.app(dict(files, **{"package.json": package()}))
+                left = [n for n in cov["notes"] if n in {t.format(count) for t in desktop.LEFT.values()}]
+                self.assertEqual(left, [desktop.LEFT[why].format(count)] if why else [])
+        for doc, why in (({"name": "a", "version": k}, "secret"), ({"name": "a", "main": k + ".js"}, "secret"),
+                         ({"name": "a", "dependencies": {k: 1}}, "secret"), ({"name": "a", "main": "a\tb"}, "built"),
+                         ({"name": "a", "main": "C:/x"}, "local"), ({"name": "a", "main": ".."}, "built")):
+            cov, _ = self.app({"package.json": json.dumps(doc)})
+            self.assertIn(desktop.LEFT[why].format(1), cov["notes"], doc)
+
+    def test_a_secret_split_between_two_names(self):
+        head, body, tail = FT.SECRETS["jwt"].split(".")
+        _, records = self.js(f"contextBridge.exposeInMainWorld('{head}.{body}', {{ '{tail}': 1, ok: 2 }});\n"
+                             f"contextBridge.exposeInMainWorld('{head}', {{ '{body}.{tail}': 1 }});")
+        self.assertNotIn(tail, self.stored())
+        self.assertEqual(keys(records, "desktop.exposed-api"), [f"{head}.{body}.ok"])  # a payload is no credential
+
+    def test_a_secret_an_escape_hides_is_counted_and_left_out(self):
+        secret = FT.SECRETS["aws-key"]
+        hidden = f"\\u{ord(secret[0]):04x}" + secret[1:]
+        _, records = self.app({"package.json": '{"name":"a","version":"1","description":"' + hidden + '","main":"'
+                                               + hidden + '","dependencies":{"' + hidden + '":1,"b":1}}'})
+        self.assertEqual(one(records, "secret.embedded")["data"], {"count": 3})
+        self.assertEqual(one(records, "desktop.package")["data"], {"main": None, "dependencies": ["b"]})
+        self.assertNotIn(secret[1:], self.stored())
+
+    def test_a_name_inside_a_longer_secret(self):
+        body = SECRETS["private-key"].split("\n")
+        text = "\n".join(body[:1] + ["ipcMain.on('inside'); sandbox: false,"] + body[1:]) + "\nipcMain.on('after')"
+        _, records = self.js(text)
+        self.assertEqual(keys(records, "desktop.ipc"), ["after"])
+        for r in records:
+            self.assertNotIn(PEM_LINE, str(r))
+        doc = json.dumps({"name": "a", "version": "1", "k": body[0], "main": "inside.js", "z": "\n".join(body[1:])})
+        _, records = self.app({"package.json": doc})
+        self.assertNotIn("inside", self.stored().replace("ipcMain", ""))
+
+    def test_secrets_are_stored_whatever_the_end_of_a_file(self):
+        secret = FT.SECRETS["aws-key"]
+        _, records = self.app({"package.json": '{"k": "' + secret + '", ', "m.js": f"'{secret}{secret}' '{secret}'"})
+        self.assertEqual(keys(records, "secret.embedded"), ["aws-key@m.js", "aws-key@package.json"])
+        r = one(records, "secret.embedded", "aws-key@package.json")
+        self.assertEqual((r["claim"], r["data"]),
+                         ("A credential-like string (aws-key) is embedded in package.json.", {"count": 1}))
+        blob = FA.asar_bytes({"package.json": package(), "a.js": f"var k = '{secret}'; ipcRenderer.send('x')",
+                              "b.js": "ipcMain.on('y')"})[0]
+        path = self.put("stop.asar", blob)
+        real, stop = jsscan.analyze, safety.Stop("time-limit")
+        with mock.patch.object(jsscan, "analyze", side_effect=stop):
+            cov, records, _ = run_lane(path)
+        self.assertEqual((keys(records, "secret.embedded"), cov["stoppedBy"]), (["aws-key@a.js"], "time-limit"))
+        self.assertIn(desktop.STOPPED, cov["notes"])
+        self.assertIs(real, jsscan.analyze)
+
+    def test_excerpts_hold_the_match_only(self):
+        _, records = self.js("/* Jane Roe */ ipcMain.on('x', () => { token = 'canary1'; }); y = 'canary2';\n"
+                             "contextBridge.exposeInMainWorld('w', { a: 'canary3' /* canary4 */ });\n"
+                             + window("preload: join('canary5' ? __dirname : 1, 'p.js'), sandbox: false, u: 'canary6'")
+                             + "autoUpdater.setFeedURL('https://x.test/canary7');\n"
+                             "protocol.registerSchemesAsPrivileged([{ x: 'canary8', scheme: 's' }]);"
+                             " ipcMain.on(`k:${canary9()}`)", **{"p.js": ""})
+        self.assertEqual(len([r for r in records if r["source"]["path"] == "m.js"]), 7)
+        text = "\n".join(str(r["source"]["excerpt"]) for r in records)
+        for word in ("Jane", "canary1", "canary2", "canary3", "canary4", "canary6", "canary7", "canary8", "canary9"):
+            self.assertNotIn(word, text)
+
+    def test_addresses_and_paths_are_not_names(self):
+        cov, records = self.js(f"ipcMain.on('{EMAIL}'); ipcMain.on('C:/Work/x'); ipcMain.on('file:///x');"
+                               "ipcMain.on('D|/x'); ipcMain.on('a\\\\b'); ipcMain.on('a/b'); ipcMain.on('c:d')")
+        self.assertEqual(keys(records, "desktop.ipc"), ["a/b", "c:d"])
+        self.assertEqual(sorted(cov["notes"]), sorted([desktop.LEFT["built"].format(1), desktop.LEFT["local"].format(3)]))
+        self.assertNotIn(EMAIL, self.stored())
+
+    def test_no_folder_of_this_machine_is_stored(self):
+        # a folder directly below the root (/tmp, /root) is not one evidence.machine_path knows
+        folders = [self.root] + [f for f in (Path(tempfile.gettempdir()), Path.home()) if len(f.parts) > 2]
+        for i, folder in enumerate(folders):
+            for form in (folder.as_posix(), str(folder), folder.as_posix().upper()):
+                quoted = form.replace("\\", "\\\\")
+                text = (f"ipcMain.on('{quoted}/x'); ipcMain.on('see {quoted}/x'); "
+                        f"contextBridge.exposeInMainWorld('{quoted}/w', {{ a: 1 }}); "
+                        f"contextBridge.exposeInMainWorld('w', {{ '{quoted}/k': 1 }}); "
+                        + window(f"preload: '{quoted}/p.js'"))
+                self.app({"package.json": json.dumps({"name": form + "/n", "main": form + "/m.js",
+                                                      "dependencies": {form + "/d": 1}}),
+                          "m.js": text, "p.html": f'<script src="{form}/s.js"></script><script>{text}</script>'})
+                machine = machine_strings(self.tmp, self.root)
+                found = leaks(self.stored(), machine)
+                self.assertEqual(found, [], f"{i} {form}")
+        self.assertTrue(leaks(self.stored() + str(self.root), machine_strings(self.root)))
+
+    def test_nothing_of_the_target_folder_is_stored(self):
+        FA.make_asar(self.tmp / "in/app/resources/app.asar", FA.ELECTRON_FILES, unpacked=["preload.js"])
+        self.put("app/resources/app/package.json", "{")
+        self.study(self.tmp / "in/app")
+        self.study(self.tmp / "in/app/resources/app.asar")
+        self.assertEqual(leaks(self.stored(), machine_strings(self.tmp, self.root, self.tmp / "in/app")), [])
+
+    def test_the_same_bytes_give_the_same_evidence(self):
+        files = dict(FA.ELECTRON_FILES, **{k: v for k, v in self.positions(FT.SECRETS["slack"]).items()
+                                           if k != "package.json"})
+        out = []
+        for name, order in (("one", sorted(files)), ("two", sorted(files, reverse=True))):
+            for rel in order:
+                self.put(f"{name}/app/resources/app/{rel}", files[rel])
+            root = self.project(name)
+            FA.make_asar(self.tmp / "in" / name / "app/resources/app.asar", files, unpacked=["preload.js"])
+            self.study(self.tmp / "in" / name / "app", root=root, sid="S-same")
+            out.append((root / ".blueprint/studies/S-same/evidence.jsonl").read_bytes())
+        self.assertEqual(out[0], out[1])
+        self.assertGreater(len(out[0]), 5000)
+
+
+# ------------------------------------------------------------------------------------------------ hostile inputs
+
+_L = [('"', "a", '"'), ("'", "a", "'"), ("`", "a", "`")]
+# every regex of both modules: name -> (literal prefix, filler of its class, terminator)
+REGEX_CASES = {
+    "desktop._IPC": [("ipcMain", " ", ".on("), ("ipcMain.on(", " ", '"'), ('ipcMain.on("', "a", '"')],
+    "desktop._EXPOSE": [("contextBridge", " ", "."), ("contextBridge.exposeInMainWorld(", " ", '"'),
+                        ('contextBridge.exposeInMainWorld("', "a", '"')],
+    "desktop._SETTING": [("sandbox", " ", ":"), ("sandbox:", " ", "false")],
+    "desktop._CLIENT": [("setAsDefaultProtocolClient(", " ", '"'), ('setAsDefaultProtocolClient("', "a", '"')],
+    "desktop._PRIVILEGED": [("registerSchemesAsPrivileged", " ", "(["), ("registerSchemesAsPrivileged(", " ", "[")],
+    "desktop._SCHEME": [("scheme", " ", ":"), ('scheme:"', "a", '"')],
+    "desktop._UPDATER": [("from", " ", '"'), ("require", " ", "("), ('from"electron-updater/', "a", '"')],
+    "desktop._FEED": [("autoUpdater", " ", "."), ("autoUpdater.setFeedURL", " ", "(")],
+    "desktop._PREFERENCES": [("webPreferences", " ", ":"), ("webPreferences:", " ", "{")],
+    "desktop._LITERAL": _L,
+    "desktop._INTERPOLATION": [("${", "a", "}")],
+    "desktop._JUMP": _L,
+    "desktop._TEMPLATE": _L,
+    "desktop._PATTERN": [("[", "a", "]")],
+    "desktop._QUOTED": _L,
+    "desktop._SCRIPT_OPEN": [("<script", "a", ">")],
+    "desktop._SCRIPT_CLOSE": [("</script", "a", ">")],
+    "desktop._SCRIPT_TYPE": [("type", " ", "="), ("type=", "a", '"')],
+    "desktop._SCRIPT_SRC": [("src", " ", "="), ('src="', "a", '"'), ("src=", "a", ">")],
+    "asar._BAD_CHAR": [("a", "a", "/")],
+    "asar._DRIVE": [("a", "a", ":")],
+}
+# shapes that would make a hand-written loop quadratic
+HAND_CASES = ['contextBridge.exposeInMainWorld("a",{', 'contextBridge.exposeInMainWorld("a",{b:1})',
+              'contextBridge.exposeInMainWorld("a",{b:/[', 'contextBridge.exposeInMainWorld("a"/*', "=/[", "webPreferences:{",
+              'webPreferences:{preload:/["', 'ipcMain.on("a" /*', "registerSchemesAsPrivileged([", "`${`${", "sandbox:false/*",
+              "<script", "<script>", '<script src="a.js">']
+
+
+def compiled():
+    return {f"{module.__name__.rsplit('.', 1)[-1]}.{name}": value for module in (desktop, asar)
+            for name, value in vars(module).items() if isinstance(value, re.Pattern)}
+
+
+class LinearTest(Project):
+    BOUND = 10.0
+
+    def test_every_regex_is_in_the_table(self):
+        self.assertEqual(set(compiled()), set(REGEX_CASES))
+        for path in OWN_SOURCES:  # no pattern is compiled anywhere but in those module constants
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                     and isinstance(n.func.value, ast.Name) and n.func.value.id == "re"]
+            constants = [n.value for n in tree.body if isinstance(n, ast.Assign)]
+            for call in calls:
+                self.assertEqual(call.func.attr, "compile")
+                self.assertIn(call, constants)
+
+    def test_every_regex_on_its_worst_cases(self):
+        for name, rx in compiled().items():
+            for prefix, filler, term in REGEX_CASES[name]:
+                for i, text in enumerate(worst_cases(prefix, filler, term)):
+                    started = time.monotonic()
+                    for _ in safety.finditer(rx, text):
+                        if name in ("desktop._LITERAL", "desktop._JUMP", "desktop._TEMPLATE", "desktop._PATTERN",
+                                    "desktop._QUOTED", "asar._BAD_CHAR", "asar._DRIVE"):
+                            break
+                    took = time.monotonic() - started
+                    self.assertLess(took, self.BOUND, f"{name} {prefix!r} input {i}: {took:.1f} s")
+
+    def test_whole_files_built_to_hurt(self):
+        """The largest file the lane reads, through the whole lane, and how far it runs past a time limit."""
+        for i, piece in enumerate(HAND_CASES):
+            text = ('ipcMain.on("z");\n' + piece * (FIVE_MIB // len(piece) + 1))[:FIVE_MIB]
+            name = "a.html" if i >= len(HAND_CASES) - 3 else "a.js"
+            path = FA.make_asar(self.tmp / "in" / f"{i}.asar", {"package.json": package(), name: text})
+            for limit in (300, 1):
+                with self.subTest(piece=piece[:30], limit=limit):
+                    started = time.monotonic()
+                    cov, _, _ = run_lane(path, {"timeLimit": limit})
+                    took = time.monotonic() - started
+                    self.assertLess(took, 30.0 if limit == 300 else 8.0, f"{took:.1f} s")
+                    if limit == 300:
+                        self.assertIsNone(cov["stoppedBy"])
+
+    def test_a_header_with_very_many_entries(self):
+        tree = {"files": {f"{i}.js": {"size": 0, "offset": "0"} for i in range(60000)}}
+        started = time.monotonic()
+        cov, _, _ = run_lane(self.put("wide.asar", raw_asar(tree)), {"timeLimit": 2})
+        self.assertLess(time.monotonic() - started, 12.0)
+        self.assertIn(cov["stoppedBy"], ("time-limit", None))
+
+    def test_the_time_limit_is_looked_at_in_every_loop(self):
+        def calls(files, **kw):
+            count, real = [], safety.Budget.check_time
+            with mock.patch.object(safety.Budget, "check_time", lambda self: count.append(1) or real(self)):
+                run_lane(FA.make_asar(self.tmp / "in/c.asar", files), **kw)
+            return len(count)
+        base = calls({"m.js": ""})
+        self.assertGreater(calls({"m.js": "ipcMain.on('x' + 1);" * 5120}), base + 9)
+        self.assertGreater(calls({"m.js": "contextBridge.exposeInMainWorld('w',{" + "a:1," * 500 + "})"}), base + 499)
+        self.assertGreater(calls({"m.js": "webPreferences:{a:[" + "[]," * 5120 + "]}"}), base + 9)
+        self.assertGreater(calls({"m.js": "webPreferences:{a:/" + "[]" * 5120 + "/}"}), base + 9)
+        self.assertGreater(calls({"m.js": "".join(f"ipcMain.on('{i}');" for i in range(300))}), base + 599)
+        self.assertGreater(calls({"p.html": "<script>1</script>" * 300}), base + 299)
+        self.assertGreater(calls({"package.json": package(dependencies={str(i): 1 for i in range(2560)})}),
+                           calls({"package.json": package()}) + 9)
+
+
+TOKENS_TO_INSERT = [b"{", b"}", b"[", b"]", b'"', b"'", b"`", b"\\", b",", b":", b"(", b")", b"?", b"+", b"/", b"/*",
+                    b"\x00", b"\xff", b"\n", b"null", b"true", b"-1", b"1e999", b"9" * 50, b"<script>", b"${", b"\\ud800",
+                    b"[" * 3000, b'"files":', b'"link":"x"', b"..", b"webPreferences:{preload:", b"contextBridge"]
+
+
+def mutate(rng, data, end=None):
+    data = bytearray(data)
+    for _ in range(rng.randint(1, 6)):
+        i = rng.randrange(min(end or len(data), len(data)) + 1)
+        j = min(len(data), i + rng.randint(1, 40))
+        how = rng.randrange(5)
+        if how == 0:
+            data[i:j] = b""
+        elif how == 1:
+            data[i:i] = rng.choice(TOKENS_TO_INSERT)
+        elif how == 2:
+            data[i:j] = rng.choice(TOKENS_TO_INSERT)
+        elif how == 3:
+            data[i:i] = data[i:j]
+        elif data:
+            data[min(i, len(data) - 1)] = rng.randrange(256)
+        if rng.random() < 0.02:
+            del data[i:]
+    return bytes(data)
+
+
+class FuzzTest(Project):
+    def test_1000_mutations_of_each_input(self):
+        blob = FA.asar_bytes(FA.ELECTRON_FILES, {"renderer/renderer.js"}, {"l": "main.js"})[0]
+        start = asar.read_header(blob)[1]
+        raw = blob[16:16 + struct.unpack_from("<4I", blob)[3]]
+        page = '<script src="a.js"></script><script>' + FA.ELECTRON_FILES["main.js"] + "</script>"
+        makers = {
+            "bytes": lambda rng: mutate(rng, blob),
+            "header": lambda rng: mutate(rng, blob, 16),
+            "json": lambda rng: FA._asar_assemble(None, blob[start:], raw=mutate(rng, raw)),
+            "files": lambda rng: FA.asar_bytes({k: mutate(rng, v.encode()) for k, v in dict(
+                FA.ELECTRON_FILES, **{"p.html": page}).items()})[0]}
+        path = self.tmp / "in/m.asar"
+        path.parent.mkdir()
+        for name, make in makers.items():
+            rng = random.Random("w2-d" + name)
+            for n in range(1000):
+                mutated = make(rng)
+                path.write_bytes(mutated)
+                with self.subTest(name=name, n=n):
+                    run_lane(path)
+                    try:
+                        asar.resolve(mutated, "main.js", safety.Budget())
+                    except (safety.Skip,) + safety.PARSE_ERRORS:
+                        pass
+
+    def test_mutated_studies_are_written(self):
+        blob = FA.asar_bytes(FA.ELECTRON_FILES)[0]
+        rng = random.Random("written")
+        for n in range(30):
+            study, _ = self.study(self.put("m.asar", mutate(rng, blob)))
+            self.assertEqual(evidence.load_info(self.root, study["id"])[1], 0, n)
+
+
+WRONG = [None, True, 0, -1, 1.5, "", "x", "://", "..", [], [1], [[{}]], {}, {"a": {"b": [None]}}, "\ud800", "\x00",
+         "a" * 3000, 10 ** 40, "DEEP"]
+DEEP = "[" * 100000 + "]" * 100000
+
+
+def every_place(doc, path=()):
+    """Every (path of keys) of a parsed document."""
+    yield path
+    children = doc.items() if isinstance(doc, dict) else enumerate(doc) if isinstance(doc, list) else ()
+    for key, value in children:
+        yield from every_place(value, path + (key,))
+
+
+def with_value(doc, path, value):
+    if not path:
+        return value
+    out = dict(doc) if isinstance(doc, dict) else list(doc)
+    out[path[0]] = with_value(out[path[0]], path[1:], value)
+    return out
+
+
+def keys_read():
+    """The field names both modules read, taken from their source."""
+    found = set()
+    for path in OWN_SOURCES:
+        source = path.read_text(encoding="utf-8")
+        found |= set(re.findall(r'(?:doc|entry|tree)\.get\("([A-Za-z]+)"', source))
+        found |= set(re.findall(r'"([A-Za-z]+)" in entry', source)) | set(re.findall(r'\btext\("([a-z]+)"\)', source))
+    return found
+
+
+class WrongTypeSweepTest(Project):
+    def test_every_field_with_every_type(self):
+        self.assertTrue({"name", "version", "main", "dependencies", "files", "size", "offset", "unpacked", "link"}
+                        <= keys_read())
+        header = {"files": {"package.json": entry(2), "m.js": entry(5, "0", executable=True), "l": {"link": "m.js"},
+                            "u.js": {"size": 3, "unpacked": True}, "d": {"files": {"x.js": entry()}}}}
+        doc = {"name": "a", "version": "1", "main": "m.js", "dependencies": {"b": "1"}}
+        seen, count = set(), 0
+        for which, tree in (("header", header), ("package", doc)):
+            for place in every_place(tree):
+                seen.update(k for k in place if isinstance(k, str))
+                for wrong in WRONG:
+                    text = json.dumps(with_value(tree, place, wrong)).replace('"DEEP"', DEEP)
+                    if which == "header":
+                        blob = FA._asar_assemble(None, b"{}llo", raw=text.encode())
+                    else:
+                        blob = FA.asar_bytes({"package.json": text, "m.js": ""})[0]
+                    with self.subTest(which=which, place=place, wrong=str(wrong)[:10]):
+                        run_lane(self.put("w.asar", blob))
+                    count += 1
+        self.assertEqual(keys_read() - seen, set())
+        self.assertGreater(count, 450)
+
+    def test_older_commands_are_as_on_a_clean_project(self):
+        launcher = isolated_launcher(LANE_FILES)
+        hostile = FA.make_asar(self.tmp / "in/h/resources/app.asar",
+                               dict(PrivacyTest.positions(self, FT.SECRETS["stripe-live"]), **{"é/bad.js": b"\x00"}))
+        target = hostile.parents[1]
+        self.put("h/resources/app/package.json", DEEP)
+        results = []
+        for name, studied in (("clean", False), ("dirty", True)):
+            root = self.project(name)
+            run = lambda *args, root=root: S.run_script(launcher, list(args) + ["--root", str(root)], root,
+                                                        env=S.tool_env())
+            run("render")
+            if studied:
+                done = run("study", "desktop", str(target), "--authorization", "I wrote this app myself")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertTrue((root / ".blueprint/studies/S-h/study.json").is_file())
+                self.assertNotIn(str(self.tmp), self.stored(root))
+                done = run("evidence", "stale", "--target", str(target), "--study", "S-h", "--json")
+                counts = json.loads(done.stdout)["data"]["studies"]["S-h"]
+                self.assertEqual((counts["stale"], counts["missing"]), (0, 0))
+                self.assertGreater(counts["fresh"], 5)  # unknown: a path that held a secret is stored without it
+            out = []
+            for args in (("status",), ("validate",), ("sync",), ("render",)):
+                done = run(*args)
+                out.append((args, done.returncode, done.stdout.replace(str(root), "ROOT"),
+                            done.stderr.replace(str(root), "ROOT")))
+            results.append(out)
+        for clean, dirty in zip(*results):
+            self.assertEqual(clean[:2], dirty[:2], dirty)
+            if clean[0] != ("render",):  # the map counts studies, by design
+                self.assertEqual(clean[2:], dirty[2:], clean[0])
+
+    def test_cli_needs_a_statement_and_a_desktop_target(self):
+        launcher = isolated_launcher(LANE_FILES)
+        path = FA.make_asar(self.tmp / "in/app.asar", FA.ELECTRON_FILES)
+
+        def run(*args):
+            return S.run_script(launcher, list(args) + ["--json", "--root", str(self.root)], self.root,
+                                env=S.tool_env())
+        done = run("study", "desktop", str(path))
+        self.assertEqual((done.returncode, json.loads(done.stdout)["error"]["code"]), (3, "not-authorized"))
+        done = run("study", "desktop", str(self.put("a.txt", "x")), "--own")
+        self.assertEqual((done.returncode, json.loads(done.stdout)["error"]["code"]), (1, "target-unsupported"))
+        self.assertIn(desktop.FORMATS, json.loads(done.stdout)["error"]["message"])
+        done = run("study", "desktop", str(path), "--own")
+        self.assertEqual(done.returncode, 0, done.stdout)
+
+
+class SourceTest(unittest.TestCase):
+    def test_the_modules_never_run_load_or_write_anything(self):
+        for path in OWN_SOURCES:
+            source = path.read_text(encoding="utf-8")
+            for bad in ("subprocess", "ctypes", "importlib", "git_ls_files", "extractall", "write_", "os.path",
+                        "import os", "urllib", "socket"):
+                self.assertNotIn(bad, source, f"{path.name}: {bad}")
+            self.assertIsNone(re.search(r"(?<![\w.])(exec|eval|open|compile|__import__)\(", source), path.name)
+            ast.parse(source, feature_version=(3, 10))
+
+    def test_what_they_import(self):
+        want = {"desktop": [("bp", ["evidence"]), ("bp.study", ["asar", "jsscan", "safety"])],
+                "asar": [("bp.study", ["safety"])]}
+        for path in OWN_SOURCES:
+            imports = [n for n in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+                       if isinstance(n, ast.ImportFrom) and n.module.startswith("bp")]
+            self.assertEqual([(n.module, sorted(a.name for a in n.names)) for n in imports], want[path.stem])
+
+
+if __name__ == "__main__":
+    unittest.main()
