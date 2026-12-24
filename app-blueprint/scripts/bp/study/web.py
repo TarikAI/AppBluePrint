@@ -14,6 +14,7 @@ import base64
 import calendar
 import json
 import re
+import string
 from urllib.parse import unquote_plus, urlsplit
 
 from bp.study import jsscan, keys, safety
@@ -248,6 +249,21 @@ def _is_id(text):
     return bool(text) and not any(c in "/?#" for c in text) and keys.path_template(text, concrete=True) == "/{id}"
 
 
+def _is_id_key(key):
+    """True for a JSON key that is an identifier or holds an e-mail address: all digits, a UUID, 16 or more hex
+    characters, or 20 or more base64url characters with at least one digit. A long key of letters, '_' and '-' is a
+    field name (keys.path_template, which is for path segments, would write it {id})."""
+    if jsscan.hide_emails(key) != key:
+        return True
+    if not key or not key.isascii():
+        return False
+    hexadecimal = all(c in string.hexdigits for c in key)
+    uuid = len(key) == 36 and all(c == "-" if i in (8, 13, 18, 23) else c in string.hexdigits
+                                  for i, c in enumerate(key))
+    token = len(key) >= 20 and all(c.isalnum() or c in "_-" for c in key) and any(c.isdigit() for c in key)
+    return key.isdigit() or uuid or (hexadecimal and len(key) >= 16) or token
+
+
 def _is_value(name):
     """A query "name" that is really a value: it, or a part of it between dots or slashes, would be templated, with or
     without base64 padding."""
@@ -283,12 +299,11 @@ def _merge(a, b):
 
 
 def _clean_shape(shape):
-    """The shape with every key name that is an identifier or holds an e-mail address written {id}; such siblings
-    become one entry."""
+    """The shape with every key name that _is_id_key accepts written {id}; such siblings become one entry."""
     if isinstance(shape, dict):
         out = {}
         for k, v in shape.items():
-            k = "{id}" if _is_id(k) or jsscan.hide_emails(k) != k else k
+            k = "{id}" if _is_id_key(k) else k
             v = _clean_shape(v)
             out[k] = _merge(out[k], v) if k in out else v
         return out

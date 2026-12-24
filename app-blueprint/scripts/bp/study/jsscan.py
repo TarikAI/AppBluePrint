@@ -5,7 +5,7 @@ alternation of literals, captures quoted literals with the bounded classes of 6.
 safety.finditer, so a scan is linear on every input.
 
 Public: KINDS, HERMES_MAGIC, HERMES_NOTE, analyze(), framework_markers(), is_hermes(), emit_hermes(),
-endpoint_literals(), mask(), hide_emails(), path_of().
+endpoint_literals(), excerpt_copy(), mask(), hide_emails(), path_of().
 
 Excerpts. A text is scanned first; then a copy of it, the same length with the same lines, is registered in which every
 character outside the matched expressions of the records is a space, and mask() and every secret pattern are applied to
@@ -355,13 +355,27 @@ def mask(text, *, html=False):
     return _stars(text, spans)
 
 
-def _excerpt_text(text, keep, hide, html=False):
-    """The copy of text that is registered for excerpts: spaces everywhere but in the keep spans; there, the mask, every
-    secret pattern and the hide spans apply."""
-    if not keep:
+def excerpt_copy(text, spans, *, hide=(), html=False):
+    """The copy of text to register with em.text so that excerpts hold matched expressions only: the same length with
+    the same line feeds, a space everywhere outside the spans ((start, end) offsets). Inside them mask() and every
+    secret pattern apply first, the hide spans are '*', and in a span that is a quoted URL or path literal so are the
+    query, the fragment, ';name=value' parameters and computed interpolations. "" when there is no span.
+
+    A lane that emits its own records from a text registers this copy and emits with line= and col=. Registering
+    mask(text) alone is not enough for an excerpt: mask() hides only what it recognizes and keeps the text around a
+    match."""
+    if not spans:
         return ""
+    text = safety.clean_text(text)
+    keep = [(max(0, start), min(len(text), end)) for start, end in spans]
+    hide = list(hide)
+    for start, end in keep:
+        if end - start > 1 and text[start] in "\"'`" and text[end - 1] == text[start]:
+            value = text[start + 1:end - 1]
+            if value.startswith("/") or "://" in value:
+                hide += _hidden_in_url(value, start + 1)
     secrets = [(s, e) for s, e, _ in safety.Prepared(text)._secret_spans()]
-    covered = _stars(mask(text, html=html), secrets + list(hide))
+    covered = _stars(mask(text, html=html), secrets + hide)
     parts, pos = [], 0
     for start, end in sorted(keep) + [(len(text), len(text))]:
         if start > pos:
@@ -408,7 +422,7 @@ class _Text:
 
     def flush(self):
         """Register the copy that holds the matched expressions, then emit the records."""
-        self.em.text(self.path, _excerpt_text(self.text, self.keep, self.hide, self.html))
+        self.em.text(self.path, excerpt_copy(self.text, self.keep, hide=self.hide, html=self.html))
         for (kind, key), (claim, offset, data, basis) in self.found.items():
             self.em.budget.check_time()
             self.em.emit(kind, key, claim, path=self.path, digest=self.digest, basis=basis, line=self.line(offset),
@@ -696,11 +710,14 @@ def emit_hermes(path, digest, em):
 
 
 def endpoint_literals(text):
-    """(offset, literal) of every quoted literal that starts http://, https://, /api/ or /v<digit>/, in text order.
-    The user part of a URL, the query, the fragment and ';name=value' parameters are removed and an e-mail segment is
-    '{id}'; a URL whose user part cannot be told from its host or path is left out. The offset is that of the opening
-    quote. A caller that wants an excerpt shall register mask(text) with em.text, never the text itself (or use
-    analyze(), whose excerpts hold matched expressions only)."""
+    """(offset, end, literal) of every quoted literal that starts http://, https://, /api/ or /v<digit>/, in text
+    order. offset to end is the span of the quoted literal in text, quotes included; literal is its value without the
+    user part of a URL, the query, the fragment and ';name=value' parameters, an e-mail segment written '{id}'. A URL
+    whose user part cannot be told from its host or path is left out.
+
+    For excerpts, a caller registers excerpt_copy(text, [(offset, end), ...]) over the spans it records and emits with
+    col=offset (or uses analyze()). Registering mask(text) alone is not enough for an excerpt: it keeps the text around
+    a literal."""
     for g, m in safety.finditer(_ENDPOINT, text):
         value = m.group(1) or m.group(2) or m.group(3)
         if "://" in value:
@@ -711,4 +728,4 @@ def endpoint_literals(text):
             value = f"{scheme}://{host}" + path_of(tail.split("#", 1)[0].split("?", 1)[0])
         else:
             value = path_of(value.split("#", 1)[0].split("?", 1)[0])
-        yield g, value
+        yield g, g + len(m.group(0)), value

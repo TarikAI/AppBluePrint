@@ -337,7 +337,7 @@ class BehaviourTest(Project):
 
     def test_endpoint_literals_and_mask(self):
         text = 'a="https://u:' + PASSWORD + '@h.test/x?k=1";b=\'/api/u/' + EMAIL + "';c=`/v2/${x}`;d='/static/no'"
-        self.assertEqual([v for _, v in jsscan.endpoint_literals(text)],
+        self.assertEqual([v for _, _, v in jsscan.endpoint_literals(text)],
                          ["https://h.test/x", "/api/u/{id}", "/v2/${x}"])
         masked = jsscan.mask(text + "\r\nz")
         self.assertEqual((len(masked), masked.count("\n")), (len(text) + 3, 1))
@@ -534,6 +534,42 @@ class ExcerptTest(Project):
             with self.subTest(code=code):
                 self.assertEqual(list(self.of("a.js", code).values()), [excerpt])
 
+    def test_the_copy_of_given_spans(self):
+        text = 'u = "' + PERSON + '";\r\nf("/api/x?t=Ab12#frag", "' + PERSON + '")\n'
+        a = text.index('"/api'); b = text.index('",', a) + 1
+        copy = jsscan.excerpt_copy(text, [(a, b)])
+        self.assertEqual((len(copy), [len(x) for x in copy.split("\n")]), (len(text), [len(x) for x in text.split("\n")]))
+        self.assertEqual(copy.strip(), '"/api/x?' + "*" * 11 + '"')
+        self.assertEqual(copy.index('"/api'), a)
+        self.assertEqual(jsscan.excerpt_copy(text, []), "")
+        self.assertEqual(jsscan.excerpt_copy("abc", [(-5, 99)]), "abc")
+        self.assertEqual(jsscan.excerpt_copy('k="' + FT.SECRETS["aws-key"] + '"', [(0, 99)]).count("*"), 20)
+        self.assertEqual(jsscan.excerpt_copy("abcdef", [(0, 3), (1, 5)], hide=[(1, 2)]), "a*cde ")
+
+    def test_a_lane_that_records_endpoint_literals(self):
+        mail = "jane" "@" "b.co"
+        secret = "Hunter" + "Two77"
+        text = (f'login("{PERSON}","{secret}");a="https://u:{secret}@h.test/api/a;sid={secret}?k={secret}#{secret}";'
+                f'b="{mail}";c=\'/api/u/{mail}/o\';phone="+1 555 0100"\n  d=`/v2/x`;pin="4711"')
+        found = list(jsscan.endpoint_literals(text))
+        self.assertEqual([v for _, _, v in found], ["https://h.test/api/a", "/api/u/{id}/o", "/v2/x"])
+        for offset, end, _ in found:
+            self.assertEqual(text[offset], text[end - 1])
+        path = self.put("x.js", text)
+        budget = safety.Budget()
+        em = engine.Emitter("S-own", "x.js", budget, "tool:t@1")
+        em.text(".", jsscan.excerpt_copy(text, [(offset, end) for offset, end, _ in found]))
+        for offset, _, literal in found:
+            em.emit("web.api-call", literal, "c", path=".", digest=engine.proof_digest_bytes(path.read_bytes()),
+                    col=offset, data={})
+        records, _ = em.finish()
+        shown = [r["source"]["excerpt"] for r in records]
+        self.assertEqual(len(shown), 3)
+        for excerpt in shown:
+            for value in (PERSON, secret, mail, "555", "4711"):
+                self.assertNotIn(value, excerpt)
+        self.assertIn('`/v2/x`', shown)
+
     def test_one_record_per_framework_of_a_page(self):
         _, records = self.study(self.put("a.html", '<script>window.__NUXT__={}</script>'))
         self.assertEqual([(r["key"], r["source"]["line"]) for r in records], [("nuxt", 1)])
@@ -610,11 +646,11 @@ class GuardTest(Project):
                 self.assertEqual(list(jsscan.endpoint_literals(f'a="{url}"')), [])
                 got = self.js(f'a="{url}";fetch("{url}");')
                 self.assertEqual(got, {})
-        self.assertEqual([v for _, v in jsscan.endpoint_literals(
+        self.assertEqual([v for _, _, v in jsscan.endpoint_literals(
             'a="https://u:p' '@' 'ssw' '@' 'h.test/x";b="https://api.x.test/u/jane' '@' 'x.com";'
             'c="http://' '@' '/x";d="https://h.test/a;k=1#f"')],
             ["https://h.test/x", "https://api.x.test/u/{id}", "https://h.test/a"])
-        self.assertEqual(jsscan.endpoint_literals("a='/api/u/a" "@" "b.cd;k=1?q'").__next__()[1], "/api/u/{id}")
+        self.assertEqual(jsscan.endpoint_literals("a='/api/u/a" "@" "b.cd;k=1?q'").__next__()[2], "/api/u/{id}")
         _, got = self.har([FT.har_entry("GET", "https://ad:12#TAIL" "@" "h.test/")])
         self.assertEqual(got, {})
 
@@ -680,6 +716,16 @@ class GuardTest(Project):
         shape = got["web.payload-shape"]["GET a.test/x response"]["data"]["shape"]
         self.assertEqual(shape, {"{id}": {"a": "number", "b": "string", "c": "boolean"}, "jane_roe": "number",
                                  "list": [{"{id}": "number"}]})
+
+    def test_long_field_names_stay_as_keys(self):
+        stay = ["notificationPreferences", "two_factor_authentication_enabled", "shippingAddressPostalCode",
+                "a-very-long-field-name-of-words", "deadbeefcafe", "abcdefabcdefabc"]
+        ids = ["a8f3c2d19b7e4f60", "deadbeefdeadbeef", "123e4567-e89b-12d3-a456-426614174000",
+               "abcdefab-cdef-abcd-efab-cdefabcdefab", "Zk3mQ9xTaLpWvNcRbHdYfGs1", "42", "jane" "@" "b.co"]
+        body = dict({k: True for k in stay}, **{k: 1 for k in ids})
+        _, got = self.har([FT.har_entry("GET", "https://a.test/x", resp_mime="application/json", resp_body=body)])
+        shape = got["web.payload-shape"]["GET a.test/x response"]["data"]["shape"]
+        self.assertEqual(sorted(shape), sorted(stay + ["{id}"]))
 
     def test_query_values_written_as_names(self):
         token = "dGVzdHRva2VudGVzdHRva2Vu"
@@ -753,7 +799,7 @@ class GuardTest(Project):
         self.assertMasked("x://u:" + "p" * 100 + at + "h", "ppp")
         self.assertMasked("x://us:p" + at + "ssTAIL" + at + "h/a", "ssTAIL")
         self.assertEqual(jsscan.mask("?a=Z&"), "?a=*&")
-        self.assertEqual([v for _, v in jsscan.endpoint_literals('a="/api/x?k=QQ";b="/api/y#QQ"')], ["/api/x", "/api/y"])
+        self.assertEqual([v for _, _, v in jsscan.endpoint_literals('a="/api/x?k=QQ";b="/api/y#QQ"')], ["/api/x", "/api/y"])
         got = self.js('fetch("/api/a#' + "x" * 400 + '");fetch("/api/b?' + "y" * 3000 + '");')
         self.assertEqual(set(got["web.api-call"]), {"ANY /api/a"})  # a literal is at most 2048 characters (6.2 rule 7)
 
