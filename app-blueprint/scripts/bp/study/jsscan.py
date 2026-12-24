@@ -143,23 +143,23 @@ def path_of(path):
 
 
 def _split_url(url):
-    """(scheme, host with its port, rest) of an absolute URL, the user part removed; None when the URL has no usable
-    host or when one cannot tell where a user part ends (a password with '#', '?' or '/' in it). No part of a user
-    part is ever returned."""
+    """(scheme, host with its port, rest) of an absolute URL, or None when it cannot be read safely. The authority is
+    what stands between '://' and the first '/', '?' or '#'. A user part (up to its last '@') is dropped and never
+    returned. What is left must be a host, or host:port with a port from 1 to 65535 (in a JavaScript literal also a
+    ${...} or {...} placeholder); what comes after the authority does not matter."""
     scheme, sep, rest = url.partition("://")
     end = min([i for i in (rest.find(c) for c in "/?#") if i >= 0], default=len(rest))
     authority, tail = rest[:end], rest[end:]
     host = authority.rsplit("@", 1)[-1]
     name, colon, port = host.rpartition(":")
     if not colon or "]" in port:
-        name, port = host, ""
+        name, colon, port = host, "", ""
     if not sep or not name or not all(c.isalnum() or c in ".-_[]:{}$" for c in name):
         return None
-    if port and not (port.isascii() and port.isdigit()) and not port.startswith(("{", "${")):
+    if ":" in name and not name.startswith(("[", "{", "$")):
         return None
-    if "@" in tail:  # a later '@': only a plain dotted host followed by a path is certainly not a cut user part
-        plain = not port and ("." in name or name == "localhost" or name.startswith("["))
-        if "@" in authority or not tail.startswith("/") or not plain:
+    if colon and not (port.startswith(("{", "${")) and port.endswith("}")):
+        if not (0 < len(port) <= 5 and port.isascii() and port.isdigit() and 0 < int(port) <= 65535):
             return None
     return scheme, host, tail
 
@@ -188,7 +188,7 @@ def _userinfo_spans(text):
                 break
             j += 1
         end = inside
-        if last > inside and _split_url("x://" + text[start:j]) is None:
+        if last > inside and (inside >= 0 or _split_url("x://" + text[start:j]) is None):
             end = last  # where the user part ends cannot be told: cover up to the last '@'
         if end > start:
             yield start, end
@@ -496,28 +496,31 @@ def _call_target(value, quote):
 def _hidden_in_url(value, offset):
     """The spans of a URL or path literal (which starts at offset) that an excerpt covers: the query, the fragment,
     ';name=value' parameters, and everything from the first interpolation that is more than a dotted name."""
-    spans, plain, pos = [], value, 0
+    spans, pieces, pos = [], [], 0
     while True:
-        i = plain.find("${", pos)
+        i = value.find("${", pos)
         if i < 0:
             break
-        j = plain.find("}", i + 2)
-        name = plain[i + 2:j].replace("?.", ".") if j >= 0 else ""
+        j = value.find("}", i + 2)
+        name = value[i + 2:j].replace("?.", ".") if j >= 0 else ""
         if not name or not all(c.isalnum() or c in "_$." for c in name):
             spans.append((i + 2, len(value)))
             break
-        plain = plain[:i] + "x" * (j + 1 - i) + plain[j + 1:]
+        pieces += [value[pos:i], "x" * (j + 1 - i)]  # a plain name: nothing in it separates anything
         pos = j + 1
+    plain = "".join(pieces) + value[pos:]
     cut = min([i for i in (plain.find("?"), plain.find("#")) if i >= 0], default=-1)
     if cut >= 0:
         spans.append((cut + 1, len(value)))
-    i = plain.find(";")
-    while i >= 0:
-        end = plain.find("/", i)
-        end = len(value) if end < 0 else end
-        if "=" in plain[i:end]:
-            spans.append((i + 1, end))
-        i = plain.find(";", end)
+    pos = 0
+    for seg in plain.split("/"):  # ';' may be written %3B and '=' %3D: what path_of drops
+        low = seg.replace("%3B", "%3b")
+        marks = [(k, n) for k, n in ((low.find(";"), 1), (low.find("%3b"), 3)) if k >= 0]
+        if marks:
+            k = sum(min(marks))
+            if "=" in seg[k:] or "%3d" in seg[k:].lower():
+                spans.append((pos + k, pos + len(seg)))
+        pos += len(seg) + 1
     return [(offset + s, offset + e) for s, e in spans if e > s]
 
 
@@ -572,8 +575,9 @@ def _is_file_path(value):
     return value.startswith("/Users/") and len(parts) > 2 and parts[1][0] not in ":{[*$<("
 
 
-def _route(t, offset, value, relative, spans):
-    """One web.route from a path literal; a path without a leading '/' only when `relative` allows it."""
+def _route(t, offset, value, relative, spans, raw, at):
+    """One web.route from a path literal; a path without a leading '/' only when `relative` allows it. value is the
+    path as it is keyed; raw is the literal as written, which starts at `at` and is what the excerpt hides parts of."""
     if _is_file_path(value):
         t.left_out += 1
         return
@@ -585,17 +589,15 @@ def _route(t, offset, value, relative, spans):
             return
         data = {"relative": True}
     key = keys.path_template(path_of(value))
-    at = t.text.find(value, offset, spans[-1][1]) if value else -1
-    t.add("web.route", key, f"The app has the route {key}.", offset, data, spans,
-          _hidden_in_url(value, at) if at >= 0 else [])
+    t.add("web.route", key, f"The app has the route {key}.", offset, data, spans, _hidden_in_url(raw, at))
 
 
 def _routes(t):
     for g, m in t.matches(_PATH_KEY):
         if t.before(g) in _WORD:
             continue
-        value, quote, _ = _literal(m)
-        _route(t, g, _interpolate(value) if quote == "`" else value, True, [(g, g + len(m.group(0)))])
+        value, quote, at = _literal(m)
+        _route(t, g, _interpolate(value) if quote == "`" else value, True, [(g, g + len(m.group(0)))], value, g + at)
     for g, m in t.matches(_PATH_BACKSLASH):
         if t.before(g) not in _WORD:
             t.left_out += 1
@@ -603,17 +605,18 @@ def _routes(t):
         value, _, at = _literal(m)
         if value.startswith("/"):
             name = g + m.group(0).rfind("path", 0, at)
-            _route(t, g, value, False, [(g, g + len("<Route")), (name, g + len(m.group(0)))])
+            _route(t, g, value, False, [(g, g + len("<Route")), (name, g + len(m.group(0)))], value, g + at)
     manifest = next(t.matches(_MANIFEST), None)
     if manifest is not None:
         for g, m in t.matches(_MANIFEST_KEY):
             if g > manifest[0]:
-                _route(t, g, m.group(1) or m.group(2), False, [(g, g + len(m.group(0)))])
+                value = m.group(1) or m.group(2)
+                _route(t, g, value, False, [(g, g + len(m.group(0)))], value, g + 1)
     for g, m in t.matches(_NEXT_ASSIGN):
         start = g + len(m.group(0))
         found = _NEXT_PAGE.search(t.text, start, start + 4096)
         if found:
-            _route(t, found.start(), found.group(1), False, [found.span()])
+            _route(t, found.start(), found.group(1), False, [found.span()], found.group(1), found.start(1))
 
 
 def _flag(t, offset, name, end):

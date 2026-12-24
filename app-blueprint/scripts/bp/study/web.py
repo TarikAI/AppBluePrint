@@ -244,11 +244,6 @@ def _sets_cookie(response):
     return bool(_list(response.get("cookies"))) or any(n == "set-cookie" for n, _ in _headers(response))
 
 
-def _is_id(text):
-    """True for what concrete templating writes as {id}: digits, a UUID, 16+ hex or 20+ base64url characters."""
-    return bool(text) and not any(c in "/?#" for c in text) and keys.path_template(text, concrete=True) == "/{id}"
-
-
 def _is_id_key(key):
     """True for a JSON key that is an identifier or holds an e-mail address: all digits, a UUID, 16 or more hex
     characters, or 20 or more base64url characters with at least one digit. A long key of letters, '_' and '-' is a
@@ -265,25 +260,28 @@ def _is_id_key(key):
 
 
 def _is_value(name):
-    """A query "name" that is really a value: it, or a part of it between dots or slashes, would be templated, with or
-    without base64 padding."""
+    """A query "name" that is really a value: the whole holds an e-mail address, or a part of it between dots or
+    slashes is id-like (_is_id_key). In a dotted name a number of up to four digits is an index ('page.1')."""
     plain = name.replace("%3D", "=").replace("%3d", "=").rstrip("=")
-    return any(_is_id(p.rstrip("=")) for p in [plain] + plain.replace("/", ".").split("."))
+    parts = plain.replace("/", ".").split(".")
+    if jsscan.hide_emails(plain) != plain:
+        return True
+    return any(_is_id_key(p.rstrip("=")) and not (len(parts) > 1 and p.isdigit() and len(p) <= 4) for p in parts)
 
 
 def _query_names(f, request, url):
-    """The names of the query parameters. A bare token is not a name: one written without '=' (no value field, or so in
-    the URL) or one that looks like a value (_is_value); it is counted. An e-mail address is hidden."""
+    """The names of the query parameters that were sent with '='. A token written without '=' (no value field, or so
+    in the URL) is not a name, and a name that looks like a value (_is_value) is not kept: both are counted."""
     bare = {unquote_plus(p) for p in urlsplit(url).query.split("&") if p and "=" not in p}
     for q in _list(request.get("queryString")):
         q = _obj(q)
         name = q.get("name")
         if not isinstance(name, str) or not name:
             continue
-        if not isinstance(q.get("value"), str) or name in bare or _is_value(name) or len(name) > 100:
+        if not isinstance(q.get("value"), str) or name in bare or len(name) > 100 or _is_value(name):
             f.queries += 1
             continue
-        yield jsscan.hide_emails(name)
+        yield name
 
 
 def _merge(a, b):
@@ -340,7 +338,7 @@ def _har(f, doc, pieces):
         f.em.skip(f.rel, "malformed", "a .har file without a log.entries list")
         return
     endpoints, shapes, auth, hosts, pages, page_hosts = {}, {}, {}, {}, {}, {}
-    ignored = 0
+    ignored = unsafe = 0
     for index, entry in enumerate(entries):
         f.em.budget.check_time()
         entry = _obj(entry)
@@ -355,7 +353,11 @@ def _har(f, doc, pieces):
             continue
         target = _url(url)
         if target is None:
-            ignored += 1
+            scheme, sep, _ = url.partition("://")
+            if sep and scheme.lower() in _SCHEMES:
+                unsafe += 1
+            else:
+                ignored += 1
             continue
         host, path, untemplated = target
         verb = keys.route_key(method, "/").split(" ", 1)[0]
@@ -401,6 +403,8 @@ def _har(f, doc, pieces):
             step["cookie"] = step["cookie"] or _sets_cookie(response)
     if ignored:
         f.em.note(f"{ignored} HAR entries without an http or websocket URL were not recorded")
+    if unsafe:
+        f.em.note(f"{unsafe} URLs could not be read safely and were left out")
     for key in sorted(endpoints):
         e = endpoints[key]
         f.emit("web.endpoint", key, f"The app requests {key}.",

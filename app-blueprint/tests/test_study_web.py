@@ -228,7 +228,8 @@ class BehaviourTest(Project):
         self.assertEqual({k: (v["data"]["order"], v["data"]["auth-scheme"]) for k, v in got["web.auth-step"].items()},
                          {"GET a.test/oauth/token": (1, "Bearer"), "GET a.test/login": (2, None)})
         self.assertEqual(set(got["web.host"]), {"b.test"})
-        self.assertIn("3 HAR entries without an http or websocket URL were not recorded", study["coverage"]["notes"])
+        self.assertIn("2 HAR entries without an http or websocket URL were not recorded", study["coverage"]["notes"])
+        self.assertIn("1 URLs could not be read safely and were left out", study["coverage"]["notes"])
         # two page hosts, equally often: the lowest in sort order is the page host
         page = [FT.har_entry("GET", f"https://{h}/", resp_mime="text/html", resp_body="<p>") for h in ("z.test", "y.test")]
         _, got = self.har(page)
@@ -576,6 +577,99 @@ class ExcerptTest(Project):
 
 
 class GuardTest(Project):
+    def test_parts_of_a_path_an_excerpt_hides(self):
+        _, records = self.study(self.put("a.js", 'o.post("/api/b#AbC123tok");a="https://a.test/api/c?QqRr99tok";'
+                                                 'fetch("/api/a%3Bsid=ZZTOP");o.get("/api/d%3bv1;k%3Dsecretv/e");\n'
+                                                 'fetch("/api/f;v1%3Bsid=QQTOP")'))
+        shown = excerpts(records)
+        self.assertEqual(len(shown), 5)
+        for value in ("AbC123tok", "QqRr99tok", "ZZTOP", "secretv", "QQTOP"):
+            self.assertNotIn(value, self.stored())
+        self.assertIn('fetch("/api/a%3B*********"', shown["web.api-call", "ANY /api/a"])
+
+    def test_the_page_of_next_data_without_query_and_fragment(self):
+        _, records = self.study(self.put("n.html", '<script id="__NEXT_DATA__">{"page":"/p?tok#SEKRET"}</script>'))
+        self.assertEqual([r["key"] for r in records if r["kind"] == "web.route"], ["/p"])
+        for value in ("tok#", "SEKRET"):
+            self.assertNotIn(value, self.stored())
+
+    def test_lists_under_one_id_key_keep_an_item_type(self):
+        _, got = self.har([FT.har_entry("GET", "https://a.test/x", resp_mime="application/json",
+                                        resp_body={"1": [], "2": [3]})])
+        self.assertEqual(got["web.payload-shape"]["GET a.test/x response"]["data"]["shape"]["{id}"],
+                         self.shape_of([3]))
+
+    def shape_of(self, value):
+        return web.keys.json_shape_info(value)[0]
+
+    def test_a_mask_covers_a_user_part_that_may_reach_into_the_path(self):
+        self.assertNotIn("TAILX", jsscan.mask("x://u:p" "@" "ss.test/TAILX" "@" "h"))
+
+    def test_drive_marks_and_backslash_paths(self):
+        self.assertIsNone(web._segments("webpack:///C|/x/y.js"))
+        self.assertIsNone(web._segments("a/C|/y.js"))
+        self.assertIsNone(web._segments("C|janeroe/a.js"))
+        got = self.js('a={filepath:"a\\b"};')
+        self.assertEqual(got, {})
+        study, _ = self.har([])
+        study, _ = self.study(self.put("w.js", 'a={filepath:"a\\b"};'))
+        self.assertNotIn("name a file", " ".join(study["coverage"]["notes"]))
+
+    def test_dotted_query_names_and_indexes(self):
+        stay = ["include_ext_alt_text", "include_profile_interstitial_type", "code_challenge_method",
+                "sort_by_created_at_desc", "filters.0.name", "page.1", "a.2024.b"]
+        drop = ["42", "a.12345", "deadbeefdeadbeef", "x.123e4567-e89b-12d3-a456-426614174000",
+                "Zk3mQ9xTaLpWvNcRbHdYfGs1", "f.jane" "@" "b.co"]
+        e = FT.har_entry("GET", "https://a.test/x")
+        e["request"]["queryString"] = [{"name": n, "value": "1"} for n in stay + drop]
+        study, records = self.study(self.put("q.har", json.dumps({"log": {"entries": [e]}})))
+        self.assertEqual(by_kind(records)["web.endpoint"]["GET a.test/x"]["data"]["queryParams"], sorted(stay))
+        self.assertIn(f"{len(drop)} query parameters that are a value written as a name were not recorded",
+                      study["coverage"]["notes"])
+
+    def test_no_canary_in_a_part_an_excerpt_hides(self):
+        rng = random.Random(20261224)
+        planted = []
+
+        def canary():
+            planted.append(f"Zq{len(planted)}canaryQz")
+            return planted[-1]
+
+        def path(q):  # q: a quote that does not end the literal around it
+            base = rng.choice(["/api/u", "/v2/u", "/u/p"])
+            if rng.random() < 0.7:
+                base += rng.choice([lambda: f"/${{a||{q}{canary()}{q}}}",
+                                    lambda: f"/${{login({q}bob{q},{q}{canary()}{q})}}/z",
+                                    lambda: f"/${{x ? {q}{canary()}{q} : y}}"])()
+            tail = rng.choice([lambda: f"?{canary()}", lambda: f"?k={canary()}", lambda: f"#{canary()}",
+                               lambda: f";sid={canary()}", lambda: f"%3Bsid={canary()}",
+                               lambda: f";v%3Dq;t%3D{canary()}/w", lambda: f";a=1;b={canary()}?c={canary()}"])
+            return base + tail()
+
+        forms = ["path:{t}", "<Route path={t}>", "fetch({t})", "o.post({t})", 'x.open("GET",{t})', "a={t};",
+                 "self.__BUILD_MANIFEST={{{d}:[s]}}", '__NEXT_DATA__ = {{"page":{d}}}', 't("a.b",{t})',
+                 'isEnabled("f", {t})', 'fetch({t},{{method:"PUT"}})']
+        texts = []
+        for _ in range(400):
+            parts = []
+            for _ in range(rng.randint(1, 4)):
+                quote = rng.choice("\"'`")
+                other = "'" if quote != "'" else '"'
+                literal = path(other)
+                if rng.random() < 0.2:
+                    literal = "https://h.test" + literal
+                text = rng.choice(forms)
+                double = '"' + path("'").replace("\\", "") + '"'
+                parts.append(text.format(t=quote + literal + quote, d=double))
+            texts.append(rng.choice([";", "\n", " "]).join(parts))
+        for i, text in enumerate(texts):
+            self.put(f"fz/{i}.js", text)
+        self.put("fz/all.html", "".join(f"<script>{t}</script>" for t in texts[:100]))
+        _, records = self.study(self.tmp / "in" / "fz")
+        self.assertGreater(len(records), 500)
+        self.assertGreater(len({r["kind"] for r in records}), 1)
+        stored = self.stored()
+        self.assertEqual([c for c in planted if c in stored], [])
     """One test for each guard that protects privacy or a rule of the contract."""
 
     js = BehaviourTest.js
@@ -638,9 +732,9 @@ class GuardTest(Project):
         self.assertMasked("x://q" "@" "h.test", "q" "@")
         self.assertMasked("x://us:p" "@" "ssTAIL" "@" "h.test/a", "ssTAIL")
         for url in ("https://ad:S3cr#et1" "@" "db.test/x", "https://ad:S3c?ret" "@" "h/x", "https://ad:S3/cr" "@" "h/x",
-                    "https://ad:12#TAIL" "@" "h.test/", "https://ad:12/TAIL" "@" "h.test/",
-                    "https://ad.min:12/TAIL" "@" "h.test/", "https://ad:S3/api/TAIL" "@" "h.test/",
-                    "https://u:p" "@" "ss/TAIL" "@" "h.test/"):
+                    "https://ad:123456/TAIL" "@" "h.test/", "https://ad:0/TAIL" "@" "h.test/",
+                    "https://ad:/TAIL" "@" "h.test/", "https://ad:S3/api/TAIL" "@" "h.test/",
+                    "https://ad:pw:12/TAIL" "@" "h.test/"):
             with self.subTest(url=url):
                 self.assertMasked(url, url[8:url.rindex("@")])
                 self.assertEqual(list(jsscan.endpoint_literals(f'a="{url}"')), [])
@@ -651,8 +745,33 @@ class GuardTest(Project):
             'c="http://' '@' '/x";d="https://h.test/a;k=1#f"')],
             ["https://h.test/x", "https://api.x.test/u/{id}", "https://h.test/a"])
         self.assertEqual(jsscan.endpoint_literals("a='/api/u/a" "@" "b.cd;k=1?q'").__next__()[2], "/api/u/{id}")
-        _, got = self.har([FT.har_entry("GET", "https://ad:12#TAIL" "@" "h.test/")])
+        study, got = self.har([FT.har_entry("GET", "https://ad:S3#TAIL" "@" "h.test/"),
+                               FT.har_entry("GET", "https://ad:S3cr"), FT.har_entry("GET", "data:x,y")])
         self.assertEqual(got, {})
+        self.assertIn("2 URLs could not be read safely and were left out", study["coverage"]["notes"])
+        self.assertIn("1 HAR entries without an http or websocket URL were not recorded", study["coverage"]["notes"])
+
+    def test_ports_and_one_label_hosts_with_a_later_at_sign(self):
+        at = "@"
+        urls = [f"http://localhost:5173/{at}vite/client", f"http://localhost:3000/node_modules/{at}scope/p/i.js",
+                f"https://api.test:8443/users?email=a{at}x.com", f"http://intranet/users/x?e=a{at}b.cd",
+                "https://[::1]:8080/y", "https://h.test:65535/z"]
+        study, got = self.har([FT.har_entry("GET", u) for u in urls])
+        self.assertEqual(set(got["web.endpoint"]), {
+            f"GET localhost:5173/{at}vite/client", f"GET localhost:3000/node_modules/{at}scope/p/i.js",
+            "GET api.test:8443/users", "GET intranet/users/x", "GET [::1]:8080/y", "GET h.test:65535/z"})
+        self.assertNotIn("could not be read", " ".join(study["coverage"]["notes"]))
+        self.assertEqual(jsscan.mask(f'"{urls[0]}"'), f'"{urls[0]}"')
+        self.assertEqual([v for _, _, v in jsscan.endpoint_literals(f'a="https://ad.min?TAIL{at}h/x"')],
+                         ["https://ad.min"])
+
+    def test_an_address_that_is_no_host_and_port(self):
+        for url in ("https://admin:S3cret", "https://admin:65536", "https://admin:", "https://a:b:80/x",
+                    "https://admin:{S3cr#x", "https://us!er/x", "https://a;b=c/x"):
+            with self.subTest(url=url):
+                self.assertEqual(list(jsscan.endpoint_literals(f'a="{url}"')), [])
+        got = [v for _, _, v in jsscan.endpoint_literals('a=`https://api.test:${port}/a`;b="https://api.test:{p}/b"')]
+        self.assertEqual(got, ["https://api.test:${port}/a", "https://api.test:{p}/b"])
 
     def test_email_addresses_however_written(self):
         forms = ["jane" "@" "example.com", "jane%40example.com", "jane%2540example.com", "jane\\u0040example.com",
@@ -703,7 +822,7 @@ class GuardTest(Project):
     def test_source_folders_that_would_name_a_person(self):
         doc = {"sources": ["C:janeroe/a.js", "webpack:///C:/janeroe/a.js", "a/C:/janeroe/b.js",
                            "webpack:///C|/Users/" "janeroe/a.js", "C|/janeroe/a.js", "users/janeroe/p/a.js",
-                           "HOME/janeroe/p/a.js", "https://ad:12#janeroe" "@" "h.test/a.js"]}
+                           "HOME/janeroe/p/a.js", "https://ad:S3#janeroe" "@" "h.test/a.js"]}
         _, records = self.study(self.put("a.map", json.dumps(doc)))
         self.assertEqual({r["key"]: r["data"]["sources"] for r in records}, {"(outside)": 8})
 
@@ -807,7 +926,7 @@ class GuardTest(Project):
         e = FT.har_entry("GET", "https://a.test/x")
         e["request"]["queryString"] = [{"name": "jane" "@" "b.co", "value": "1"}, {"name": "n n" * 40, "value": "1"}]
         _, records = self.study(self.put("q.har", json.dumps({"log": {"entries": [e]}})))
-        self.assertEqual(by_kind(records)["web.endpoint"]["GET a.test/x"]["data"]["queryParams"], ["<email>"])
+        self.assertEqual(by_kind(records)["web.endpoint"]["GET a.test/x"]["data"]["queryParams"], [])
 
     def test_each_record_found_looks_at_the_time(self):
         real, calls = safety.Budget.check_time, []
