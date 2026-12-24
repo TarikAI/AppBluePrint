@@ -7,12 +7,14 @@ and lanes arriving one by one. CLI tests run the launcher of a copy of the skill
 workstream's files and the stand-ins they name (isolated_launcher), so they hold whatever sibling modules exist.
 """
 import atexit
+import errno
 import io
 import json
 import os
 import random
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1880,6 +1882,178 @@ class LaneFileTest(TempProject):
                 self.assertEqual(outside.read_text(encoding="utf-8"), "keep\n")
                 self.assertTrue(self.tmp.is_dir())
 
+    def study_files(self, sid="S-g"):
+        """What is stored: (evidence, graph or None, study) as bytes."""
+        folder = self.path(sid).parent
+        return tuple((folder / n).read_bytes() if (folder / n).exists() else None
+                     for n in ("evidence.jsonl", "graph.json", "study.json"))
+
+    def new_run(self, graph):
+        def run(target, em, opts):
+            em.emit("stub.file", "new", "A new file.", path="new.js", digest=None)
+            if graph:
+                em.file("graph.json", {"files": ["new"]})
+        return run
+
+    def test_a_removal_that_fails_leaves_the_whole_old_study(self):
+        """New evidence never stands beside an old graph: the old graph goes first, and when it cannot go nothing is
+        written, whether or not this run gives a graph."""
+        self.study(self.give())
+        before = project_text(self.root)
+        real = os.unlink
+
+        def refuse(path, *args, **kw):
+            if str(path).endswith("graph.json"):
+                raise OSError(errno.EBUSY, "Device or resource busy")
+            return real(path, *args, **kw)
+        for graph in (True, False):
+            with mock.patch.object(os, "unlink", refuse), self.assertRaises(BlueprintError) as cm:
+                self.study(self.new_run(graph), replace=True)
+            self.assertEqual(cm.exception.error, "write-failed")
+            self.assertIn("nothing was written", cm.exception.message)
+            self.assertEqual(project_text(self.root), before, graph)
+
+    @unittest.skipUnless(os.name == "nt", "a read-only file can be removed elsewhere")
+    def test_a_read_only_graph_leaves_the_whole_old_study(self):
+        self.study(self.give())
+        before = project_text(self.root)
+        os.chmod(self.path(), stat.S_IREAD)
+        try:
+            for graph in (True, False):
+                with self.assertRaises(BlueprintError) as cm:
+                    self.study(self.new_run(graph), replace=True)
+                self.assertEqual(cm.exception.error, "write-failed")
+                self.assertEqual(project_text(self.root), before, graph)
+        finally:
+            os.chmod(self.path(), stat.S_IWRITE | stat.S_IREAD)
+
+    def test_a_write_that_fails_never_leaves_an_old_graph_beside_new_evidence(self):
+        real = evidence.write_text
+        for n, stop in enumerate(("evidence.jsonl", "graph.json", "study.json")):
+            sid = f"S-w{n}"
+            self.study(self.give(), sid=sid)
+            old = self.study_files(sid)
+
+            def write(path, text, stop=stop):
+                if path.name == stop:
+                    raise BlueprintError("write-failed", "disk full")
+                return real(path, text)
+            with mock.patch.object(evidence, "write_text", write), self.assertRaises(BlueprintError):
+                self.study(self.new_run(True), sid=sid, replace=True)
+            got = self.study_files(sid)
+            self.assertEqual(got[2], old[2], stop)
+            self.assertEqual(got[0] == old[0], stop == "evidence.jsonl", stop)
+            if stop == "study.json":
+                self.assertEqual(json.loads(got[1]), {"files": ["new"]})
+            else:
+                self.assertIsNone(got[1], stop)
+
+    def test_nothing_is_removed_through_a_study_folder_that_is_a_link(self):
+        self.study(self.give())
+        folder, outside = self.path().parent, self.tmp / "elsewhere"
+        os.rename(folder, outside)
+        try:
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(outside), str(folder))
+            else:
+                os.symlink(outside, folder, target_is_directory=True)
+        except OSError:
+            self.skipTest("no links here")
+        before = {p.name: p.read_bytes() for p in outside.iterdir()}
+        for graph in (True, False):
+            with self.assertRaises(BlueprintError) as cm:
+                self.study(self.new_run(graph), replace=True)
+            self.assertEqual(cm.exception.error, "write-failed")
+            self.assertEqual({p.name: p.read_bytes() for p in outside.iterdir()}, before)
+
+    def test_a_number_that_is_not_finite_is_null(self):
+        self.study(self.give({"m": [float("nan"), float("inf"), float("-inf"), 1.5]}))
+
+        def refuse(name):
+            raise AssertionError(name)
+        got = json.loads(self.path().read_text(encoding="utf-8"), parse_constant=refuse)
+        self.assertEqual(got, {"m": [None, None, None, 1.5]})
+
+    def test_a_lone_surrogate_is_cleaned_and_the_graph_is_stored(self):
+        bad = "a" + chr(0xD800) + "b"
+        s = self.study(self.give({"routes": {bad: ["GET /" + bad]}}))
+        clean = safety.clean_text(bad)
+        self.assertEqual(json.loads(self.path().read_text(encoding="utf-8")), {"routes": {clean: ["GET /" + clean]}})
+        self.assertEqual(s["coverage"]["skipped"], {})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "file names are text here")
+    def test_a_file_name_that_is_not_utf8(self):
+        name = os.fsdecode(b"a" + bytes([0xFF]) + b".js")
+        self.put("src/a.js", "a" + chr(10))
+        (self.root / "src" / name).write_text("x", encoding="utf-8")
+        paths = []
+
+        def run(target, em, opts):
+            files = list(target.files())
+            self.assertIn(name, files)
+            rid = em.emit("stub.file", "a", "A file.", path=name, digest=None)
+            paths.append(em.records[rid]["source"]["path"])
+            em.file("graph.json", {"files": files, "imports": {name: [name]}})
+        s = self.study(run)
+        got = json.loads(self.path().read_text(encoding="utf-8"))
+        self.assertIn(paths[0], got["files"])
+        self.assertEqual(got["imports"], {paths[0]: paths})
+        self.assertEqual(s["coverage"]["skipped"], {})
+
+    def test_the_note_of_a_file_not_stored_is_always_kept(self):
+        def run(target, em, opts):
+            for n in range(engine.NOTES_MAX + 5):
+                em.note(f"note {n}")
+            self.assertIs(em.file("graph.json", {"files": ["x" * 100]}), False)
+        with mock.patch.dict(safety.LIMITS, {"laneFileBytes": 50}):
+            s = self.study(run)
+        self.assertTrue([n for n in s["coverage"]["notes"] if n.startswith("graph.json is larger than")])
+
+    def test_a_path_that_was_emitted_but_not_listed_is_a_path(self):
+        k1, k2 = FT.SECRETS["aws-key"], FT.SECRETS["aws-key"][:-1] + "Q"
+        inner = [f"app.asar!/{k}/x.js" for k in (k1, k2)]  # a member of an archive: files() never gives it
+        shown = []
+
+        def run(target, em, opts):
+            for rel in inner:
+                shown.append(em.records[em.emit("stub.file", rel, "A file.", path=rel, digest=None)]["source"]["path"])
+            em.file("graph.json", {"files": inner[::-1]})
+        self.study(run)
+        self.assertEqual(len(set(shown)), 2)
+        self.assertEqual(json.loads(self.path().read_text(encoding="utf-8"))["files"], shown[::-1])
+
+    @unittest.skipUnless(hasattr(sys, "get_int_max_str_digits"), "no limit on whole numbers as text here")
+    def test_a_number_too_long_to_write_is_a_lane_bug(self):
+        self.study(self.give())
+        before = project_text(self.root)
+        with self.assertRaises(RuntimeError):
+            self.study(lambda target, em, opts: em.file("graph.json", {"a": 10 ** 5000}), replace=True)
+        self.assertEqual(project_text(self.root), before)
+
+    def test_many_keys_that_scrub_to_one_text(self):
+        key, count = FT.SECRETS["aws-key"], 12000
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        names = [f"GET /{key[:-3]}{letters[n // 676 % 26]}{letters[n // 26 % 26]}{letters[n % 26]}" for n in range(count)]
+        first = "GET /<secret:aws-key>"
+        taken = f"{first}~3"  # a key that has this text by itself keeps it
+        self.study(self.give({"m": {taken: "own", **{k: n for n, k in enumerate(names)}}}))
+        got = json.loads(self.path().read_text(encoding="utf-8"))["m"]
+        want = [taken, first, f"{first}~2"] + [f"{first}~{n}" for n in range(4, count + 2)]
+        self.assertEqual(list(got), want)
+        self.assertEqual(list(got.values()), ["own", *range(count)])
+
+    def test_the_brackets_count_toward_the_cap(self):
+        """The running count of a file made of brackets only is its size, so it stops before the copy is built."""
+        for data in ({"a": [[], {}, [[]], {"b": []}], "c": {}}, {}):
+            size = len(evidence.dump_json(data).encode("utf-8"))
+            with mock.patch.object(evidence, "dump_json", wraps=evidence.dump_json) as dump:
+                for cap, want in ((size, True), (size - 1, False)):
+                    em = engine.Emitter("S-g", ".", safety.Budget({"laneFileBytes": cap}), "tool:source@2.0.0")
+                    em.lane = "source"
+                    self.assertIs(em.file("graph.json", data), want)
+            self.assertEqual(dump.call_count, 1, "refused by the count, not by the finished text")
+
     def test_commit_takes_only_names_of_the_list(self):
         s = self.study(self.give())
         with self.assertRaises(RuntimeError):
@@ -2001,12 +2175,22 @@ class ArtifactTest(TempProject):
 
     def test_a_path_or_no_name_is_refused_never_cut(self):
         em = self.emitter()
-        bad = ["/opt/app/lib.so", "a/b", "a/", "C:" + BS + "app" + BS + "x.exe", BS * 2 + "host" + BS + "x", "", "a\nb", 5, ["x"], "n" * 256]
+        bad = ["/opt/app/lib.so", "a/b", "a/", "C:" + BS + "app" + BS + "x.exe", BS * 2 + "host" + BS + "x", "", "a\nb", 5, ["x"], "n" * 256,
+               " ", chr(0xA0), chr(0x200B), " " + chr(0xFEFF) + chr(0x3000), ".", "..", "C:", "c:x.exe"]
         for value in bad:
             self.assertIsNone(self.emit(em, value), value)
         self.assertEqual((em.records, em.coverage["skipped"]), ({}, {"malformed": len(bad)}))
         self.assertNotIn("lib.so", json.dumps(em.coverage))
         self.assertIsNotNone(self.emit(em, "n" * 255))
+        for good in ("...", ".hidden", " a", "x" + chr(0x200B), "ab:c", "1:x"):
+            rid = self.emit(em, good)
+            self.assertEqual(em.records[rid]["source"]["artifact"], good)
+
+    def test_the_targets_own_name_is_not_held_to_it(self):
+        """A folder target is stored as "."; a file may have any name its system allows."""
+        for name in (".", "C:x.exe", " "):
+            em = engine.Emitter("S-i", name, safety.Budget(), "import:rea")
+            self.assertEqual(em.records[self.emit(em, None)]["source"]["artifact"], name)
 
 
 class ResolversTest(TempProject):

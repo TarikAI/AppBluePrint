@@ -13,7 +13,9 @@ subprocess: whether a folder is tracked by git is decided by the caller (`tracke
 import hashlib
 import math
 import os
+import re
 import stat
+import unicodedata
 from pathlib import Path
 
 from bp import core, evidence
@@ -171,6 +173,14 @@ def _note_text(text):
     return safety.one_line(redact(safety.scrub(safety.clean_text(str(text)))[0]))[:NOTE_LEN]
 
 
+def _bare_name(v):
+    """True for a value that can be a file's name (6.3 G3): not blank once spaces and format characters are taken out,
+    not "." or "..", no drive prefix, at most 255 characters. Separators are refused by the record rules."""
+    if not isinstance(v, str) or len(v) > ARTIFACT_MAX or v in (".", "..") or re.match(r"[A-Za-z]:", v):
+        return False
+    return not all(c.isspace() or unicodedata.category(c) == "Cf" for c in v)
+
+
 class _TooLarge(Exception):
     """A lane's file is over its cap (Emitter.file)."""
 
@@ -232,8 +242,8 @@ class Emitter:
     def emit(self, kind, key, claim, *, path, digest, basis="observed", line=None, offset=None, excerpt=None,
              data=None, limitations=(), coverage="complete", links=(), by=None, col=None, artifact=None):
         """Store one record and return its id, or None when the record rules refuse a value. artifact (importers only,
-        6.3 G3) is stored as source.artifact in place of the target's name: a bare name; one with a separator, or over
-        255 characters, is refused like any bad value, never cut."""
+        6.3 G3) is stored as source.artifact in place of the target's name: a bare name (_bare_name); anything else is
+        refused like any bad value, never cut."""
         ready = False
         prepared = self._texts.get(path) if excerpt is None else None
         if prepared is not None and (line is not None or col is not None):
@@ -241,9 +251,9 @@ class Emitter:
                 excerpt, ready = (prepared.at(col) if col is not None else prepared.line(line)) or None, True
             except (TypeError, ValueError):
                 excerpt = None
-        name = self.artifact if artifact is None else artifact
-        if isinstance(name, str) and artifact is not None and len(name) > ARTIFACT_MAX:
-            name = None  # refused below
+        name = self.artifact
+        if artifact is not None:
+            name = artifact if _bare_name(artifact) else None  # None is refused below
         src = {"artifact": name, "path": self._shown_path(path), "line": line, "offset": offset,
                "digest": digest, "excerpt": excerpt}
         try:
@@ -283,13 +293,19 @@ class Emitter:
         if not isinstance(data, dict):
             raise RuntimeError(f"{name} must be a JSON object")
         cap = self.budget.limits["laneFileBytes"]
-        room, seen = [cap], {}
+        room, seen = [cap - 1], {}  # what is left of the cap; the file ends with a line feed
         listed = self.target.listed if self.target is not None else ()
 
-        def text(s):
-            room[0] -= len(s) + 2  # at least this many bytes of the file
+        def spend(n):  # at least this many bytes of the file
+            room[0] -= n
             if room[0] < 0:
                 raise _TooLarge
+
+        def spend_brackets(count, depth, more):  # brackets, line feeds, indentation and commas, as dump_json writes them
+            spend(2 + (count * (2 * depth + 2 + more) + 2 * (depth - 1) if count else 0))
+
+        def text(s):
+            spend(len(s) + 2)
             out = seen.get(s)
             if out is None:
                 path = s in self._alias or s in listed
@@ -302,30 +318,34 @@ class Emitter:
             if isinstance(v, str):
                 return text(v)
             if isinstance(v, dict):
-                out = {}
+                spend_brackets(len(v), depth, 2)  # and ": " after each key
+                out, used = {}, {}
                 for k, x in v.items():
                     if not isinstance(k, str):
                         raise RuntimeError(f"{name} holds a key that is not text")
                     key = first = text(k)
-                    n = 1
                     while key in out:  # two keys that scrub to one text: both are kept
-                        n += 1
+                        n = used[first] = used.get(first, 1) + 1
                         key = f"{first}~{n}"
                     out[key] = clean(x, depth + 1)
                 return out
             if isinstance(v, (list, tuple)):
+                spend_brackets(len(v), depth, 0)
                 return [clean(x, depth + 1) for x in v]
-            room[0] -= 1
-            if room[0] < 0:
-                raise _TooLarge
+            spend(1)
             if v is None or isinstance(v, (bool, int)):
                 return v
             if isinstance(v, float):
                 return v if math.isfinite(v) else None
             raise RuntimeError(f"{name} holds a {type(v).__name__}, which is not JSON")
         try:
-            body = evidence.dump_json(clean(data, 1))
-            if len(body.encode("utf-8")) > cap:
+            cleaned = clean(data, 1)
+            try:
+                body = evidence.dump_json(cleaned)
+                size = len(body.encode("utf-8"))
+            except ValueError as e:  # a whole number too long to write: not a parse error of the target
+                raise RuntimeError(f"{name} holds a value that is too long to write ({type(e).__name__})") from None
+            if size > cap:
                 raise _TooLarge
         except _TooLarge:
             self.note(f"{name} is larger than {cap // safety.MIB} MiB and was not stored", force=True)
@@ -505,7 +525,7 @@ def _cited(root):
 
 def _lane_file_path(folder, name):
     """Where a lane's file goes. A folder in its place is write-failed, before anything is written; a link or a named
-    pipe there is replaced or removed itself, never opened or followed."""
+    pipe there is removed itself, never opened or followed."""
     path = folder / name
     try:
         mode = os.lstat(path).st_mode
@@ -525,7 +545,7 @@ def _remove_held(path):
         pass
     except OSError as e:
         label = f".blueprint/studies/{path.parent.name}/{path.name}"
-        raise BlueprintError("write-failed", f"cannot remove the old {label} ({e.strerror or e}); nothing more was "
+        raise BlueprintError("write-failed", f"cannot remove the old {label} ({e.strerror or e}); nothing was "
                              "written", entry=label, next=f"make it writable, then {core.AGAIN}") from None
 
 
@@ -535,8 +555,9 @@ def commit(root, study, records, replace=False, files=None):
     evidence.jsonl, study.json (last, so a study.json always describes complete evidence) and the sharing
     .gitignore are written atomically, and the log line appended. A study that exists without replace is
     study-exists, checked again inside the lock. files ({name: text}, the names of LANE_FILES) are a lane's own files:
-    written after evidence.jsonl and before study.json; a file of that list which is not given is removed, so an old
-    one never stands beside new evidence."""
+    written after evidence.jsonl and before study.json. An old file of that list is removed before anything is written,
+    given again or not, so at no point does an old one stand beside new evidence; when it cannot be removed, nothing
+    is written and the old study is whole."""
     files = dict(files or {})
     if not set(files) <= set(LANE_FILES):
         raise RuntimeError("commit() takes only the files of LANE_FILES")
@@ -556,12 +577,12 @@ def commit(root, study, records, replace=False, files=None):
                 new[old["id"]] = dict(old, superseded=True)
         out = evidence.sort_records(list(new.values()))
         study = dict(study, counts=evidence.counts_of(out))
+        evidence._ensure_dir(root, sid)  # a study folder that is a link is refused before anything in it is removed
+        for path in places.values():
+            _remove_held(path)
         evidence.write_records_held(root, sid, out)
-        for name, path in places.items():
-            if name not in files or safety.is_link(path):  # a link to a folder cannot be replaced in one step
-                _remove_held(path)
-            if name in files:
-                evidence.write_text(path, files[name])
+        for name in sorted(files):
+            evidence.write_text(places[name], files[name])
         evidence.write_study_held(root, study)
         evidence.sharing_held(root, sid, study["target"]["own"] is True)
         core.append_log(root, {"event": "study", "study": sid, "kind": study["kind"], "lanes": study["lanes"],
