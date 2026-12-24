@@ -1347,7 +1347,7 @@ _TOKEN_SPLIT = re.compile(r"(?i:file://)|[\s\"'`(\[=]+")   # what a path in a se
 _TOKEN_TRIM = ".,;:!?)]}>"
 _ENDS = re.compile(r"(?=[\s\"'`,;:!?)\]}>]|$|\.(?:\s|$))")   # where a path written in a sentence can end
 _MAX_PROBES = 50
-_NETWORK_FOLDERS = ("net", "Network", "afs")   # looking inside them can contact another host
+_NETWORK_FOLDERS = ("net", "network", "afs")   # in any case: looking inside them can contact another host
 _LOGIN_MIN = 3
 _PATH_MAX = 4096   # no path is longer without a \\?\ prefix, and normpath is quadratic on Python 3.10
 
@@ -1421,8 +1421,16 @@ def _local_token(token):
     parts = [p for p in token.split("/") if p]
     if not token.startswith("/") or token.startswith("//") or "\\" in token or len(parts) < 2:
         return False
-    if parts[0] in _NETWORK_FOLDERS or os.path.splitdrive(token)[0] or os.path.splitdrive(os.path.normpath(token))[0]:
+    if os.path.splitdrive(token)[0] or os.path.splitdrive(os.path.normpath(token))[0]:
         return False
+    walked = []  # by text only: every folder the lookup would pass, so /./net and /a/../net count as /net
+    for part in parts:
+        if part == "..":
+            del walked[-1:]
+        elif part != ".":
+            walked.append(part.lower())
+        if walked[:1] and walked[0] in _NETWORK_FOLDERS:
+            return False
     return os.name != "nt" or not any(c in token for c in '<>:"|?*')  # no file name there holds one of these
 
 
@@ -1462,9 +1470,11 @@ def machine_path(root, text):
 
 class LazyIds(set):
     """The evidence ids of a store, read on first use (R4-m5): membership, iteration, length, a comparison or an
-    operation fills the set, once. Beware: set(ids) and frozenset(ids) copy a set's own table without calling any
-    method, so a copy made before the first use is empty. validate_context gives this only when the plan cites no
-    evidence, where such a copy has nothing to answer."""
+    operation fills the set, once. The rule for readers of evidenceIds: use membership (in), iteration or len on the
+    object itself; never copy it with set(ids), frozenset(ids) or {*ids}, and never hand it to a method of another set
+    (other.union(ids), other.issubset(ids), other |= ids). Python reads a set's own table there and calls no method, so
+    before the first use they see it empty. validate_context gives this only when the plan cites no evidence, where the
+    one copy made today (unknowns) has nothing to answer."""
 
     def __init__(self, root):
         super().__init__()

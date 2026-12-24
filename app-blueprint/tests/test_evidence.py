@@ -13,6 +13,7 @@ import functools
 import io
 import json
 import os
+import pickle
 import re
 import shutil
 import subprocess
@@ -1308,8 +1309,8 @@ JSON_VALUES = (None, True, False, 5, -1.5, "x", "", [], ["x"], [{"a": [1]}], {},
 
 
 def keys_read():
-    """Every key this workstream's sources name in a .get("k"), a ["k"], a "k" in x or a dict literal: a new field that
-    any reader uses is in the sweep the day it is written."""
+    """Every key this workstream's sources name in a .get("k"), a ["k"], a "k" in x, a loop over literal
+    names or a dict literal: a new field that any reader uses is in the sweep the day it is written."""
     out = set()
     for path in OWN_SOURCES:
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
@@ -1320,6 +1321,8 @@ def keys_read():
                 found = [node.slice]
             elif isinstance(node, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops):
                 found = [node.left]
+            elif isinstance(node, (ast.For, ast.comprehension)) and isinstance(node.iter, (ast.Tuple, ast.List)):
+                found = node.iter.elts  # for k in ("a", "b"): x.get(k)
             elif isinstance(node, ast.Dict):
                 found = [k for k in node.keys if k is not None]
             out.update(n.value for n in found if isinstance(n, ast.Constant) and isinstance(n.value, str)
@@ -1537,6 +1540,20 @@ class LazyIdsTest(TempProject):
                 use(ids)
                 self.assertEqual(spy.call_count, 1, name)
 
+    def test_what_a_reader_may_do_with_unread_ids(self):
+        """The documented rule: membership, iteration and len on the object itself (and what is built from them) answer
+        as the full set does, whichever comes first. set(ids) and methods of another set are outside the rule."""
+        r, _ = evidence.add(self.root, "S-notes", rec(study="S-notes"))
+        full, other = {r["id"]}, "ev-" + "f" * 16
+        uses = (lambda x: r["id"] in x, lambda x: other in x, lambda x: other not in x, len, bool, list, sorted, tuple,
+                lambda x: [i for i in x], lambda x: [i for i in (r["id"], other) if i not in x], lambda x: dict.fromkeys(x),
+                lambda x: x == full, lambda x: full == x, lambda x: full - x, lambda x: {other} | x, lambda x: x.copy(),
+                copy.deepcopy, lambda x: pickle.loads(pickle.dumps(x)))
+        for n, use in enumerate(uses):
+            ids = evidence.validate_context(self.root, {})["evidenceIds"]
+            self.assertIsInstance(ids, evidence.LazyIds)
+            self.assertEqual(use(ids), use(set(full)), n)
+
     def test_a_plan_that_cites_evidence_gets_a_plain_set(self):
         """unknowns copies the ids with set(ids), which takes a set's own table and calls no method of a subclass: a
         lazy set would copy as empty and every cited id would be reported missing."""
@@ -1575,7 +1592,8 @@ class PathRound4Test(TempProject):
             raise AssertionError(f"looked up {p!r}")
         tokens = ["/" + BS + "host" + BS + "share/x", "/" + BS + "host/share/x", "//host/share/x", "/a" + BS + "b/c",
                   BS * 2 + "host/share/x", "file:////host/share/x", "file://host/share/x", "(//host/share/x)",
-                  "/net/host/share", "/Network/Servers/host/x", "/afs/cell/x"]
+                  "/net/host/share", "/Network/Servers/host/x", "/afs/cell/x", "/./net/host/x", "/a/../net/host/x",
+                  "/a/./../net/host/x", "/net/../etc/hosts", "/a/../net/../etc/hosts", "/../net/host/x"]
         if os.name == "nt":
             tokens += ["/??/UNC/host/share/x", "/?/a/b", "/a/b:c", "/a/*/b", "/a|b/c"]
         with mock.patch.object(os.path, "lexists", boom), mock.patch.object(os, "lstat", boom), \
