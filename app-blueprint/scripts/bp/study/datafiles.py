@@ -6,7 +6,12 @@ is linear; no walk recurses deeper than a stated bound; a file that cannot be re
 noted; and no value is stored except the names and types the tables of 6.8 ask for. SQLite is the one format opened by
 path, read-only and immutable, and only sqlite_master is ever selected: no row of a table is read. The path is never
 stored and never put in a note.
+
+A name that overlaps a credential-like string of the text it stands in is not stored: a tokenizer splits names at '-',
+'.' and spaces, and a piece of a secret matches no pattern on its own. A file that was not read in full (a cap, a
+damaged part, a dropped name) has partial records, which is what `study compare` reads.
 """
+import bisect
 import heapq
 import json
 import plistlib
@@ -50,17 +55,29 @@ NAME_MAX = 10_000               # bytes of a SQLite object name
 SQL_MAX = 1024 * 1024           # bytes of one CREATE statement that is parsed
 OBJECTS_MAX = 100_000           # schema objects read from one database
 SCHEMA_BYTES = 32 * 1024 * 1024  # characters of schema text kept from one database
-PROGRESS_STEP = 1000            # virtual machine instructions between two progress calls
-PROGRESS_CALLS = 20_000         # ... and the most calls one database may take
+PROGRESS_STEP = 10              # virtual machine instructions between two progress calls (one can take long)
+PROGRESS_CALLS = 2_000_000      # ... and the most calls one database may take
+# SQLite reads and parses the whole schema before the first row, so only its own allocator can bound that. The pragma is
+# process-wide and can only be lowered: every connection of this process stays under it after the first database.
+HEAP_LIMIT = 256 * 1024 * 1024
+STOPPED_KEPT = 2000             # records of an unfinished file still stored once the study has stopped
+COLUMN_TOKENS = 100             # tokens kept of one column definition
 NESTING_MAX = 64                # proto blocks
 
 YAML_NOTE = "YAML read by a line scanner"
+SECRET_NAME_NOTE = "a name that overlaps a credential-like string was not stored"
+NO_HEAP_NOTE = "a SQLite database was not read: this SQLite cannot limit its memory use"
+MEMORY_NOTE = f"a SQLite database needs more than {HEAP_LIMIT >> 20} MiB of memory to read its schema"
+UNREAD_OBJECT_NOTE = "trigger or index entries without a table, and objects of an unknown type, were not read"
+BAD_SECTION_NOTE = "a part of an API description that does not have the expected shape was not read"
+BAD_RPC_NOTE = "an rpc statement that could not be read was left out"
+STOPPED_NOTE = "the study stopped inside this file"
 UNCLOSED_NOTE = "input ends inside an unclosed block"
 WAL_NOTE = "the database is in WAL mode; changes not yet written into the main file are not read"
 NOT_TEXT_NOTE = "an entry whose key is empty or not text, or that holds no value, was left out"
 VIRTUAL_NOTE = "a virtual table: its columns are defined by its module and are not read"
 NO_SQL_NOTE = "the table definition was not read; its columns are not listed"
-BAD_NAME_NOTE = "schema objects with a name that is not text, is not valid or is too long were not read"
+BAD_NAME_NOTE = "schema objects with a name that is not text, is blank or is too long were not read"
 OBJECTS_NOTE = f"more than {OBJECTS_MAX} schema objects; the rest were not read"
 SCHEMA_NOTE = f"more than {SCHEMA_BYTES >> 20} MiB of schema text; the rest was not read"
 
@@ -149,32 +166,75 @@ def _tokens(text, dialect):
 
 
 def _short(text):
-    """A name as it is joined into a longer one: scrubbed first, then cut, so a cut never leaves part of a secret."""
-    return safety.scrub(safety.clean_text(text))[0][:SEGMENT_MAX]
+    """A name as it is joined into a longer one. Every name is checked for secrets before it comes here."""
+    return safety.clean_text(text)[:SEGMENT_MAX]
+
+
+class _Secrets:
+    """The secret spans of one whole text, found once."""
+
+    def __init__(self, text):
+        # the private helper is the one the other lanes use until the engine gives it a public name
+        self.spans = [(start, end) for start, end, _ in safety.Prepared(text)._secret_spans()]
+        self.starts = [start for start, _ in self.spans]
+
+    def overlaps(self, start, end):
+        i = bisect.bisect_left(self.starts, end) - 1
+        return i >= 0 and self.spans[i][1] > start
 
 
 class _File:
-    """What the lane knows of the file it is reading, and the one way it emits for it."""
+    """What the lane knows of the file it is reading. Records are kept until the file has been read, so that all of them
+    can say what was not read."""
 
-    def __init__(self, em, path, digest):
+    def __init__(self, em, path, digest, text=None):
         self.em, self.path, self.digest = em, path, digest
+        self.secrets = _Secrets(text) if text is not None else None
         self.limitations = []
         self.coverage = "complete"
+        self.capped = False         # one of the tool's limits, not damage
+        self.records = []
         self.seen = set()
 
-    def partial(self, limitation):
+    def partial(self, limitation, cap=False):
         self.coverage = "partial"
+        self.capped = self.capped or cap
         if limitation not in self.limitations:
             self.limitations.append(limitation)
+            self.em.note(limitation)
+
+    def holds_secret(self, name, start=None, end=None):
+        """True, and counted, when the name must not be stored: it holds a credential-like string, or it stands at
+        (start, end) of the text and overlaps one of the whole text."""
+        if safety.scrub(safety.clean_text(name))[1] \
+                or (start is not None and self.secrets is not None and self.secrets.overlaps(start, end)):
+            self.partial(SECRET_NAME_NOTE, cap=True)
+            return True
+        return False
 
     def emit(self, kind, key, claim, data=None, line=None, extra=()):
-        """One record; the first of two with one kind and key in this file is the one kept."""
+        """One record; the first of two with one kind and key in this file is the one kept. extra: what was not read
+        of this one record."""
         self.em.budget.check_time()
         if (kind, key) in self.seen:
             return
         self.seen.add((kind, key))
-        self.em.emit(kind, key, claim, path=self.path, digest=self.digest, line=line, data=data,
-                     limitations=self.limitations + list(extra), coverage=self.coverage)
+        for limitation in extra:
+            self.em.note(limitation)
+        self.records.append((kind, key, claim, data, line, list(extra)))
+
+    def flush(self, stopped=False):
+        """Hand the records to the engine. Returns the skip reason when the file has none but was not read in full,
+        else None: a file that is partly unread must leave a mark."""
+        records, self.records = self.records[:STOPPED_KEPT] if stopped else self.records, []
+        for kind, key, claim, data, line, extra in records:
+            if not stopped:
+                self.em.budget.check_time()
+            self.em.emit(kind, key, claim, path=self.path, digest=self.digest, line=line, data=data,
+                         limitations=self.limitations + extra, coverage="partial" if extra else self.coverage)
+        if records or self.coverage == "complete":
+            return None
+        return "limit" if self.capped else "malformed"
 
 
 # ------------------------------------------------------------------------------------------------ SQLite
@@ -188,9 +248,19 @@ def _unquote(token):
     return body if close == "]" else body.replace(close * 2, close)
 
 
-def _definitions(sql):
-    """(the comma-separated definitions inside the first parentheses of a CREATE TABLE, complete)."""
-    depth, parts, current = 0, [], []
+def _position(sql, name):
+    """(start, end) of the first word or quoted name of a statement that spells `name`, or None."""
+    return next(((t[2], t[3]) for t in _tokens(sql, _SQL) if t[0] in ("w", "s") and _unquote(t) == name), None)
+
+
+NAME_PIECE = 8      # a name the statement does not spell is a piece of a secret only from this length
+
+
+def _definitions(sql, done):
+    """Call done(tokens) with each comma-separated definition inside the first parentheses of a CREATE TABLE, one at a
+    time and only its first COLUMN_TOKENS tokens, so memory does not grow with the statement. True when the
+    parentheses closed."""
+    depth, current = 0, []
     for tok in _tokens(sql, _SQL):
         kind, text = tok[0], tok[1]
         if kind == "open":
@@ -202,20 +272,21 @@ def _definitions(sql):
         elif kind == "p" and text == ")" and depth:
             depth -= 1
             if not depth:
-                parts.append(current)
-                return parts, True
+                done(current)
+                return True
         elif kind == "p" and text == "," and depth == 1:
-            parts.append(current)
+            done(current)
             current = []
             continue
-        if depth:
+        if depth and len(current) < COLUMN_TOKENS:
             current.append(tok)
-    parts.append(current)
-    return parts, False
+    done(current)
+    return False
 
 
-def _column(part):
-    """{"name", "type"} of one column definition, or None for a table constraint."""
+def _column(part, hidden):
+    """{"name", "type"} of one column definition, or None for a table constraint and for a column whose name may not
+    be stored (hidden(name, start, end) says so; a type that may not be is left empty)."""
     if not part or (part[0][0] == "w" and part[0][1].upper() in TABLE_CONSTRAINTS):
         return None
     words, depth, end = [], 0, None
@@ -229,13 +300,25 @@ def _column(part):
             words.append(" ")
         words.append(text)
         end = tok[3]
-    return {"name": _unquote(part[0]), "type": "".join(words)}
+    name = _unquote(part[0])
+    if hidden(name, part[0][2], part[0][3]):
+        return None
+    spelled = "".join(words)
+    if words and hidden(spelled, part[1][2], end):
+        spelled = ""
+    return {"name": name, "type": spelled}
 
 
-def _columns(sql):
+def _columns(sql, hidden):
     """(columns, complete)."""
-    parts, complete = _definitions(sql)
-    return [c for c in map(_column, parts) if c is not None], complete
+    out = []
+
+    def done(part):
+        column = _column(part, hidden)
+        if column is not None:
+            out.append(column)
+
+    return out, _definitions(sql, done)
 
 
 def _uri(path):
@@ -273,6 +356,16 @@ _SCHEMA_QUERY = ("SELECT " + _bounded("type", 20) + ", " + _bounded("name", NAME
                  + " FROM sqlite_master")    # no ORDER BY: a sorter would hold every row before the size is known
 
 
+def _limit_memory(con):
+    """Put SQLite's own allocator under HEAP_LIMIT, or Skip: a schema is never read without it. An older SQLite does
+    not know the pragma; a build without memory statistics reports it and does not enforce it."""
+    con.execute(f"PRAGMA hard_heap_limit={HEAP_LIMIT}")
+    row = con.execute("PRAGMA hard_heap_limit").fetchone()
+    options = {str(option[0]) for option in con.execute("PRAGMA compile_options")}
+    if not row or not 0 < row[0] <= HEAP_LIMIT or "DEFAULT_MEMSTATUS=0" in options:
+        raise safety.Skip("limit", NO_HEAP_NOTE)
+
+
 def _schema(path, budget):
     """(rows of sqlite_master in sorted order, the limitation that says rows were left or None): Skip('malformed'),
     ('limit') or ('error'); Stop for the time limit. Rows can share pages in a crafted file, so their total size is
@@ -287,6 +380,7 @@ def _schema(path, budget):
     try:
         con = sqlite3.connect(_uri(path), uri=True)
         con.text_factory = lambda b: b.decode("utf-8", "replace")
+        _limit_memory(con)
         con.set_progress_handler(progress, PROGRESS_STEP)
         con.execute("PRAGMA query_only=1")
         con.execute("PRAGMA trusted_schema=OFF")
@@ -305,6 +399,8 @@ def _schema(path, budget):
         budget.check_time()
         if calls[0] > PROGRESS_CALLS:
             raise safety.Skip("limit") from None
+        if isinstance(e, MemoryError) or "out of memory" in str(e):
+            raise safety.Skip("limit", MEMORY_NOTE) from None
         # the message is not kept: it may name the file
         cannot_open = isinstance(e, OSError) or "unable to open" in str(e)
         raise safety.Skip("error" if cannot_open else "malformed") from None
@@ -328,29 +424,45 @@ def _sqlite(target, em, rel, head):
             raise safety.Skip("error") from None
     f = _File(em, rel, digest)
     if head[18:19] == b"\x02" or head[19:20] == b"\x02":
-        f.partial(WAL_NOTE)
+        f.partial(WAL_NOTE, cap=True)
     if any("\ufffd" in value for row in rows for value in row if value):
         f.partial(safety.UTF8_NOTE)
-        em.note(safety.UTF8_NOTE)
     if left:
-        f.partial(left)
-        em.note(left)
-    unread = 0
+        f.partial(left, cap=True)
     for kind, name, table, sql in rows:
         em.budget.check_time()
-        if kind not in ("table", "index", "trigger", "view") or not name or not name.strip():
-            unread += 1
+        if kind not in ("table", "index", "trigger", "view"):
+            f.partial(UNREAD_OBJECT_NOTE)
+            continue
+        if not name or not name.strip():
+            f.partial(BAD_NAME_NOTE, cap=True)
             continue
         if name.lower().startswith("sqlite_"):
+            continue
+        secrets = _Secrets(sql) if sql else None
+
+        def hidden(text, start=None, end=None):
+            # a name of sqlite_master has no offset: it is looked for in its statement, when that holds a secret
+            inside = False
+            if start is None and secrets is not None and secrets.spans:
+                start, end = _position(sql, text) or (None, None)
+                inside = start is None and len(text) >= NAME_PIECE \
+                    and any(text in sql[a:b] for a, b in secrets.spans)
+            if inside or (start is not None and secrets.overlaps(start, end)):
+                f.partial(SECRET_NAME_NOTE, cap=True)
+                return True
+            return f.holds_secret(text)
+
+        if hidden(name):
             continue
         if kind == "view":
             f.emit("data.view", name, f"The database has the view {name}.", {})
         elif kind != "table":
             if table is None:
-                unread += 1
-                continue
-            f.emit("data." + kind, name, f"The database has the {kind} {name} on the table {table}.",
-                   {"table": table})
+                f.partial(UNREAD_OBJECT_NOTE)
+            elif not hidden(table):
+                f.emit("data." + kind, name, f"The database has the {kind} {name} on the table {table}.",
+                       {"table": table})
         else:
             columns, extra = [], []
             if sql is None:
@@ -358,14 +470,15 @@ def _sqlite(target, em, rel, head):
             elif [t[1].upper() for _, t in zip(range(2), _tokens(sql, _SQL))] == ["CREATE", "VIRTUAL"]:
                 extra = [VIRTUAL_NOTE]
             else:
-                columns, complete = _columns(sql)
+                columns, complete = _columns(sql, hidden)
                 if not complete:
                     extra = [NO_SQL_NOTE]
             f.emit("data.table", name, f"The database has the table {name}.", {"columns": columns}, extra=extra)
-    if unread:
-        em.note(BAD_NAME_NOTE)
+    reason = f.flush()      # the records first, then the size (6.8)
     em.budget.bytes(size)
     em.budget.scanned()
+    if reason:
+        raise safety.Skip(reason)
 
 
 # ------------------------------------------------------------------------------------------------ property lists
@@ -500,16 +613,16 @@ class _KeyPaths:
     """The key paths of a property list (6.8): dictionary keys joined by '.', an array as '[]' with its first element,
     at most PLIST_DEPTH segments. Nothing here follows a reference deeper than that, so a cycle ends too."""
 
-    def __init__(self, source, budget):
-        self.source, self.budget = source, budget
+    def __init__(self, source, budget, hidden):
+        self.source, self.budget, self.hidden = source, budget, hidden
         self._children, self._totals, self._segments = {}, {}, {}
         self.left_out = False   # a key that is empty or not text
 
     def segment(self, key):
-        out = self._segments.get(key)
-        if out is None:
-            out = self._segments[key] = _short(key)
-        return out
+        """The path segment of a key, or None for a key that may not be stored."""
+        if key not in self._segments:
+            self._segments[key] = None if self.hidden(key) else _short(key)
+        return self._segments[key]
 
     def children(self, node):
         """[(segment, is an array element, child)] in segment order."""
@@ -526,7 +639,9 @@ class _KeyPaths:
                     if not isinstance(key, str) or not key or not self.source.kind(child):
                         self.left_out = True
                         continue
-                    out.append((self.segment(key), False, child))
+                    segment = self.segment(key)
+                    if segment is not None:
+                        out.append((segment, False, child))
                 out.sort(key=lambda c: c[0])
             self._children[ident] = out
         return out
@@ -552,6 +667,7 @@ class _KeyPaths:
         """[(path, type)]: the first `most` distinct paths in sorted order. A child's path starts with its parent's, so
         taking the smallest pending path, then adding its next sibling and its first child, gives sorted order."""
         heap, out, seen, seq = [], [], set(), 0
+        expanded = set()    # (path, node): equal keys give one path many times, and its node is opened once
 
         def push(prefix, items, i, depth):
             nonlocal seq
@@ -568,7 +684,10 @@ class _KeyPaths:
             child = items[i][2]
             push(prefix, items, i + 1, depth)
             if depth < PLIST_DEPTH:
-                push(path, self.children(child), 0, depth + 1)
+                opened = (path, self.source.ident(child))
+                if opened not in expanded:
+                    expanded.add(opened)
+                    push(path, self.children(child), 0, depth + 1)
             if path not in seen:
                 seen.add(path)
                 out.append((path, self.source.kind(child)))
@@ -576,20 +695,15 @@ class _KeyPaths:
 
 
 def _plist_records(f, source, root):
-    paths = _KeyPaths(source, f.em.budget)
+    paths = _KeyPaths(source, f.em.budget, f.holds_secret)
     total, deeper = paths.total(root, PLIST_DEPTH)
     found = paths.first_paths(root, PLIST_PATHS)
     if deeper:
-        note = safety.deeper_note(PLIST_DEPTH)
-        f.partial(note)
-        f.em.note("a property list: " + note)
+        f.partial(safety.deeper_note(PLIST_DEPTH), cap=True)
     if len(found) == PLIST_PATHS and total > PLIST_PATHS:
-        note = f"more than {PLIST_PATHS} plist key paths; {total - PLIST_PATHS} not recorded"
-        f.partial(note)
-        f.em.note(note)
+        f.partial(f"more than {PLIST_PATHS} plist key paths; {total - PLIST_PATHS} not recorded", cap=True)
     if paths.left_out:
         f.partial(NOT_TEXT_NOTE)
-        f.em.note("a property list: " + NOT_TEXT_NOTE)
     for path, kind in found:
         f.emit("data.plist-key", path, f"The property list has the key {path}.", {"type": kind})
 
@@ -598,6 +712,7 @@ def _binary_plist(target, em, rel, data):
     f = _File(em, rel, target.digest_of(rel, data))
     source = _Binary(data)      # its ValueError and IndexError are damage: run() turns them into a skip
     _plist_records(f, source, source.top)
+    return f
 
 
 def _xml_plist(f, text):
@@ -629,14 +744,21 @@ def _obj(value):
     return value if isinstance(value, dict) else {}
 
 
+def _section(f, holder, name):
+    """A mapping of an API description: {} when absent; said when it is something else."""
+    value = holder.get(name)
+    if value is not None and not isinstance(value, dict):
+        f.partial(BAD_SECTION_NOTE)
+    return _obj(value)
+
+
 def _openapi(f, doc):
-    unread = 0
-    for path, item in _obj(doc.get("paths")).items():
+    for path, item in _section(f, doc, "paths").items():
         f.em.budget.check_time()
         if path.startswith("x-"):
             continue
         if not isinstance(item, dict):
-            unread += 1
+            f.partial(BAD_SECTION_NOTE)
             continue
         templated = None
         for method in METHODS:
@@ -644,43 +766,47 @@ def _openapi(f, doc):
                 continue
             operation = item[method]
             if not isinstance(operation, dict):
-                unread += 1
+                f.partial(BAD_SECTION_NOTE)
                 continue
-            templated = templated or _operation_path(path)
+            if templated is None:
+                if f.holds_secret(path):
+                    break
+                templated = _operation_path(path)
             key = f"{method.upper()} {templated}"
             oid, tags = operation.get("operationId"), operation.get("tags")
-            f.emit("data.endpoint", key, f"The API description declares {key}.",
-                   {"operationId": oid if isinstance(oid, str) else None,
-                    "tags": [t for t in tags if isinstance(t, str)] if isinstance(tags, list) else []})
-    components = _obj(doc.get("components")) if "openapi" in doc else {}
+            oid = oid if isinstance(oid, str) and not f.holds_secret(oid) else None
+            tags = [t for t in tags if isinstance(t, str) and not f.holds_secret(t)] if isinstance(tags, list) else []
+            f.emit("data.endpoint", key, f"The API description declares {key}.", {"operationId": oid, "tags": tags})
+    components = _section(f, doc, "components") if "openapi" in doc else {}
     swagger = doc if "swagger" in doc else {}
-    for schemas in (components.get("schemas"), swagger.get("definitions")):
-        for name in _obj(schemas):
-            f.emit("data.schema-type", name, f"The API description defines the schema {name}.", {"kind": "schema"})
-    for schemes in (components.get("securitySchemes"), swagger.get("securityDefinitions")):
-        for name, scheme in _obj(schemes).items():
+    for holder, key in ((components, "schemas"), (swagger, "definitions")):
+        for name in _section(f, holder, key):
+            if not f.holds_secret(name):
+                f.emit("data.schema-type", name, f"The API description defines the schema {name}.",
+                       {"kind": "schema"})
+    for holder, key in ((components, "securitySchemes"), (swagger, "securityDefinitions")):
+        for name, scheme in _section(f, holder, key).items():
+            if f.holds_secret(name):
+                continue
             kind = _obj(scheme).get("type")
             f.emit("data.security", name, f"The API description defines the security scheme {name}.",
-                   {"type": kind if isinstance(kind, str) else ""},
+                   {"type": kind if isinstance(kind, str) and not f.holds_secret(kind) else ""},
                    extra=() if isinstance(kind, str) else ("the scheme has no type",))
-    if unread:
-        f.em.note("path items or operations that are not objects were not read")
 
 
 def _introspection(f, schema):
     types = schema.get("types") if isinstance(schema, dict) else None
     if not isinstance(types, list):
         raise safety.Skip("malformed")
-    unread = 0
     for entry in types:
         f.em.budget.check_time()
         entry = _obj(entry)
         name, kind = entry.get("name"), entry.get("kind")
         kind = INTROSPECTION_KINDS.get(kind) if isinstance(kind, str) else None
         if not isinstance(name, str) or not name or kind is None:
-            unread += 1
+            f.partial("GraphQL types without a name and a known kind were not read")
             continue
-        if name.startswith("__") or (kind == "scalar" and name in BUILT_IN):
+        if name.startswith("__") or (kind == "scalar" and name in BUILT_IN) or f.holds_secret(name):
             continue
         f.emit("data.schema-type", name, f"The GraphQL schema declares {name}.", {"kind": kind})
         operation = ROOT_TYPES.get(name)
@@ -689,11 +815,9 @@ def _introspection(f, schema):
             continue
         for field in fields:
             field = _obj(field).get("name")
-            if isinstance(field, str) and field:
+            if isinstance(field, str) and field and not f.holds_secret(field):
                 f.emit("data.endpoint", f"{operation} {field}", f"The GraphQL schema offers the {operation} {field}.",
                        {})
-    if unread:
-        f.em.note("GraphQL types without a name and a known kind were not read")
 
 
 def _json(f, text):
@@ -715,20 +839,28 @@ def _yaml(f, text):
     if not any(line.startswith("openapi:") for line in lines):
         raise safety.Skip("unsupported")
     f.limitations.append(YAML_NOTE)
-    path = None
+    path, in_paths, offset = None, False, 0
     for number, line in enumerate(lines, 1):
         if not number % 1000:
             f.em.budget.check_time()
+        start, offset = offset, offset + len(line) + 1
         line = line.rstrip("\r")
         body = line.lstrip(" ")
         indent = len(line) - len(body)
         if not body.strip() or body.startswith("#"):
             continue
-        if indent <= 2:
+        if not indent:      # a top-level key: endpoints are read only under `paths:`
+            key, colon, rest = body.partition(":")
+            rest = rest.strip()
+            in_paths = bool(colon) and key in ("paths", '"paths"', "'paths'") and (not rest or rest.startswith("#"))
+            path = None
+        elif indent <= 2:
             stripped = body.rstrip()
-            is_path = indent == 2 and stripped.startswith("/") and stripped.endswith(":") \
+            is_path = in_paths and indent == 2 and stripped.startswith("/") and stripped.endswith(":") \
                 and len(stripped.split()) == 1
             path = stripped[:-1] if is_path else None
+            if path is not None and f.holds_secret(path, start + 2, start + 2 + len(path)):
+                path = None
         elif indent == 4 and path is not None:
             method, colon, _ = body.partition(":")
             if colon and method in METHODS:
@@ -740,12 +872,13 @@ def _yaml(f, text):
 # ------------------------------------------------------------------------------------------------ GraphQL SDL
 
 def _graphql(f, text):
-    types, fields = [], []      # (kind, name, line), (operation, name, line)
+    types, fields = [], []      # (kind, name, line, start, end), (operation, name, line, start, end)
     braces = parens = 0
     keyword = owner = pending = None
-    previous = ("", "")             # the token before this one, as (kind, text)
+    previous = ""                   # the token before this one; a word taken as a name is not remembered
+    before = ""
     open_end = False
-    for n, (kind, word, _, _, line) in enumerate(_tokens(text, _GRAPHQL)):
+    for n, (kind, word, start, end, line) in enumerate(_tokens(text, _GRAPHQL)):
         if not n % 4096:
             f.em.budget.check_time()
         if kind == "open":
@@ -755,6 +888,7 @@ def _graphql(f, text):
             if kind == "p" and word in "(:":
                 fields.append(pending)
             pending = None
+        taken = False
         if kind == "p" and word == "{":
             braces += 1
         elif kind == "p" and word == "}":
@@ -764,33 +898,38 @@ def _graphql(f, text):
         elif kind == "p" and word in "()":
             parens = parens + 1 if word == "(" else max(0, parens - 1)
         elif kind == "w" and not braces and not parens:
+            # after '=', '|', '&' and `implements` a word is a type's name, whatever it spells
+            named = previous in ("@", "=", "|", "&", "implements")
             if keyword is not None:
                 owner = ROOT_TYPES.get(word) if keyword[0] == "type" else None
                 if not keyword[1]:
-                    types.append((keyword[0], word, keyword[2]))
-                keyword = None
-            elif word in SDL_KINDS and previous[1] != "@":
-                keyword = (word, previous == ("w", "extend"), line)
-            elif word in ("schema", "directive") and previous[1] != "@":
+                    types.append((keyword[0], word, keyword[2], start, end))
+                keyword, taken = None, True
+            elif named:
+                taken = True
+            elif word in SDL_KINDS:
+                keyword = (word, before == "extend", line)
+            elif word in ("schema", "directive"):
                 owner = None    # a root type declared without a block owns no later block
-        elif kind == "w" and braces == 1 and not parens and owner is not None and previous[1] != "@":
-            pending = (owner, word, line)
-        previous = (kind, word)
+        elif kind == "w" and braces == 1 and not parens and owner is not None and previous != "@":
+            pending = (owner, word, line, start, end)
+        previous = "" if taken else word
+        before = word
     if open_end or braces or parens:
         f.partial(UNCLOSED_NOTE)
-        f.em.note("a GraphQL file: " + UNCLOSED_NOTE)
-    for kind, name, line in types:
-        if not name.startswith("__"):
+    for kind, name, line, start, end in types:
+        if not name.startswith("__") and not f.holds_secret(name, start, end):
             f.emit("data.schema-type", name, f"The GraphQL schema declares {name}.", {"kind": kind}, line=line)
-    for operation, name, line in fields:
-        f.emit("data.endpoint", f"{operation} {name}", f"The GraphQL schema offers the {operation} {name}.", {},
-               line=line)
+    for operation, name, line, start, end in fields:
+        if not f.holds_secret(name, start, end):
+            f.emit("data.endpoint", f"{operation} {name}", f"The GraphQL schema offers the {operation} {name}.", {},
+                   line=line)
 
 
 # ------------------------------------------------------------------------------------------------ proto
 
 def _rpc(window):
-    """(name, request, response) of the tokens of `rpc M ( [stream] A ) returns ( [stream] B )`, or None."""
+    """(name, request, response) tokens of `rpc M ( [stream] A ) returns ( [stream] B )`, or None."""
     words = [t[1] for t in window]
     try:
         name, i = words[1], 2
@@ -803,7 +942,7 @@ def _rpc(window):
                 i += 1
             if window[i][0] != "w" or words[i + 1] != ")":
                 return None
-            types.append(words[i])
+            types.append(window[i])
             i += 2
             if len(types) == 1:
                 if words[i] != "returns":
@@ -811,7 +950,7 @@ def _rpc(window):
                 i += 1
     except IndexError:
         return None
-    return (name, types[0], types[1]) if window[1][0] == "w" else None
+    return (window[1], types[0], types[1]) if name and window[1][0] == "w" else None
 
 
 def _proto(f, text):
@@ -835,21 +974,25 @@ def _proto(f, text):
         inside = stack[-1] if stack else ("file", "")
         if inside[0] == "service" and window and window[0][1] == "rpc":
             rpc = _rpc(window)
-            if rpc:
+            if rpc is None:
+                f.partial(BAD_RPC_NOTE)
+            elif inside[1] is not None and not any(f.holds_secret(t[1], t[2], t[3]) for t in rpc):
                 name, request, response = rpc
-                key = f"{inside[1]}.{_short(name)}"
+                key = f"{inside[1]}.{_short(name[1])}"
                 found.append(("data.rpc", key, f"The proto file declares the rpc {key}.",
-                              {"request": request, "response": response}, window[0][4]))
+                              {"request": request[1], "response": response[1]}, window[0][4]))
         if word == "{":
             block = ("other", "")
             if len(tail) == 2 and tail[0][1] in ("message", "enum", "service") and tail[1][0] == "w" \
                     and inside[0] in ("file", "message"):
-                what = tail[0][1]
-                name = _short(tail[1][1])
-                if inside[1] and what != "service":
+                what, token_ = tail[0][1], tail[1]
+                name = _short(token_[1])
+                if inside[1] is None or f.holds_secret(token_[1], token_[2], token_[3]):
+                    name = None     # nothing under a name that may not be stored is named after it
+                elif inside[1] and what != "service":
                     name = f"{inside[1]}.{name}"[:SEGMENT_MAX]
                 block = (what, name)
-                if what != "service" and len(stack) < NESTING_MAX:
+                if name is not None and what != "service" and len(stack) < NESTING_MAX:
                     found.append(("data.schema-type", name, f"The proto file declares the {what} {name}.",
                                   {"kind": what}, tail[0][4]))
             if len(stack) >= NESTING_MAX:
@@ -859,12 +1002,9 @@ def _proto(f, text):
             stack.pop()
         window, tail = [], []
     if too_deep:
-        note = safety.deeper_note(NESTING_MAX)
-        f.partial(note)
-        f.em.note("a proto file: " + note)
+        f.partial(safety.deeper_note(NESTING_MAX), cap=True)
     if open_end or stack:
         f.partial(UNCLOSED_NOTE)
-        f.em.note("a proto file: " + UNCLOSED_NOTE)
     for kind, key, claim, data, line in found:
         f.emit(kind, key, claim, data, line=line)
 
@@ -902,7 +1042,8 @@ def detect(path):
 _TEXT = {"json": _json, "yaml": _yaml, "graphql": _graphql, "proto": _proto, "plist": _xml_plist}
 
 
-def _read(target, em, rel):
+def _read(target, em, rel, reading):
+    """Read one file. Its _File is put in `reading`, and run() flushes it."""
     head = target.head(rel, HEAD)
     kind = _sniff(head) or _by_extension(target.name if rel == "." else rel)
     if kind is None:
@@ -911,18 +1052,18 @@ def _read(target, em, rel):
         return _sqlite(target, em, rel, head)
     data = target.read(rel, em.budget.limits["textBytes"])
     if kind == "bplist":
-        return _binary_plist(target, em, rel, data)
+        reading.append(_binary_plist(target, em, rel, data))
+        return
     text, replaced = safety.decode_text(data)
     em.text(rel, text)
-    digest = target.digest_of(rel, data)
-    f = _File(em, rel, digest)
+    f = _File(em, rel, target.digest_of(rel, data), text)
     if replaced:
         f.partial(safety.UTF8_NOTE)
-        em.note(safety.UTF8_NOTE)
     _, names = safety.scrub(text)
     for name in sorted(set(names)):      # the engine scrubs the key and the claim, path included
         f.emit("secret.embedded", f"{name}@{rel}", f"A credential-like string ({name}) is embedded in {rel}.",
                {"count": names.count(name)})
+    reading.append(f)
     _TEXT[kind](f, text)
 
 
@@ -934,9 +1075,18 @@ def run(target, em, opts):
     try:
         for rel in rels:
             em.budget.check_time()
+            reading = []
             try:
-                _read(target, em, rel)
-                continue
+                _read(target, em, rel, reading)
+                reason = reading[0].flush() if reading else None
+                if reason is None:
+                    continue
+                note = None
+            except safety.Stop:
+                if reading:     # what the file gave before the study stopped is stored, and says so
+                    reading[0].partial(STOPPED_NOTE, cap=True)
+                    reading[0].flush(stopped=True)
+                raise
             except safety.Skip as e:
                 reason, note = e.reason, e.note
             except safety.PARSE_ERRORS as e:    # a parser error nothing above expected costs this file, not the rest

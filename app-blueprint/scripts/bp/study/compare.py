@@ -29,6 +29,7 @@ STATEMENT_CUT = 180
 STATEMENT_READ = 2_000                  # a longer statement was not written by the tool
 SHOWN = 20
 BEHAVIOUR_FIELDS = ("given", "when", "then", "mustNot")
+PARTIAL_FILE_NOTE = "one of the studies did not read all of that file"
 TRUNCATED_NOTE = "one side was truncated; a missing fact may only be unscanned"
 UNREAD_NOTE = "the side without this fact did not read everything; it may only be unread"
 DAMAGED_NOTE = "one side holds evidence that cannot be read; a missing fact may only be unread"
@@ -45,8 +46,8 @@ def _statement(study, sid):
     """The stored statement, on one line and cut to 180 characters, scrubbed before and after the cut."""
     auth = study.get("authorization")
     text = auth.get("statement") if isinstance(auth, dict) else None
-    if not isinstance(text, str) or len(text) > STATEMENT_READ or not text.strip():
-        raise _not_authorized(sid)
+    if not isinstance(text, str) or len(text) > STATEMENT_READ or not any(c.isalnum() for c in text):
+        raise _not_authorized(sid)      # invisible characters and punctuation say nothing
     text = redact(safety.final(safety.one_line(safety.clean_text(text))))
     return safety.final(safety.one_line(text)[:STATEMENT_CUT])
 
@@ -103,26 +104,39 @@ def _source(rec):
             "excerpt": excerpt if isinstance(excerpt, str) else None}
 
 
-def _facts(root, sid):
-    """({(kind, key, path): [(canonical data, id, data, source)]}, lines that could not be used)."""
+def _facts(root, study):
+    """({(kind, key, path): [(canonical data, id, data, source)]}, lines that could not be used, the paths of files the
+    study did not read in full). A study whose count of records differs from what its evidence.jsonl yields is damaged:
+    facts that were lost would be reported as removed."""
+    sid = study["id"]
     _regular(root, sid, evidence.EVIDENCE_FILE, True)
     records, bad = evidence.load_info(root, sid)
-    out = {}
+    counts = study.get("counts")
+    counted = counts.get("evidence") if isinstance(counts, dict) else None
+    if type(counted) is not int or counted != evidence.counts_of(records)["evidence"]:
+        entry = f".blueprint/studies/{sid}/{evidence.EVIDENCE_FILE}"
+        raise BlueprintError("bad-study", f"{entry} does not hold the number of records that study.json counts; "
+                             "nothing was changed", entry=entry,
+                             next="study the target again with --replace, then run the same command again")
+    out, partial = {}, set()
     for rec in records:
         if rec.get("superseded") is True or rec["kind"] in LEFT_OUT_KINDS:
             continue
         data = rec.get("data", {})
         source = _source(rec)
+        if source is not None and source["path"] is not None and rec.get("coverage") != "complete":
+            partial.add(source["path"])
         canonical = _canonical(data) if isinstance(data, dict) else None
         if source is None or canonical is None:
             bad += 1
             continue
         out.setdefault((rec["kind"], rec["key"], source["path"]), []).append((canonical, rec["id"], data, source))
-    return out, bad
+    return out, bad, partial
 
 
 def _behaviours(root, sid):
-    """({(trigger kind, trigger key): [(canonical data, "", data)]}, behaviours that could not be used)."""
+    """({(trigger kind, trigger key): [(canonical data, "", data)]}, behaviours that could not be used). What is
+    compared is given, when, then and mustNot; the status goes with the data, so a rejected behaviour shows as one."""
     if os.path.lexists(evidence.study_dir(root, sid) / evidence.BEHAVIOURS_FILE):
         _regular(root, sid, evidence.BEHAVIOURS_FILE, False)
     behaviours, problem = evidence.read_behaviours(root, sid)
@@ -142,7 +156,9 @@ def _behaviours(root, sid):
         for name in BEHAVIOUR_FIELDS:
             value = b.get(name)
             data[name] = value if isinstance(value, str) else None
-        out.setdefault((kind, key), []).append((_canonical(data), "", data))
+        status = b.get("status")
+        shown = dict(data, status=status if isinstance(status, str) else None)
+        out.setdefault((kind, key), []).append((_canonical(data), "", shown))
     return out, bad
 
 
@@ -231,11 +247,12 @@ def _compare(root, a, b, sid):
     """(records, coverage)."""
     sides = []
     for study in (a, b):
-        facts, bad_facts = _facts(root, study["id"])
+        facts, bad_facts, unread_files = _facts(root, study)
         behaviours, bad_behaviours = _behaviours(root, study["id"])
         truncated, unread = _incomplete(study)
         sides.append(types.SimpleNamespace(facts=facts, behaviours=behaviours, bad_facts=bad_facts,
-                                           bad_behaviours=bad_behaviours, truncated=truncated, unread=unread))
+                                           bad_behaviours=bad_behaviours, truncated=truncated, unread=unread,
+                                           unread_files=unread_files))
     first, second = sides
     ida, idb = a["id"], b["id"]
     coverage = evidence.empty_coverage()
@@ -249,27 +266,35 @@ def _compare(root, a, b, sid):
             coverage["notes"].append(f"{side.bad_behaviours} behaviour(s) of {study['id']} without a usable trigger "
                                      "were not compared")
     out = _Output(sid)
+    unread_files = first.unread_files | second.unread_files
+    marked = set()          # the files of which a difference may only be what was not read
 
-    def limits(category):
+    def limits(category, path=None):
         found = [TRUNCATED_NOTE] if truncated else []
         lacking = first if category == "added" else second if category == "removed" else None
         if lacking is not None and lacking.unread and not truncated:
             found.append(UNREAD_NOTE)
         if damaged:
             found.append(DAMAGED_NOTE)
+        if path in unread_files:
+            found.append(PARTIAL_FILE_NOTE)
+            marked.add(path)
         return found
 
-    for category, (kind, key, _), old, new in _diff(first.facts, second.facts):
+    for category, (kind, key, path), old, new in _diff(first.facts, second.facts):
         what = f"{kind} {key}"
         links = [r[1] for r in (old, new) if r is not None]
         source = (new or old)[3]
         out.add(f"compare.{category}", what, _claim(category, what, ida, idb), source,
-                {"before": old[2] if old else None, "after": new[2] if new else None}, limits(category), links)
+                {"before": old[2] if old else None, "after": new[2] if new else None}, limits(category, path),
+                links)
     for category, (kind, key), old, new in _diff(first.behaviours, second.behaviours):
         what = f"{kind} {key}"
         source = {"artifact": ".", "path": None, "line": None, "offset": None, "digest": None, "excerpt": None}
         out.add(f"compare.behaviour-{category}", what, _claim(category, "the behaviour " + what, ida, idb), source,
                 {"before": old[2] if old else None, "after": new[2] if new else None}, limits(category), [])
+    if marked:
+        coverage["notes"].append(f"{len(marked)} file(s) with differences: {PARTIAL_FILE_NOTE}")
     return out.finish(coverage), coverage
 
 
