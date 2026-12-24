@@ -1058,5 +1058,188 @@ class AgentTextTests(unittest.TestCase):
         self.assertIn("Never run `learn.py decide`", harvester)
 
 
+# ----------------------------------------------------------------------------- keys across Python versions (review M1)
+
+# one failure (core.read_json reading a folder) as each Python's pathlib records it: only the tool's frame is stable
+LAYOUTS = {
+    "3.11": ("blueprint.py:30:<module>", "cli.py:40:main", "core.py:88:read_json", "pathlib.py:1058:read_text",
+             "pathlib.py:1044:open"),
+    "3.12": ("blueprint.py:30:<module>", "cli.py:40:main", "core.py:88:read_json", "pathlib.py:1027:read_text",
+             "pathlib.py:1013:open"),
+    "3.13": ("blueprint.py:30:<module>", "cli.py:40:main", "core.py:88:read_json", "_local.py:546:read_text",
+             "_local.py:537:open"),
+    "3.14": ("blueprint.py:30:<module>", "cli.py:40:main", "core.py:88:read_json", "__init__.py:787:read_text",
+             "__init__.py:771:open"),
+}
+TOOL_KEY = "incident:KeyError@core.py:read_json"
+
+
+def old_observation(n, key, frames, pid="a1b2c3d4e5f6"):
+    """An observation as version 1.9.2's learn.py harvested it: keyed by the innermost frame, whoever's it is."""
+    return {"id": f"inc-{n}", "source": "incident", "kind": "bug", "part": "command:sync", "key": key, "summary": "s",
+            "projectId": pid, "at": AT, "evidence": {"frames": list(frames), "message": "m"}}
+
+
+class ToolFrameKeyTests(LearnTestCase):
+    def test_every_python_layout_gives_one_key(self):
+        self.write_jsonl("incidents.jsonl", [incident2(f"00000000000{i}", frames=frames)
+                                             for i, frames in enumerate(LAYOUTS.values())])
+        self.run_learn("harvest")
+        self.assertEqual({o["key"] for o in self.observations().values()}, {TOOL_KEY})
+        self.assertEqual(list(self.promote_json("--all")), [TOOL_KEY])
+
+    def test_the_innermost_frame_of_the_tool_is_named(self):
+        cases = {("cli.py:1:main", "plan.py:2:load_plan"): "plan.py:load_plan",
+                 ("blueprint.py:9:<module>", "argparse.py:3:parse_args"): "blueprint.py:<module>",
+                 ("roster.py:5:text_cell", "<frozen ntpath>:7:join"): "roster.py:text_cell",
+                 ("plan.py:2:load_plan", "__init__.py:346:loads", "decoder.py:337:decode"): "plan.py:load_plan"}
+        for frames, expected in cases.items():
+            with self.subTest(frames=frames):
+                self.assertEqual(learn.incident_observation(incident2("000000000001", frames=frames))["key"],
+                                 "incident:KeyError@" + expected)
+
+    def test_without_a_frame_of_the_tool_the_file_is_external(self):
+        for frames in (("decoder.py:1:decode", "scanner.py:2:scan_once"), ("__init__.py:1:scan_once",),
+                       ("C:\\x\\somebody.py:2:scan_once",)):  # scan-private: allow
+            with self.subTest(frames=frames):
+                self.assertEqual(learn.incident_observation(incident2("000000000001", frames=frames))["key"],
+                                 "incident:KeyError@external:scan_once")
+        self.assertEqual(learn.incident_observation(incident2("000000000001", frames=()))["key"], "incident:KeyError@?")
+
+    def test_every_module_of_the_package_counts_as_the_tools(self):
+        pkg = HERE.parent.parent / "app-blueprint" / "scripts" / "bp"
+        for path in pkg.rglob("*.py"):
+            if path.name != "__init__.py":
+                with self.subTest(module=path.name):
+                    self.assertEqual(learn.tool_key([f"{path.name}:1:f"]), f"{path.name}:f")
+
+    def test_external_keys_are_not_email_addresses(self):
+        self.assertEqual(learn.scan_line("key incident:KeyError@external:scan_once here"), [])
+
+
+class OldAndNewKeyTests(LearnTestCase):
+    """Observations keep the key they were harvested with; promote joins them to the same failure's new key."""
+    OLD = {v: f"incident:KeyError@{LAYOUTS[v][-1].split(':')[0]}:open" for v in LAYOUTS}
+
+    def seed(self, *versions):
+        self.write_jsonl("observations.jsonl", [old_observation(f"old{v}", self.OLD[v], LAYOUTS[v]) for v in versions])
+
+    def new_report(self, rid="000000000009", pid="bbbbbbbbbbbb"):
+        self.write_jsonl("incidents.jsonl", [incident2(rid, pid=pid, frames=LAYOUTS["3.14"])])
+        self.run_learn("harvest")
+
+    def decide(self, key, decision):
+        code, _, err = self.run_learn("decide", learn.candidate_id(key), decision, "--note", "n")
+        self.assertEqual(code, 0, err)
+
+    def test_a_decided_candidate_keeps_its_id_and_takes_the_new_reports(self):
+        self.seed("3.12")
+        self.decide(self.OLD["3.12"], "reject")
+        self.new_report()
+        cands = self.promote_json("--all")
+        self.assertEqual(list(cands), [self.OLD["3.12"]])
+        c = cands[self.OLD["3.12"]]
+        self.assertEqual((c["id"], c["decision"]), (learn.candidate_id(self.OLD["3.12"]), "reject"))
+        self.assertEqual(sorted(c["members"]), ["inc-000000000009", "inc-old3.12"])
+        self.assertEqual(c["mergedKeys"], [TOOL_KEY])
+        self.assertEqual(self.promote_json(), {})  # decided: not offered again
+        self.assertEqual(self.observations()["inc-old3.12"]["key"], self.OLD["3.12"])  # stored keys untouched
+
+    def test_undecided_old_keys_move_under_the_new_key(self):
+        self.seed("3.12", "3.13", "3.14")
+        self.new_report()
+        cands = self.promote_json("--all")
+        self.assertEqual(list(cands), [TOOL_KEY])
+        self.assertEqual(len(cands[TOOL_KEY]["members"]), 4)
+        self.assertEqual(cands[TOOL_KEY]["mergedKeys"], sorted({self.OLD[v] for v in ("3.12", "3.13", "3.14")}))
+        self.decide(TOOL_KEY, "adopt")
+        self.assertEqual(self.promote_json("--all")[TOOL_KEY]["decision"], "adopt")
+
+    def test_two_decided_candidates_stay_apart_and_the_latest_decision_takes_new_reports(self):
+        self.seed("3.12", "3.13", "3.14")
+        self.decide(self.OLD["3.12"], "reject")
+        self.decide(self.OLD["3.13"], "adopt")
+        self.new_report()
+        cands = self.promote_json("--all")
+        self.assertEqual(set(cands), {self.OLD["3.12"], self.OLD["3.13"]})
+        self.assertEqual(cands[self.OLD["3.12"]]["members"], ["inc-old3.12"])
+        self.assertEqual(sorted(cands[self.OLD["3.13"]]["members"]),
+                         ["inc-000000000009", "inc-old3.13", "inc-old3.14"])
+        self.assertEqual((cands[self.OLD["3.12"]]["decision"], cands[self.OLD["3.13"]]["decision"]), ("reject", "adopt"))
+        _, out, _ = self.run_learn("promote", "--all")
+        self.assertIn("also harvested as:", out)
+
+    def test_a_decided_candidate_never_loses_members(self):
+        other = ("cli.py:1:main", "plan.py:9:load_plan", "pathlib.py:1013:open")
+        self.write_jsonl("observations.jsonl", [old_observation("a", self.OLD["3.12"], LAYOUTS["3.12"]),
+                                                old_observation("b", self.OLD["3.12"], other)])
+        self.decide(self.OLD["3.12"], "defer")
+        self.new_report()
+        cands = self.promote_json("--all")
+        self.assertEqual(list(cands), [self.OLD["3.12"]])
+        self.assertEqual(sorted(cands[self.OLD["3.12"]]["members"]), ["inc-000000000009", "inc-a", "inc-b"])
+
+    def test_keys_without_a_file_are_left_alone(self):  # 1.x and 1.9.1 observations: "<error>@<function>"
+        self.write_jsonl("observations.jsonl", [old_observation("x", "incident:KeyError@open", LAYOUTS["3.12"])])
+        self.new_report()
+        self.assertEqual(set(self.promote_json("--all")), {"incident:KeyError@open", TOOL_KEY})
+
+    def test_damaged_frames_leave_the_stored_key(self):
+        odd = old_observation("y", "incident:KeyError@pathlib.py:open", ())
+        odd2 = dict(old_observation("z", "incident:KeyError@pathlib.py:open", ()), evidence="not an object")
+        self.write_jsonl("observations.jsonl", [odd, odd2, dict(odd, id="inc-w", evidence={"frames": [5, None]})])
+        self.assertEqual(list(self.promote_json("--all")), ["incident:KeyError@pathlib.py:open"])
+
+
+class SurvivorTests(LearnTestCase):
+    """Mutations of the first review that no test caught."""
+
+    def test_an_unknown_signal_that_prefixes_its_code_is_not_honoured(self):
+        obs = learn.friction_observations(signal_friction("100000000001", "p1", "made", "made-up"))
+        self.assertEqual((obs[0]["part"], obs[0]["evidence"]), ("validate:made-up", {"count": 1}))
+
+    def test_a_line_over_the_cap_is_skipped_even_when_it_is_valid(self):
+        self.write_jsonl("friction.jsonl", [friction("aaaaaaaaaaaa", "p", {"x": 1}),
+                                            friction("bbbbbbbbbbbb", "p", {"y" * 500: 1}),
+                                            friction("cccccccccccc", "p", {"z": 1})])
+        with mock.patch.object(learn, "LINE_MAX", 300):
+            ids = [r["id"] for r in learn.read_jsonl(self.home / "friction.jsonl")]
+        self.assertEqual(ids, ["aaaaaaaaaaaa", "cccccccccccc"])
+
+
+class LineEndTests(LearnTestCase):
+    def read(self, raw):
+        self.home.mkdir(exist_ok=True)
+        (self.home / "friction.jsonl").write_bytes(raw)
+        return [r["id"] for r in learn.read_jsonl(self.home / "friction.jsonl")]
+
+    def test_lf_crlf_and_a_lone_cr_each_end_a_line(self):
+        for end in (b"\n", b"\r\n", b"\r"):
+            with self.subTest(end=end):
+                self.assertEqual(self.read(b'{"id":"a"}' + end + b'{"id":"b"}' + end), ["a", "b"])
+        self.assertEqual(self.read(b'\xef\xbb\xbf{"id":"a"}\r{"id":"b"}\n'), ["a", "b"])
+
+    def test_a_line_cut_between_cr_and_lf_keeps_both_records(self):
+        # validate writes CRLF on Windows; cut after the CR, the next writer adds no newline
+        self.assertEqual(self.read(b'{"id":"old1","codes":{"x":1}}\r{"id":"new1","codes":{"y":1}}\n'), ["old1", "new1"])
+
+    def test_other_unicode_breaks_stay_inside_a_string(self):
+        self.assertEqual(self.read(json.dumps({"id": "a", "n": "x\u2028y\u0085z"}, ensure_ascii=False).encode() + b"\n"),
+                         ["a"])
+
+    def test_line_ends_across_read_blocks(self):
+        for pad in range(65530, 65545):
+            with self.subTest(pad=pad):
+                first = b'{"id":"a","p":"' + b"x" * (pad - 18) + b'"}'
+                self.assertEqual(self.read(first + b"\r\n" + b'{"id":"b"}\r{"id":"c"}'), ["a", "b", "c"])
+
+    def test_an_over_long_line_is_skipped_across_blocks(self):
+        with mock.patch.object(learn, "LINE_MAX", 100_000):
+            for end in (b"\n", b"\r"):
+                with self.subTest(end=end):
+                    raw = b'{"id":"a"}' + end + b'{"id":"big","p":"' + b"x" * 300_000 + b'"}' + end + b'{"id":"c"}'
+                    self.assertEqual(self.read(raw), ["a", "c"])
+
+
 if __name__ == "__main__":
     unittest.main()

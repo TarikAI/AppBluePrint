@@ -227,6 +227,40 @@ class RateLimitTest(Sandbox):
                 self.assertIsNotNone(signals._parse_at(self.stamp()[key]))  # healed
                 self.assertEqual(self.lines(), [])
 
+    def test_another_code_recording_first_does_not_clear_a_hand_edit(self):
+        """Review M2: the rewrite for one code must not drop another code's future or damaged entry."""
+        pid = learn.project_ident(self.root)[0]
+        key = f"{pid}:guard-unplanned"
+        for bad in (signals._iso(time.time() + 7200), "soon", 12, "9999-01-01T00:00:00Z"):
+            with self.subTest(bad=bad):
+                shutil.rmtree(self.store, ignore_errors=True)
+                self.store.mkdir()
+                (self.store / signals.STAMP_FILE).write_text(json.dumps({key: bad}), encoding="utf-8")
+                self.assertIsNotNone(signals.record(self.root, "guard", "guard-wrong-owner"))
+                self.assertIsNone(signals.record(self.root, "guard", "guard-unplanned"))
+                self.assertEqual([list(r["codes"]) for r in self.lines()], [["guard-wrong-owner"]])
+                healed = signals._parse_at(self.stamp()[key])
+                self.assertLessEqual(healed, time.time() + 5)  # repaired: it silences an hour, not for ever
+
+    def test_a_far_future_stamp_is_repaired_to_now(self):
+        pid = learn.project_ident(self.root)[0]
+        key = f"{pid}:guard-unplanned"
+        self.store.mkdir()
+        (self.store / signals.STAMP_FILE).write_text(json.dumps({key: signals._iso(time.time() + 86400)}), encoding="utf-8")
+        self.assertIsNone(signals.record(self.root, "guard", "guard-unplanned"))
+        self.assertLessEqual(signals._parse_at(self.stamp()[key]), time.time() + 5)
+
+    def test_a_small_clock_difference_is_left_as_it_is(self):
+        pid = learn.project_ident(self.root)[0]
+        key = f"{pid}:guard-unplanned"
+        self.store.mkdir()
+        ahead = signals._iso(time.time() + 60)
+        (self.store / signals.STAMP_FILE).write_text(json.dumps({key: ahead}), encoding="utf-8")
+        self.assertIsNone(signals.record(self.root, "guard", "guard-unplanned"))
+        self.assertEqual(self.stamp()[key], ahead)
+        self.assertIsNotNone(signals.record(self.root, "guard", "guard-wrong-owner"))  # another code's rewrite keeps it
+        self.assertEqual(self.stamp()[key], ahead)
+
     def test_many_commands_in_a_row(self):
         for _ in range(60):
             signals.record(self.root, "verify", "verify-timeout")
@@ -400,6 +434,16 @@ class StoreProblemsTest(Sandbox):
                 self.assertIsNone(self.quiet_record())
                 self.assertEqual(target.read_text(encoding="utf-8"), "keep\n")
                 self.assertTrue(os.path.islink(link))
+
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "no O_NOFOLLOW here")
+    def test_the_stamp_is_never_read_through_a_link(self):
+        """The open itself refuses, for a link put there after the check."""
+        pid = "0" * 12
+        target = self.base / "elsewhere.json"
+        target.write_text(json.dumps({f"{pid}:verify-fail": "2026-01-01T00:00:00Z"}), encoding="utf-8")
+        self.assertTrue(signals._read_stamp(target))
+        os.symlink(str(target), str(self.base / "link.json"))
+        self.assertEqual(signals._read_stamp(self.base / "link.json"), {})
 
     def test_files_that_are_folders(self):
         for name in (signals.FRICTION_FILE, signals.STAMP_FILE):
@@ -592,6 +636,40 @@ class IdentityTest(Sandbox):
         (self.root / ".git" / "config").unlink()
         os.mkfifo(self.root / ".git" / "config")
         self.assertIsNone(signals._origin_url(self.root / ".git" / "config"))
+
+    def processes_started(self, root):
+        """The programs one recorded signal and one limited repeat start."""
+        real, started = subprocess.Popen, []
+
+        def counting(*args, **kwargs):
+            started.append(list(args[0] if args else kwargs["args"]))
+            return real(*args, **kwargs)
+
+        shutil.rmtree(self.store, ignore_errors=True)
+        with mock.patch.object(subprocess, "Popen", counting):
+            self.assertIsNotNone(signals.record(root, "verify", "verify-fail"))
+            first = len(started)
+            self.assertIsNone(signals.record(root, "verify", "verify-fail"))
+        return started[:first], started[first:]
+
+    def test_a_repository_starts_no_process_unless_its_config_has_an_include(self):
+        """Review M3: a change that asks git in every repository must fail here."""
+        git(self.root, "init", "-q")
+        git(self.root, "remote", "add", "origin", "https://github.com/o/r.git")
+        self.assertEqual(self.processes_started(self.root), ([], []))
+        with open(self.root / ".git" / "config", "a", encoding="utf-8") as f:
+            f.write("[include]\n\tpath = none\n")
+        first, repeat = self.processes_started(self.root)
+        for started in (first, repeat):  # the fingerprint is needed to know a repeat is one
+            self.assertEqual([argv[:2] for argv in started], [["git", "config"], ["git", "rev-parse"]])
+        self.check(self.root)
+
+    def test_a_config_over_the_size_cap_is_left_to_git(self):
+        git(self.root, "init", "-q")
+        cfg = self.root / ".git" / "config"
+        with open(cfg, "a", encoding="utf-8") as f:
+            f.write("# " + "x" * 1_100_000 + "\n")
+        self.assertIsNone(signals._origin_url(cfg))
 
     def test_a_damaged_git_file_or_config(self):
         (self.root / ".git").write_text("gitdir: nowhere/at/all\n", encoding="utf-8")
