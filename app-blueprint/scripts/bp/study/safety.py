@@ -39,6 +39,8 @@ LIMITS = {
     "asarHeader": 32 * MIB,          # asar header JSON
     "captureBytes": 5 * MIB,         # a capture file (bad-capture above it)
     "reaBundleBytes": 64 * MIB,      # a rea bundle (target-unsupported above it)
+    "laneFileBytes": 32 * MIB,       # a lane's extra file (engine: Emitter.file), as stored
+    "headBytes": 64 * 1024,          # the most Target.head reads of one file
     "evidence": 20_000,              # records per study (the lowest ids are kept, 6.3)
     "evidencePerKind": 2_000,        # records per kind (the lowest ids are kept, 6.3)
     "timeLimit": 300,                # seconds per study (--time-limit, at most timeLimitMax)
@@ -681,17 +683,47 @@ def _open_no_follow(path):
         raise
 
 
-def read_file(path, cap, budget):
-    """The bytes of a regular file, at most cap (real bytes counted; more is Skip('too-large')), never through a
-    link. Counts the bytes in budget and the file as scanned."""
+def _open_or_skip(path):
     try:
-        f = _open_no_follow(path)
-    except Skip:
-        raise
+        return _open_no_follow(path)
     except FileNotFoundError:
         raise Skip(MISSING) from None
     except OSError as e:
         raise Skip("error", f"cannot be read ({e.strerror or type(e).__name__})") from None
+
+
+def read_head(path, n, budget):
+    """The first n bytes of a regular file (fewer when it is shorter), never through a link, whatever its size. Counts
+    the bytes in budget, not the file as scanned."""
+    with _open_or_skip(path) as f:
+        try:
+            data = f.read(n)
+        except OSError as e:
+            raise Skip("error", f"cannot be read ({e.strerror or type(e).__name__})") from None
+    budget.bytes(len(data))
+    return data
+
+
+def file_size(path):
+    """The size of a regular file from its directory entry: nothing is opened. A link is Skip('symlink'), anything else
+    that is no regular file Skip('unsupported')."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise Skip(MISSING) from None
+    except OSError as e:
+        raise Skip("error", f"cannot be read ({e.strerror or type(e).__name__})") from None
+    if is_link(path):
+        raise Skip("symlink")
+    if not stat.S_ISREG(st.st_mode):
+        raise Skip("unsupported", "not a regular file")
+    return st.st_size
+
+
+def read_file(path, cap, budget):
+    """The bytes of a regular file, at most cap (real bytes counted; more is Skip('too-large')), never through a
+    link. Counts the bytes in budget and the file as scanned."""
+    f = _open_or_skip(path)
     out, total = [], 0
     with f:
         try:
