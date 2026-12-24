@@ -101,8 +101,8 @@ def _by(raw):
 
 def _source(root, raw_path, line):
     """The source of an evidence add (7.2): artifact '.', the repo-relative path, its proof digest when it is a file,
-    and line N as the excerpt."""
-    from bp.evidence import _safe_rel
+    and line N as the excerpt; a line that names a folder of this machine is not stored (a warning says so)."""
+    from bp import evidence
     from bp.study import safety
     if raw_path is None:
         if line is not None:
@@ -111,7 +111,7 @@ def _source(root, raw_path, line):
     if line is not None and line < 1:
         raise usage("--line counts from 1")
     rel = core.project_path(root, raw_path)
-    if rel is None or (rel != "." and not _safe_rel(rel)):
+    if rel is None or (rel != "." and not evidence.safe_rel(rel)):
         raise usage("--path must name a place inside the project")
     full = root / rel
     digest = excerpt = None
@@ -124,7 +124,12 @@ def _source(root, raw_path, line):
                 if line <= len(lines):
                     start = sum(len(x) + 1 for x in lines[:line - 1])
                     # the whole text and the offset, so a line inside a PEM block is seen as one
-                    excerpt = safety.excerpt(text, start) or None
+                    excerpt, cut = safety.prepared(text).excerpt_at(start)
+                    if evidence.machine_path(root, excerpt, cut=cut):
+                        print(f"warning: line {line} of {rel} names a folder of this machine; the record is stored "
+                              "without its excerpt", file=sys.stderr)
+                        excerpt = None
+                    excerpt = excerpt or None
             except safety.Skip:
                 excerpt = None
     return {"artifact": ".", "path": rel, "line": line, "offset": None, "digest": digest, "excerpt": excerpt}

@@ -366,7 +366,7 @@ class UrlPasswordTest(TempProject):
                 out, found = safety.scrub(f'x = "{scheme}://{user}:{self.PW}@db.example.test:5432/app?x=1"; y')
                 self.assertEqual((out, found), (f'x = "{scheme}://{user}:{self.MARK}@db.example.test:5432/app?x=1"; y',
                                                 ["url-password"]))
-        for pw in ("a:b", "a@b", "a%2Fb", "$ecret", "{x", "p{ab}", "%sx", "a" + BS + BS + "b", "123", "\u00e9"):
+        for pw in ("a:b", "a@b", "a%2Fb", "$ecret", "{x", "p{ab}", "{a.b-c_d}}", "{{ab}", "${{ab}", "{ab}}", "%sx", "a" + BS + BS + "b", "123", "\u00e9"):
             self.assertEqual(safety.scrub(f"a://b:{pw}@h/")[0], f"a://b:{self.MARK}@h/", pw)
         two = f"a://b:{self.PW}@h1/x a://c:{self.PW}@h2;e://f:{self.PW}@h3"
         self.assertEqual(safety.scrub(two), (two.replace(self.PW, self.MARK), ["url-password"] * 3))
@@ -376,7 +376,7 @@ class UrlPasswordTest(TempProject):
                    "http://[::1]:80/@x", "a://b:@h", "mailto:a:b@c", "see http://h:80 or a:b@c", "x: //b:c@d",
                    "npm://@scope/x@1:2", 'f("http://h:80", "a@' + 'b.test")', "://b:c@d",
                    "pg://${user}:${pass}@${host}", "pg://{u}:{p.word}@{h}", "pg://{{u}}:{{p}}@h", "pg://%s:%s@%s",
-                   "pg://%(u)s:%(p)s@h"):
+                   "pg://%(u)s:%(p)s@h", "pg://u:${{p}}@h", "pg://u:{p}@h"):
             self.assertEqual(safety.scrub(ok), (ok, []), ok)
         self.assertNotIn("hunter2", safety.scrub('pg://u:${P||"hunter2"}@h pg://u:${P||hunter2}@h')[0].split(" ")[1])
 
@@ -1568,13 +1568,12 @@ def _r2_patterns():
         cmd._UNC_PATH.pattern: ("search", BS * 2, "a", BS),
         cmd._RUNS.pattern: ("sub", "/.", "/", "a"),
         cmd._GOES_ON.pattern: ("sub", ".", ".", "a"),
-        cmd._IN_SEGMENT.pattern: ("match", "a", "a", "/"),
-        cmd._BEFORE.pattern: ("search", "/mnt/", "/a", "/@fs"),
-        cmd._DRIVE_BEFORE.pattern: ("search", "/cygdrive/", "/a", "c:"),
+        cmd._ESCAPED.pattern: ("sub", BS + "u00", BS, "/"),
+        cmd._NOT_PATH.pattern: ("search", "[...", "[", " "),
+        cmd._PORT.pattern: ("match", "1", "1", "/"),
         cmd._ON_DRIVE.pattern: ("fullmatch", "/mnt/", "/a", BS),
-        cmd._USER_FOLDER.pattern: ("match", "/users/", "/home", "/x"),
-        cmd._ESCAPED_BREAK.pattern: ("sub", BS + "n", BS + "n", "/"),
-        cmd._WEB_SCHEME.pattern: ("search", "https", "https", ":"),
+        cmd._USER_FOLDER.pattern: ("match", "/users/", "a", "/"),
+        cmd._HEX.pattern: ("sub", "%A", "%", "F"),
         engine._OLD_TRACES.pattern: ("fullmatch", "traces.1", "1", ".tmp"),
         safety._URL_START.pattern: ("sub", "a:", BS, "/"),
         safety._URL_AUTHORITY.pattern: ("match", "<secret:", "a", ">"),
@@ -1593,11 +1592,14 @@ class MachinePatternTest(unittest.TestCase):
     def test_the_machine_path_pattern_is_linear(self):
         cmd = evidence
         root = Path(tempfile.gettempdir()) / "probe" / "proj"
+        drive = re.sub("^([A-Za-z]):", r"/\1", root.as_posix())  # a form that a path may hold: rule A walks back
         for prefix, filler, term in (("C:", "a", "!"), ("//", "a", " "), ("/home", "a", "/"), ("/a/", "b/", "c"),
                                      ("/users/", "x/", "y"), ("x:", "a", BS), (BS, BS, "a"), (BS * 2, "a", BS),
                                      (root.as_posix(), "/", "x"), ("/a/b ", "/a/b ", "/c"), ("/", "./", "x"), ("x", "../", root.as_posix()),
                                      ("a" + root.as_posix(), " a" + root.as_posix(), "x"), (BS + "n", BS + "n/", "x"),
-                                     (root.as_posix() + "x", "/", "x"), (root.as_posix() + "-", "a", "/")):
+                                     (root.as_posix() + "x", "/", "x"), (root.as_posix() + "-", "a", "/"),
+                                     ("a" + drive, drive, "x"), ("a" + drive, "/b", drive), ("a(", "(", drive), ("a:", "b:", drive),
+                                     ("a" + drive, "[...b", drive), (BS + "n/", BS + "u0022/", drive)):
             for text in worst_cases(prefix, filler, term):
                 started = time.monotonic()
                 cmd.machine_path(root, text)
@@ -2339,10 +2341,6 @@ class ResolversTest(TempProject):
             self.assertIs(json.loads(r.stdout)["data"]["replace"], want)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # ------------------------------------------------------------------------------------------------ engine round A
 
 class MachineGuardTest(TempProject):
@@ -2423,7 +2421,7 @@ class MachineGuardTest(TempProject):
             s = self.run_lane(lambda target, em, opts: got.append(em.file("graph.json", dict(good, **data))), replace=True)
             self.assertEqual(got, [False])
             self.assertFalse((self.root / ".blueprint/studies/S-g/graph.json").exists())
-            self.assertEqual(self.notes(s), ["graph.json named a folder of this machine and was not stored"])
+            self.assertEqual(self.notes(s), ["graph.json named a folder of this machine in 1 string, and was not stored"])
         s = self.run_lane(lambda target, em, opts: got.append(em.file("graph.json", good)), replace=True)
         self.assertEqual((got[-1], self.notes(s)), (True, []))
 
@@ -2448,6 +2446,129 @@ class MachineGuardTest(TempProject):
             for _ in range(3):  # the same record three times is one record
                 em.emit("stub.file", str(self.root), "C.", path="a.js", digest=None)
         self.assertEqual(self.notes(self.run_lane(run)), ["1 record that named a folder of this machine was not stored"])
+
+    def test_a_text_the_engine_cut(self):
+        """Rule G: at every place of the cut, for the home, the project and a studied folder."""
+        base = "D:/bp-test" if os.name == "nt" else "/srv/bp-test"
+        home, root, outside = base + "/people/jordan.fixture", base + "/work/acme-merger", base + "/seen/secret client"
+        env = mock.patch.dict(os.environ, {"HOME": home, "USERPROFILE": home, "TEMP": base + "/osTemp/x", "TMP": base + "/osTemp/x"})
+        with env, mock.patch.object(tempfile, "tempdir", base + "/osTemp/x"):
+            for place in (home, root, outside):
+                known, need = evidence.known_folders(root, [outside]), place.rfind("/") + 2
+                for field, size in (("key", 200), ("claim", 300), ("excerpt", 160), ("line", 160), ("data", 4096)):
+                    em = engine.Emitter("S-a", ".", safety.Budget(), "tool:source@2.0.0")
+                    em._forms = (None, known)
+                    if field == "data":
+                        size -= len('{"v":""}')
+                    for reach in range(1, len(place) + 3):  # so many characters of the place are kept
+                        text = "k" * (size - reach - 1) + " " + place + "/x.js"
+                        kw = {"claim": "C.", "key": f"k{reach}"}
+                        if field == "line":
+                            em.text("a.js", text)
+                            kw["line"] = 1
+                        else:
+                            kw[field] = {"v": text} if field == "data" else text
+                        got = em.emit("stub.file", kw.pop("key"), kw.pop("claim"), path="a.js", digest=None, **kw)
+                        self.assertEqual(got is None, reach >= need, (place, field, reach))
+                        if got:
+                            self.assertNotIn(place[:need], json.dumps(em.records[got]))
+
+    def test_a_text_that_was_not_cut_is_judged_as_it_is(self):
+        em, end = engine.Emitter("S-a", ".", safety.Budget(), "tool:source@2.0.0"), "/work/bp-test/jorda"
+        em._forms = (None, ("/work/bp-test/jordan",))  # /srv would be redacted in a note
+        em.text("a.js", f"see {end}\n")
+        self.assertTrue(em.emit("stub.file", f"see {end}", f"It is {end}", path="a.js", digest=None, line=1, data={"v": end}))
+        self.assertTrue(em.emit("stub.file", "k", "C.", path="a.js", digest=None, excerpt=f"see {end}"))
+        self.assertTrue(em.emit("stub.file", "k2", "C.", path="a.js", digest=None, by=f"agent:{end}"))
+        self.assertIsNone(em.emit("stub.file", "k3", "C.", path="a.js", digest=None, by=f"agent:{end}n"))  # item 3
+        em.note(f"see {end}")
+        em.note("k" * (engine.NOTE_LEN - len(end) - 1) + f" {end}")
+        self.assertEqual((len(em.coverage["notes"]), em._unsaid), (2, set()))
+        em.note("k" * (engine.NOTE_LEN - len(end) - 1) + f" {end}n/x")  # the engine cuts it there
+        self.assertEqual((len(em.coverage["notes"]), len(em._unsaid)), (2, 1))
+        self.assertIsNone(em.emit("stub.file", "k4", "C.", path="a.js", digest=None,
+                                  excerpt="k" * (160 - len(end)) + f" {end}n/x"))
+        p = safety.Prepared("ab\n" + "c" * 161 + "\n" + "c" * 160 + "\n" + "d " * 80 + " " * 700 + "e\n")
+        self.assertEqual([p.excerpt_of(n)[1] for n in range(1, 7)], [False, True, False, True, False, False])
+        self.assertEqual((p.excerpt_at(3), p.at(3), p.line(1)), (("c" * 160, True), "c" * 160, "ab"))
+
+    def test_only_the_bad_one_of_two_with_one_id(self):
+        """Item 5: whatever the order."""
+        for order in ((0, 1), (1, 0), (0, 1, 0, 1)):
+            got = {0: [], 1: []}
+
+            def run(target, em, opts):
+                for bad in order:
+                    got[bad].append(em.emit("stub.file", "k", "C.", path="a.js", digest=None,
+                                            data={"v": str(self.root) if bad else "x"}))
+            s = self.run_lane(run, replace=True)
+            self.assertEqual((set(got[1]), len(set(got[0])), None in got[0]), ({None}, 1, False), order)
+            self.assertEqual([r["data"] for r in evidence.load(self.root, "S-g")], [{"v": "x"}])
+            self.assertEqual(self.notes(s), ["1 record that named a folder of this machine was not stored"])
+
+    def test_the_note_of_a_refused_graph(self):
+        """Item 2: how many strings, and the entry of the first."""
+        place = self.root.as_posix() + "/x"
+        self.put("src/b.js", "b\n")
+        got = []
+
+        def run(target, em, opts):
+            files = list(target.files())
+            got.append(em.file("graph.json", {"files": files, "imports": {"a.js": ["b.js"], "b.js": [place, "x"]},
+                                              "routes": {"a.js": [place, f"GET {place}"]}, place: 1}))
+        s = self.run_lane(run)
+        self.assertEqual((got, self.notes(s)), ([False], ["graph.json named a folder of this machine in 4 strings, the first "
+                                                         "in the entry of b.js, and was not stored"]))
+
+    def test_a_listed_path_is_not_checked(self):
+        """Rule H: only a string that is exactly a listed path."""
+        em = engine.Emitter("S-a", ".", safety.Budget(), "tool:source@2.0.0")
+        em.lane, em.target = "source", mock.Mock(listed={"@fs/srv/bp-test/x.js"}, root=None, folders=())
+        em._forms = (em.target, ("/srv/bp-test",))
+        self.assertTrue(em.file("graph.json", {"files": ["@fs/srv/bp-test/x.js"], "imports": {"@fs/srv/bp-test/x.js": []}}))
+        em._named.clear()
+        self.assertFalse(em.file("graph.json", {"imports": {"@fs/srv/bp-test/x.js": ["@fs/srv/bp-test/y.js"]}}))
+        self.assertEqual(em.coverage["notes"], ["graph.json named a folder of this machine in 1 string, the first in the "
+                                                "entry of @fs/srv/bp-test/x.js, and was not stored"])
+
+    def test_notes_and_missing_parts(self):
+        """Item 3. A plain path is redacted; what redact does not know is counted."""
+        place = json.dumps(self.root.as_posix())[1:-1].replace("/", BS + "/").replace(":", "%3A")
+
+        def run(target, em, opts):
+            em.note(f"saw {place}/x")
+            em.note(f"saw {place}/x")
+            em.skip("a.js", "error", f"at {place}")
+            em.missing(f"the part {place}")
+            em.missing("the lib folder")
+            em.note(f"read {self.root.as_posix()}/x")
+            for n in range(engine.NOTE_LEN - len(place) - 6, engine.NOTE_LEN - len(place) + 1):
+                em.note("k" * n + " " + place)
+        s = self.run_lane(run)
+        cov = s["coverage"]
+        self.assertEqual(cov["missing"], ["the lib folder"])
+        self.assertEqual(self.notes(s), ["10 study notes or missing parts that named a folder of this machine were not stored"])
+        self.assertEqual(len(cov["notes"]), 2, cov["notes"])
+        self.assertNotIn(self.root.as_posix(), json.dumps(cov))
+
+    @unittest.skipIf(os.name == "nt", "links need a right on Windows")
+    def test_the_typed_path_reaches_the_target(self):
+        seen = []
+        real = self.tmp / "real" / "app"
+        self.put("a.js", "a\n", real)
+        os.symlink(self.tmp / "real", self.tmp / "link")
+        self.run_lane(lambda target, em, opts: seen.append(target.folders), self.tmp / "link" / "app")
+        self.assertEqual(seen, [(str(self.tmp / "link" / "app"), os.path.realpath(real))])
+
+    def test_the_folders_of_a_target(self):
+        self.put("src/a.js", "a\n")
+        seen = []
+        typed = self.root / "nowhere" / ".." / "src" if os.name == "nt" else self.root / "src" / ".." / "src"
+        self.run_lane(lambda target, em, opts: seen.append(target.folders), typed, replace=True)
+        self.assertEqual(seen[0][0], os.path.abspath(self.root / "src"))
+        with mock.patch.object(engine, "Target", side_effect=RuntimeError("seen")) as made, self.assertRaises(RuntimeError):
+            self.run_lane(lambda *a: None, typed, replace=True)
+        self.assertEqual(made.call_args.kwargs["typed"], typed)
 
 
 class PruneTest(TempProject):
@@ -2619,6 +2740,41 @@ class TracesTest(TempProject):
             self.study("two", replace=True)
         self.assertEqual(held, [True])
 
+    def test_a_mode_changes_only_after_a_refusal(self):
+        """Item 6: a hard link in the traces shares its mode with a file outside the study."""
+        outside = self.put("keep.txt", "keep", self.tmp / "outside")
+        os.link(outside, self.folder / "traces/hard.json")
+        os.chmod(outside, stat.S_IREAD)
+        self.addCleanup(lambda: outside.exists() and os.chmod(outside, stat.S_IREAD | stat.S_IWRITE))
+        mode = outside.stat().st_mode
+        with mock.patch.object(os, "chmod", side_effect=AssertionError("mode changed")):
+            self.study("two", replace=True)
+        self.assertEqual((outside.stat().st_mode, outside.read_text(encoding="utf-8")), (mode, "keep"))
+
+    def test_traces_that_cannot_be_put_back_are_named(self):
+        """Item 7."""
+        busy, rename, unlink = OSError(errno.EBUSY, "busy"), os.rename, os.unlink
+
+        def no_way_back(a, b, **kw):
+            if Path(b).name == "traces":
+                raise busy
+            return rename(a, b, **kw)
+
+        def no_unlink(p, *a, **kw):
+            if str(p).endswith("graph.json"):
+                raise busy
+            return unlink(p, *a, **kw)
+        with mock.patch.object(os, "rename", no_way_back), mock.patch.object(os, "unlink", no_unlink), \
+                self.assertRaises(BlueprintError) as cm:
+            self.study("two", replace=True)
+        aside, = self.folder.glob("traces.*.tmp")
+        self.assertEqual(cm.exception.error, "write-failed")
+        self.assertNotIn("nothing was written", cm.exception.message)
+        self.assertIn(f"its traces could not be put back and are in {aside.name}", cm.exception.message)
+        self.assertIn(aside.name, cm.exception.next)
+        self.assertTrue((aside / "a.json").is_file())
+        self.assertEqual([r["key"] for r in evidence.load(self.root, "S-t")], ["one"])
+
 
 class PublicNamesTest(unittest.TestCase):
     """What a lane may use, and the private names that still work until the lanes have moved."""
@@ -2648,3 +2804,7 @@ class SecretSpansTest(unittest.TestCase):
         p = safety.Prepared(f"a {FT.SECRETS['aws-key']} b")
         self.assertEqual(p.secret_spans(), [(2, 22, "aws-key")])
         self.assertEqual(p._secret_spans(), p.secret_spans())
+
+
+if __name__ == "__main__":
+    unittest.main()

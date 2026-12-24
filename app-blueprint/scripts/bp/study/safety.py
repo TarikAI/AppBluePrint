@@ -298,7 +298,7 @@ def _jwt_spans(text):
 
 _URL_START = re.compile(r"[A-Za-z0-9+.\-]:\\{0,8}/\\{0,8}/")   # the slashes may be escaped, as in JSON
 _URL_AUTHORITY = re.compile(r"""[^\s\x00-\x1f\x7f/?#"'`<>]*(?:<secret:[a-z-]{1,20}>[^\s\x00-\x1f\x7f/?#"'`<>]*)*""")
-_URL_HOLE = re.compile(r"\$?\{{1,2}[\w.-]{1,64}\}{1,2}|%s|%\(\w{1,64}\)s|<secret:[a-z-]{1,20}>")
+_URL_HOLE = re.compile(r"\$?(?:\{[\w.-]{1,64}\}|\{\{[\w.-]{1,64}\}\})|%s|%\(\w{1,64}\)s|<secret:[a-z-]{1,20}>")
 
 
 def _url_spans(text):
@@ -450,12 +450,16 @@ class Prepared:
     def at(self, offset):
         """The excerpt of the line holding offset, from that offset: the secret spans of the whole text are replaced
         by their placeholders, so an offset inside a secret (however long) gives the placeholder for the whole span."""
+        return self.excerpt_at(offset)[0]
+
+    def excerpt_at(self, offset):
+        """(the excerpt of at(offset), True when it was cut short)."""
         offset = min(max(0, int(offset)), len(self.text))
         index = self._line_of(offset)
         start, end = self._bounds(index)
         offset = min(offset, end)
         if self.in_block(start, max(end, start + 1)):
-            return PLACEHOLDER
+            return PLACEHOLDER, False
         spans = self.secret_spans()
         k = bisect.bisect_right(self._secret_starts, offset) - 1
         if k >= 0 and spans[k][1] > offset:
@@ -481,13 +485,18 @@ class Prepared:
                 parts.append(piece)
                 size += len(piece)
                 pos += len(piece)
-        return final(one_line("".join(parts))[:LIMITS["excerpt"]].rstrip())
+        flat, most = one_line("".join(parts)), LIMITS["excerpt"]
+        return final(flat[:most].rstrip()), pos < end or len(flat) > most
 
     def line(self, number):
         """The excerpt of line `number` (counted from 1 by line feeds), or "" past the end."""
+        return self.excerpt_of(number)[0]
+
+    def excerpt_of(self, number):
+        """(the excerpt of line(number), True when it was cut short)."""
         if not isinstance(number, int) or isinstance(number, bool) or not 1 <= number <= len(self.starts):
-            return ""
-        return self.at(self.starts[number - 1])
+            return "", False
+        return self.excerpt_at(self.starts[number - 1])
 
 
 _PREPARED = {}
