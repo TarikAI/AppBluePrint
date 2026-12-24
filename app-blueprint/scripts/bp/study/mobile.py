@@ -164,7 +164,6 @@ class _Lane:
     def file(self, rel):
         """One archive of a folder."""
         em = self.em
-        em.budget.check_time()
         try:
             if self.target.head(rel, 4) != safety.ZIP_MAGIC:
                 raise safety.Skip("unsupported", "a file named like an app archive is not a zip archive")
@@ -238,9 +237,7 @@ class _Lane:
     # -------------------------------------------------------------------------------------------- Android
 
     def android(self, z, names, prefix, aab):
-        shown = {}
-        self.em.budget.check_time()
-        bundles = []
+        shown, bundles = {}, []
         for name in names:
             rel = name.split("/", 1)[-1] if aab else name  # an AAB keeps each module in a folder
             framework = _android_framework(rel)
@@ -499,7 +496,6 @@ class _Lane:
     # -------------------------------------------------------------------------------------------- iOS
 
     def ios(self, z, names, prefix):
-        self.em.budget.check_time()
         frameworks, sdks, screens = {}, {}, {}
         for i, name in enumerate(names):
             if not i % 1024:
@@ -693,10 +689,8 @@ def _host(value):
 # ------------------------------------------------------------------------------------------------ property lists
 
 def _xml_plist(text):
-    """An XML plist by plistlib.loads. Entities are refused (they expand), and a number longer than any real one (it
-    is slow to convert on Python 3.10)."""
-    if "<!ENTITY" in text:
-        raise ValueError("a property list with entities")
+    """An XML plist by plistlib.loads, which refuses entity declarations. A number longer than any real one is refused
+    here: it is slow to convert on Python 3.10."""
     pos = 0
     while True:
         pos = text.find("<integer", pos)
@@ -715,12 +709,9 @@ def _xml_plist(text):
 def _binary_plist(b, budget):
     """A binary plist by plistlib.loads, after every offset was checked and the objects were found not to overlap: they
     are then together no longer than the file, and plistlib decodes each once."""
-    if len(b) < 40:
-        raise ValueError("too short")
-    offset_size, ref_size, count, top, table = struct.unpack(">6xBBQQQ", b[-32:])
+    offset_size, ref_size, count, _, table = struct.unpack(">6xBBQQQ", b[-32:])
     end = len(b) - 32
-    if not (1 <= offset_size <= 8 and 1 <= ref_size <= 8 and top < count <= end and 8 <= table
-            and table + count * offset_size <= end):
+    if not (1 <= offset_size <= 8 and 1 <= ref_size <= 8 and table + count * offset_size <= end):
         raise ValueError("a trailer that does not fit the file")
     room = table - 8
     for i in range(count):
@@ -728,7 +719,7 @@ def _binary_plist(b, budget):
             budget.check_time()
         at = table + i * offset_size
         at = int.from_bytes(b[at:at + offset_size], "big")
-        if not 8 <= at < table:
+        if at >= table:
             raise ValueError("an object outside the file")
         kind, size = b[at] >> 4, b[at] & 0x0F
         start = at + 1
@@ -747,6 +738,6 @@ def _binary_plist(b, budget):
         else:
             size = 0
         room -= start + size - at
-        if start + size > table or room < 0:
+        if room < 0:
             raise ValueError("objects that overlap or run past the table")
     return plistlib.loads(b, fmt=plistlib.FMT_BINARY)

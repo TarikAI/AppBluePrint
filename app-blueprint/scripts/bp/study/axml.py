@@ -43,24 +43,22 @@ class _Strings:
     """The string pool: a string is decoded when it is first asked for."""
 
     def __init__(self, b, at, header, size):
-        _need(header >= 28 and size >= header, "a string pool header is too short")
+        _need(header >= 28, "a string pool header is too short")
         self.count, styles, self.flags, start, styles_at = struct.unpack_from("<5I", b, at + 8)
         self.b, self.table = b, at + header
         self.base, self.end = at + start, at + (styles_at if styles else size)
-        _need(header + 4 * self.count <= size and self.end <= at + size and (not self.count or self.base < self.end),
-              "a string pool runs past its chunk")
+        _need(header + 4 * self.count <= size and self.end <= at + size, "a string pool runs past its chunk")
         self.room = size            # strings of a sound pool do not overlap: together they are shorter than it
         self.found = {}             # offset -> text
         self.replaced = False
 
     def _length(self, at, width):
-        """(length, where the next field starts): one unit, or two when the high bit of the first is set."""
-        _need(at + width <= self.end, "a string runs past the pool")
+        """(length, where the next field starts): one unit, or two when the high bit of the first is set. get() checks
+        that what follows lies in the pool."""
         n = int.from_bytes(self.b[at:at + width], "little")
         high = 1 << (8 * width - 1)
         if not n & high:
             return n, at + width
-        _need(at + 2 * width <= self.end, "a string runs past the pool")
         return (n & (high - 1)) << (8 * width) | int.from_bytes(self.b[at + width:at + 2 * width], "little"), \
             at + 2 * width
 
@@ -125,7 +123,7 @@ def read(b, budget=None):
     limit is looked at while reading."""
     _need(len(b) >= 8, "too short")
     kind, header, size = struct.unpack_from("<HHI", b, 0)
-    _need(kind == _XML and header >= 8 and header <= size <= len(b), "not an XML chunk of this file's size")
+    _need(kind == _XML and header <= size <= len(b), "not an XML chunk of this file's size")
     strings, ids = None, (0, 0)
     out, at, depth, attributes, lost, cut = [], header, 0, 0, 0, False
     chunks = 0

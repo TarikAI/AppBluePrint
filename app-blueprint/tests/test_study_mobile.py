@@ -228,7 +228,8 @@ class AxmlTest(unittest.TestCase):
         bad = {
             "empty": b"", "cut": whole[:-1], "another type": chunk(4, pool() + good + END),
             "no element": document(pool()), "no pool": document(good, END), "not closed": document(pool(), good),
-            "closed twice": document(pool(), good, END, END), "name out of range": document(pool(), element(9), END),
+            "closed twice": document(pool(), good, END, END), "closed before it opens": document(pool(), END, good),
+            "a short element at the end": document(pool(), chunk(0x0102, b"\0" * 8, 16)), "name out of range": document(pool(), element(9), END),
             "a chunk of size 0": document(pool(), struct.pack("<HHI", 0x7777, 0, 0), good, END),
             "a chunk past the end": document(pool(), good, END, struct.pack("<HHI", 0x7777, 8, 99)),
             "a cut chunk header": document(pool(), good, END, b"\0" * 4),
@@ -238,6 +239,14 @@ class AxmlTest(unittest.TestCase):
             "a short element": document(pool(), chunk(0x0102, b"\0" * 8, 16), END),
             "string past the pool": document(pool(offsets=[0, 5000]), element(1), END),
             "string ids past the pool": document(chunk(1, struct.pack("<5I", 9999, 0, 0x100, 28, 0), 28), good, END),
+            "the string after the last": document(pool(offsets=[4, 4], body=b"\0\0\0\0\1\1m\0"), element(2), END),
+            "a string that runs into the next chunk": document(pool(body=b"\x20\x20mani"), good, END),
+            "string ids into the next chunk": document(chunk(1, struct.pack("<6I", 90, 0, 0x100, 32, 0, 0)
+                                                             + b"\1\1m\0", 28), good, END),
+            "styles past the pool": document(chunk(1, struct.pack("<6I", 1, 1, 0x100, 32, 9999, 0) + b"\1\1m\0", 28),
+                                             good, END),
+            "a short pool header": document(chunk(1, struct.pack("<5I", 1, 0, 0x100, 28, 0) + b"\1\1m\0", 24), good,
+                                            END),
             "strings start past the pool": document(chunk(1, struct.pack("<6I", 1, 0, 0x100, 9999, 0, 0), 28), good,
                                                     END),
         }
@@ -245,12 +254,33 @@ class AxmlTest(unittest.TestCase):
             with self.subTest(name), self.assertRaises(ValueError):
                 axml.parse(data)
 
+    def test_layouts_at_the_edge_are_sound(self):
+        for data in (document(pool(), element(), END, chunk(0x7777, b"")), document(pool(), element(width=0), END),
+                     document(pool(offsets=[0], body=b"\x08\x08manifest"), element(), END)):
+            self.assertEqual(axml.read(data), ([(0, "manifest", {})], []))
+
+    def test_a_chunk_before_the_pool_is_passed_over(self):
+        self.assertEqual(axml.parse(document(chunk(0x7777, b"\0" * 40), pool(), element(), END))[0][1], "manifest")
+        got = document(chunk(1, struct.pack("<6I", 1, 0, 0x100, 28 + 4, 0, 0) + b"\1\1m\0", 28), element(), END)
+        self.assertEqual(axml.parse(got)[0][1], "m")
+
     def test_a_damaged_attribute_is_left_out_and_said(self):
         n = axml._NONE
         rows = [(n, 99, 1, 8, 0, 3, 1), (n, 1, 99, 8, 0, 3, 1), (n, 1, 1, 8, 0, 3, 1), (n, 2, 1, 8, 0, 3, 1)]
         got, limitations = axml.read(document(pool(("manifest", "v", "")), element(attrs=rows), END))
         self.assertEqual(got[0][2], {"v": "v"})
         self.assertEqual(limitations, ["3 damaged attributes were left out"])
+
+    def test_names_by_id_keep_their_namespace_and_stay_in_the_map(self):
+        n, strings = axml._NONE, pool(("", "manifest", "urn:x", ""))
+        ids = chunk(0x0180, struct.pack("<I", 0x01010003))
+        rows = [(n, 0, 1, 8, 0, 3, 1), (2, 0, 1, 8, 0, 3, 1), (n, 1, 1, 8, 0, 3, 1)]
+        got, limitations = axml.read(document(strings, ids, element(1, rows), END))
+        self.assertEqual((got[0][2], limitations), ({"android:name": "manifest", "{urn:x}name": "manifest",
+                                                     "manifest": "manifest"}, []))
+        strings = pool(("manifest", ""))
+        got, limitations = axml.read(document(strings, ids, element(0, [(n, 1, 0, 8, 0, 3, 0)]), END))
+        self.assertEqual((got[0][2], len(limitations)), ({}, 1))
 
     def test_undecodable_text_is_said(self):
         got, limitations = axml.read(document(pool(offsets=[0], body=b"\x03\x03a\xffb\0"), element(), END))
@@ -336,6 +366,16 @@ class ProtoTest(unittest.TestCase):
                          [(0, "a", {"@0x01010003": "1", "x": "1", "{urn:y}x": ""}), (1, "b", {}), (2, "c", {}),
                           (1, "d", {})])
 
+    def test_fields_of_another_type_are_passed_over(self):
+        def number(n, value=2):
+            return varint(n << 3) + varint(value)
+        noise = number(1) + number(2) + number(3)
+        attribute = field(4, noise + b"\x28" + varint(0x01010003) + number(7) + field(5, b"\x01") + noise)
+        named = field(4, field(1, b"u") + field(2, b"n") + field(3, b"v") + noise)
+        data = number(1) + field(1, field(3, b"a") + number(3) + number(4) + number(5) + attribute + named)
+        self.assertEqual(aabproto.parse_xml(data), [(0, "a", {"@0x01010003": "", "{u}n": "v"})])
+        self.assertEqual(aabproto.fields(b"\x08" + b"\xff" * 9 + b"\x01"), [(1, 0, (1 << 64) - 1)])
+
     def test_depth_and_caps_are_said(self):
         data = b""
         for _ in range(3000):
@@ -395,7 +435,10 @@ class DexTest(unittest.TestCase):
             b = bytearray(good)
             struct.pack_into(form, b, at, value)
             return bytes(b)
-        bad = {"empty": b"", "magic": b"dey" + bytes(good[3:]), "version": changed(4, 0x41, "<B"),
+        past = bytearray(raw_dex([b"\1a\0"]))
+        struct.pack_into("<I", past, 0x70, len(past))  # the string starts where the dex ends
+        bad = {"empty": b"", "only a magic": b"dex\n035\0", "in the data after it": bytes(past) + b"\1z\0",
+               "magic": b"dey" + bytes(good[3:]), "version": changed(4, 0x41, "<B"),
                "no NUL": changed(7, 1, "<B"), "file size": changed(0x20, len(good) + 1), "tiny": changed(0x20, 8),
                "endian": changed(0x28, 0x78563412), "string ids": changed(0x38, 1 << 30),
                "string ids start": changed(0x3C, 8), "type ids": changed(0x40, 1 << 30),
@@ -403,13 +446,20 @@ class DexTest(unittest.TestCase):
         for name, data in bad.items():
             with self.subTest(name), self.assertRaises(ValueError):
                 dex.strings(data)
-        for name, data in {"type index": changed(0x74, 7), "no end": raw_dex([b"\1a"], [0]),
+        for name, data in {"type index": changed(0x74, 7), "types in the header": changed(0x44, 0x2C), "no end": raw_dex([b"\1a"], [0]),
                            "endless length": raw_dex([b"\x80" * 6 + b"\0"], [0])}.items():
             with self.subTest(name), self.assertRaises(ValueError):
                 dex.types(data)
 
+    def test_a_table_at_the_end_of_the_file(self):
+        b = bytearray(raw_dex([b"\1a\0"]) + struct.pack("<I", 0))
+        struct.pack_into("<I", b, 0x20, len(b))
+        struct.pack_into("<II", b, 0x40, 1, len(b) - 4)
+        self.assertEqual(dex.types(bytes(b)), ["a"])
+
     def test_strings_that_share_bytes(self):
         same = raw_dex([b"\1abc\0"], offsets=[0] * 50)
+        self.assertEqual(list(dex.Reader(same).strings((b"a",), 9)), ["abc"])
         self.assertEqual(dex.strings(same), ["abc"] * 50)
         with self.assertRaises(ValueError):
             dex.strings(raw_dex([b"\1" * 500 + b"\0"], offsets=range(400)))
@@ -539,7 +589,7 @@ class FactsTest(Project):
                     r = by_key(records, "mobile.framework")[key]
                     self.assertEqual((r["source"]["path"], r["source"]["digest"], r["limitations"]),
                                      (name, None, [NAME_ONLY]))
-        files = dict.fromkeys(("lib/libflutter.so", "x/libflutter.so/y", "assets/flutter_assets", "assets/publicx/y",
+        files = dict.fromkeys(("lib/libflutter.so", "x/y/libflutter.so", "x/libflutter.so/y", "assets/flutter_assets", "assets/publicx/y",
                                "other/Mono.dll", "assemblies/a.txt", "libunity.so.txt", "a/assets/www/x"), b"x")
         self.assertNotIn("mobile.framework", facts(self.lane(apk(files=files))[0]))
 
@@ -556,6 +606,14 @@ class FactsTest(Project):
                          (None, [NAME_ONLY], {"binary": 1}))
         records, coverage = self.ios(files={"main.jsbundle": b"\0binary"})
         self.assertIsNone(by_key(records, "mobile.framework")["react-native"]["source"]["digest"])
+
+    def test_a_bundle_over_the_limit_and_a_file_named_payload(self):
+        files = {AXML: A.make_axml(A.SNAGDESK_MANIFEST), BUNDLE: b"x" * 9000}
+        records, coverage = self.lane(stored_zip(files), memberBytes=8000)
+        self.assertEqual((by_key(records, "mobile.framework")["react-native"]["limitations"], coverage["skipped"]),
+                         ([NAME_ONLY], {"too-large": 1}))
+        records, _ = self.lane(stored_zip({"Payload": b"", APP + "Info.plist": plistlib.dumps(A.IPA_INFO)}))
+        self.assertIn("mobile.package", facts(records))
 
     def test_hermes_is_reported_not_decoded(self):
         for records, _ in (self.lane(apk(files={BUNDLE: A.HERMES_BUNDLE})), self.ios(files={
@@ -604,7 +662,7 @@ class FactsTest(Project):
         self.assertEqual(coverage["notes"], [mobile.ARSC])
 
     def test_endpoints_of_a_dex(self):
-        strings = ["https://u:planted@a.test/x?key=planted#planted", "http://b.test:8080/a;sid=planted/b", "/api/x?q=planted",
+        strings = ["https://planted@a.test/x?key=planted#planted", "http://b.test:8080/a;sid=planted/b", "/api/x?q=planted",
                    "/v9/y", "/vx/z", "/apix/z", "ftp://c.test/", "https://%s/x", "see https://d.test/x", "https://",
                    "https://e.test/a sentence", 'https://f.test/"quoted"', "/api/who@mail.example.test/z", "HTTPS://g.test/"]
         records, coverage = self.lane(apk(strings=strings, types=[]))
@@ -639,16 +697,31 @@ class FactsTest(Project):
             self.assertEqual(len(by_key(records, "mobile.sdk")), 5)
             self.assertEqual({r["coverage"] for r in by_key(records, "mobile.sdk").values()}, {"partial"})
             self.assertEqual(len(coverage["notes"]), 1)
+            files = {AXML: A.make_axml(A.SNAGDESK_MANIFEST), DEX: A.make_dex([], types[:5]),
+                     "classes2.dex": A.make_dex([], ["Lcom/facebook/p00/New;", "Lcom/facebook/p01/C0;"])}
+            records, coverage = self.lane(stored_zip(files))
+            got = facts(records)["mobile.sdk"]
+            self.assertEqual((got["com/facebook/p00"], got["com/facebook/p01"], coverage["notes"]),
+                             ({"classes": 2}, {"classes": 1}, []))
+
+    def test_an_sdk_list_that_misses_a_dex_says_so(self):
+        good = A.make_dex([], ["Lio/sentry/A;"])
+        for other, limits in ((good + b"x", {}), (good + b"\0" * 5000, {"memberBytes": 5000}), (b"dex", {})):
+            records, _ = self.lane(stored_zip({AXML: A.make_axml(A.SNAGDESK_MANIFEST), DEX: good, "x.dex": other}),
+                                   **limits)
+            r = by_key(records, "mobile.sdk")["io/sentry"]
+            self.assertEqual((r["data"], r["coverage"], r["limitations"]),
+                             ({"classes": 1}, "partial", [mobile.SDK_PARTIAL]))
 
     def test_endpoints_of_a_bundle(self):
-        text = ('var a="https://u:planted@a.test/x?key=planted";var secretish="planted-neighbour";\n\n'
+        text = ('var a="https://planted@a.test/x?key=planted";var secretish="planted-neighbour";\n\n'
                 'b=`/api/${user.id}/z`;c=`/api/${f("planted")}/y`;d="/v1/x";e="/v1/x";g=\'/v2/q;s=planted\';\n'
-                'h=`https://h.test/${a+"planted"}`;')
+                'h=`https://h.test/${a+"planted"}`;i="/v1/x";j="/v3/${k}";')
         records, coverage = self.lane(apk(files={BUNDLE: text}))
         got = by_key(records, "mobile.endpoint")
         self.assertEqual({k: r["source"]["line"] for k, r in got.items()},
                          {"https://a.test/x": 1, "/api/{id}/z": 3, "/api/{param}/y": 3, "/v1/x": 3, "/v2/q": 3,
-                          "https://h.test/{param}": 4})
+                          "https://h.test/{param}": 4, "/v3/${k}": 4})
         self.assertNotIn("planted", json.dumps(records))
         self.assertTrue(got["/v1/x"]["source"]["excerpt"].startswith('"/v1/x"'))
 
@@ -717,6 +790,16 @@ class FactsTest(Project):
                 self.assertEqual(len(coverage["notes"]), 0 if want else 1)
                 self.assertNotIn("planted", json.dumps([records, coverage]))
 
+    def test_data_elements_out_of_place(self):
+        data = {"android:scheme": "no"}
+        manifest = [(0, "manifest", {"package": "a.b"}), (1, "application", {}), (2, "data", data),
+                    (2, "activity", {"android:name": ".A"}), (3, "intent-filter", {}),
+                    (4, "action", {"android:name": "android.intent.action.VIEW"}), (5, "data", data),
+                    (4, "category", {"android:name": "android.intent.category.BROWSABLE"}),
+                    (4, "data", {"android:scheme": "yes"})]
+        records, _ = self.lane(apk(manifest))
+        self.assertEqual(list(facts(records)["mobile.deeplink"]), ["yes://"])
+
     def test_foreign_attributes_do_not_replace_androids(self):
         manifest = [(0, "manifest", {"package": "a.b"}),
                     (1, "uses-permission", {"android:name": "right", "tools:name": "wrong"}),
@@ -730,8 +813,9 @@ class OutcomeTest(Project):
         good = A.apk_bytes(A.SNAGDESK_MANIFEST, None, None)
         for name, data in {"empty": b"", "no zip": b"hello world", "another zip": stored_zip({"a.txt": b"x"}),
                            "empty zip": A.zip_bytes([])}.items():
-            with self.subTest(name), self.assertRaises(BlueprintError) as e:  # target-unsupported (CLI test below)
+            with self.subTest(name), self.assertRaises(BlueprintError) as e:
                 self.study(self.put("x.apk", data))
+            self.assertEqual(e.exception.error, "target-unsupported")
             self.assertIn("mobile lane does not recognise", str(e.exception))
         study, records = self.study(self.put("cut.apk", good[:-30]))
         self.assertEqual((records, study["coverage"]["skipped"]), ([], {"malformed": 1}))
@@ -790,6 +874,7 @@ class OutcomeTest(Project):
                            "d": A.aab_bytes(A.SNAGDESK_MANIFEST, None, None)}.items():
             self.assertTrue(mobile.detect(self.put(name, data)))
         for name in ("Payload/Info.plist", "Payload/a.app/x/Info.plist", "x/a.app/Info.plist", "Payload/a/Info.plist",
+                     "Payload/a.app/Info.plist/x",
                      "x/AndroidManifest.xml"):
             self.assertFalse(mobile.detect(self.put("z", stored_zip({name: b"x"}))), name)
 
@@ -826,7 +911,7 @@ class OutcomeTest(Project):
             table = len(body)
             return body + b"".join(o.to_bytes(offset_size, "big") for o in at) + struct.pack(
                 ">6xBBQQQ", offset_size, ref_size, count if count is not None else len(at), top, table)
-        budget = safety.Budget()
+        budget = safety.Budget({"timeLimit": 20})
         self.assertEqual(mobile._binary_plist(bplist([b"\xd1\1\2", b"\x51a", b"\x51b"]), budget), {"a": "b"})
         long = b"\x5f\x11\x01\x00" + b"x" * 256
         self.assertEqual(mobile._binary_plist(bplist([long]), budget), "x" * 256)
@@ -834,13 +919,17 @@ class OutcomeTest(Project):
         bad = {"offsets that repeat": bplist([long], offsets=[8] * 40), "past the table": bplist([b"\x5f\x11\xff\xff"]),
                "count": bplist([b"\x08"], count=9), "top": bplist([b"\x08"], top=1), "none": bplist([b"\x08"], count=0),
                "offset size": bplist([b"\x08"], offset_size=9), "ref size": bplist([b"\x08"], ref_size=0),
-               "before the objects": bplist([b"\x08"], offsets=[2]), "in the table": bplist([b"\x08"], offsets=[9]),
+               "past the file": bplist([b"\x08"], offsets=[9999]),
+               "a count without end": bplist([b"\x08"], count=1 << 40), "in the table": bplist([b"\x08"], offsets=[9]),
                "a huge int": bplist([b"\x1f" + b"a" * 9]), "refs past the table": bplist([b"\xa9\0"]),
                "a size past the table": bplist([b"\x5f"])}
         for name, data in bad.items():
             with self.subTest(name), self.assertRaises(ValueError):
                 mobile._binary_plist(data, budget)
         loop = bplist([b"\xd1\1\0", b"\x51a"])  # a dictionary that holds itself
+        domains = {"ok.test": {}, "a b": {}}
+        _, coverage = self.ios({"NSAppTransportSecurity": {"NSExceptionDomains": domains}})
+        self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["url"].format(1)])
         self.assertEqual(self.ios(files={"Info.plist": loop})[1]["skipped"], {})
         chain = [b"\xa1" + (i + 1).to_bytes(4, "big") for i in range(100000)] + [b"\x08"]
         _, coverage = self.ios(files={"Info.plist": bplist(chain, offset_size=4, ref_size=4)})
@@ -854,9 +943,11 @@ class OutcomeTest(Project):
 # ------------------------------------------------------------------------------------------------ secrets and paths
 
 SECRETS = dict(FT.SECRETS)
+if "url-password" in safety.SECRET_PATTERNS:
+    SECRETS["url-password"] = "https://user:" + "planted-url-pw@h.test"
 ONE_LINE = {k: v.replace("\n", " ") for k, v in SECRETS.items()}
 PIECES = [FT.TOKEN, "FIXTURE-NOT-A-KEY", "FIXTURE0000000AB", "FixtureNotARealKey", "fixturesignature0000",
-          "live_FIXTURE", "0000000000-FIXTURE", "p_FIXTURE0"] + SECRETS["jwt"].split(".")
+          "live_FIXTURE", "planted-url-pw", "0000000000-FIXTURE", "p_FIXTURE0"] + SECRETS["jwt"].split(".")
 
 
 class LeakTest(Project):
@@ -865,6 +956,7 @@ class LeakTest(Project):
             self.assertNotIn(piece, text)
 
     def test_the_search_finds_a_leak(self):
+        self.assertEqual(set(SECRETS), set(safety.SECRET_PATTERNS))
         for value in SECRETS.values():
             self.assertTrue(any(p in value for p in PIECES))
             self.assertTrue(safety.scrub(value)[1])
@@ -935,6 +1027,7 @@ class LeakTest(Project):
                     self.assertEqual(sorted(got["mobile.permission"]), ["NSCameraUsageDescription", "ok"])
                     self.assertEqual(sorted(got["mobile.deeplink"]), ["https://ok.test", "ok://"])
                     self.assertEqual(list(got["mobile.endpoint"]), ["ok.test"])
+                    self.assertIn(mobile.LEFT_OUT["secret"].format(8), coverage["notes"])
                     self.assertIn(f"{pattern}@{APP}embedded.mobileprovision", got["secret.embedded"])
                     self.assertEqual(f"{pattern}@{APP}Info.plist" in got["secret.embedded"], info[:1] == b"<")
 
@@ -946,7 +1039,8 @@ class LeakTest(Project):
                     "main.jsbundle": ""})
                 self.assertClean(json.dumps([records, coverage]))
                 self.assertEqual(list(facts(records)["mobile.sdk"]), ["Ok"])
-                self.assertIn(mobile.LEFT_OUT["secret"].format(2), coverage["notes"])
+                left = 1 if "/" in secret else 2  # a "/" ends the framework's name before it is one
+                self.assertIn(mobile.LEFT_OUT["secret"].format(left), coverage["notes"])
         aws = SECRETS["aws-key"]
         records, _ = self.lane(apk(files={f"assets/flutter_assets/{aws}": b"", f"assets/{aws}.jsbundle": 'x="/api/a"'}))
         self.assertClean(json.dumps(records))
@@ -962,6 +1056,8 @@ class LeakTest(Project):
                 if pattern == "private-key":
                     del want["/api/ok"]  # it stands between a BEGIN and an END line
                 self.assertEqual(facts(records).get("mobile.endpoint", {}), want)
+                if pattern != "bearer":  # its space ends the literal: no URL is found there
+                    self.assertRegex(" ".join(coverage["notes"]), r"\b[1-4] names that hold a credential-like string")
                 self.assertIn(f"{pattern}@{BUNDLE}", facts(records)["secret.embedded"])
 
     def test_secrets_are_reported_however_the_member_ends(self):
@@ -1221,7 +1317,7 @@ class LimitsTest(Project):
             "bplist": lambda c: mobile._binary_plist(big, c)}
         for name, read in readers.items():
             ticks[0] = 0
-            read(Clock())
+            self.assertEqual(repr(read(Clock())), repr(read(None)) if name != "bplist" else repr(read(Clock())))
             self.assertGreater(ticks[0], 1, name)
         for data in (apk(els), self.ipa_with(info)):
             path = self.put("c.apk", data)
@@ -1232,6 +1328,23 @@ class LimitsTest(Project):
                 return now[0]
             self.assertIsNone(run_lane(path, clock=clock, timeLimit=10 ** 6)[2])
             self.assertEqual(run_lane(path, clock=clock, timeLimit=9)[2], "time-limit")
+
+    def test_long_loops_stop(self):
+        em = mock.Mock()
+        em.budget.check_time.side_effect = safety.Stop("time-limit")
+        lane = mobile._Lane(mock.Mock(), em)
+        for call in (lambda: mobile._Member(lane, "a", None).emit("mobile.screen", "a", "a"),
+                     lambda: lane.clean([(0, "manifest", {})]), lambda: lane.crowded("a.eyJa"),
+                     lambda: lane.ios(None, ["x"], ""),
+                     lambda: lane.bundle_endpoints('"/api/x"', mobile._Member(lane, "a", None))):
+            with self.assertRaises(safety.Stop):
+                call()
+
+    def test_long_plist_values(self):
+        long = "a" * (mobile.VALUE_MAX + 1)
+        records, coverage = self.ios(dict(A.IPA_INFO, CFBundleVersion=long, UIBackgroundModes=[long, long[1:]]))
+        self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["long"].format(2)])
+        self.assertIsNone(facts(records)["mobile.package"]["com.example.snag"]["build"])
 
     def ipa_with(self, ats):
         return A.ipa_bytes(dict(A.IPA_INFO, NSAppTransportSecurity=ats))
