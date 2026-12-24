@@ -1341,15 +1341,53 @@ def _plain(text):
     return t.lower() if os.name == "nt" else t
 
 
-def folder_forms(folders):
-    """The texts by which names_folder() knows some folders of this machine: each folder as given, absolute, resolved
-    and, on Windows, in its 8.3 short form, all as _plain gives them. A folder two segments or more below its root is
-    known without its drive, so /c/Users/x and file:///C:/Users/x are found too; one of a single segment (/tmp, /proj)
-    is left out, except on Windows, where it counts with its drive. This is the only place that looks at the disk, and
-    only for the folders themselves."""
+_ESCAPED_BREAK = re.compile(r"\\[nrt](?=/|[A-Za-z]:[\\/])")   # an escaped line break or tab before a path, as in "seen\n/srv/x"
+_IN_SEGMENT = re.compile(r"[\w.~+@%$#*)\]}^-]")   # in front of a path, these belong to a folder's name: a/x, [id]/x, ${b}/x
+_BEFORE = re.compile(r"(?:/(?:mnt/|cygdrive/)?[A-Za-z]|/?@fs|file:/localhost|/?\.\.?)\Z", re.I)   # may precede a path
+_UPS = ("/.." * 1024, "/.." * 32)   # long runs of ../ are skipped by the block
+_DRIVE_BEFORE = re.compile(r"(?:([A-Za-z]):|/(?:mnt/|cygdrive/)?([A-Za-z]))\Z")   # C: and /mnt/c, /cygdrive/c, /c
+_WEB_SCHEME = re.compile(r"(?i)(?<![a-z0-9+.-])(?:https?|wss?):\Z")   # what follows is a host, not a folder
+_ON_DRIVE = re.compile(r"(?:([A-Za-z]):|/(?:mnt/|cygdrive/)?([A-Za-z]))(/.*)?")
+_USER_FOLDER = re.compile(r".*?/(?:users|home)/[^/]+" if os.name == "nt" else r".*?/(?:Users|home)/[^/]+")
+
+
+def _path_start(t, p):
+    """True when a path of the text t (as _plain gives it) can begin at p: at its start or after a character that is
+    not part of a folder's name; also after ./ and ../ segments, a drive (/c, /mnt/c, /cygdrive/c; C: ends in such a
+    character), @fs, /@fs or file://localhost that stand at a path start themselves."""
+    while p:
+        for ups in _UPS:
+            while t.endswith(ups, 0, p):
+                p -= len(ups)
+        if p and not _IN_SEGMENT.match(t, p - 1):
+            return t[p - 1] != ":" or not _WEB_SCHEME.search(t, max(0, p - 8), p)
+        m = _BEFORE.search(t, max(0, p - 16), p) if p else None
+        if m is None:
+            return not p
+        p = m.start()
+    return True
+
+
+def _drive_start(t, p, letter):
+    """True when the drive `letter`, in any spelling, ends at p and stands at a path start."""
+    m = _DRIVE_BEFORE.search(t, max(0, p - 12), p)
+    if m is None or (m.group(1) or m.group(2)).lower() != letter:
+        return False
+    at = m.start()
+    return _path_start(t, at - 1 if m.group(1) and at and t[at - 1] == "/" else at)
+
+
+def folder_forms(folders, home=""):
+    """The forms by which names_folder() knows some folders of this machine. Each folder is taken as given, absolute,
+    resolved and, on Windows, in its 8.3 short form. A folder on a drive (C:\\x, /mnt/c/x, /cygdrive/c/x, /c/x) is one
+    folder in all these spellings, on either system. A form is "/a/b", for a folder two segments or more below its
+    root, known without its drive, or "c:/a", for one of a single segment on a drive. Any other folder of a single
+    segment (/tmp, /proj) has no form, except the home folder (/root), which always counts; a root never does. The
+    user folder around a folder (.../Users/<name>, .../home/<name>) counts too. This is the only place that looks at
+    the disk, and only for the folders themselves."""
     forms = set()
-    for folder in folders:
-        folder = str(folder)
+    for folder in (*folders, home):
+        is_home, folder = folder is home, str(folder)
         if not folder or not os.path.isabs(folder):
             continue
         spelled = [folder, os.path.abspath(folder), _short_name(folder)]
@@ -1358,56 +1396,66 @@ def folder_forms(folders):
         except (OSError, ValueError):
             pass
         for form in filter(None, spelled):
-            form = _plain(form).rstrip("/")
+            below = _plain(form).rstrip("/")
             if os.name == "nt":
                 for device in ("/?/unc", "/?/"):  # \\?\UNC\host and \\?\C:, separators collapsed
-                    if form.startswith(device):
-                        form = form[len(device):]
-            drive, below = (form[:2], form[2:]) if os.name == "nt" and form[1:2] == ":" else ("", form)
-            depth = len([p for p in below.split("/") if p])
-            if depth >= 2:
+                    if below.startswith(device):
+                        below = below[len(device):]
+            on = _ON_DRIVE.fullmatch(below)
+            if on:
+                below = on.group(3) or ""
+            depth = below.count("/")
+            if depth >= 2 or (depth and is_home and not on):
                 forms.add(below)
-            elif depth and drive:
-                forms.add(form)
+                user = _USER_FOLDER.match(below)
+                if user:
+                    forms.add(user.group(0))
+            elif depth and on:
+                forms.add((on.group(1) or on.group(2)).lower() + ":" + below)
     return tuple(sorted(f for f in forms if not any(f.startswith(g + "/") for g in forms)))
 
 
 @functools.lru_cache(maxsize=64)
-def _forms_of(folders):
-    return folder_forms(folders)
+def _forms_of(folders, home):
+    return folder_forms(folders, home)
 
 
 def known_folders(root, folders=()):
     """The forms (folder_forms) of this machine's folders that stored text must not name: the project root, each of
-    folders (what a study reads, Target.folders), the user's home and the temp folder. Built once for one set of
+    folders (what a study reads, Target.folders), the temp folder and the user's home. Built once for one set of
     folders."""
     import tempfile
     given = [os.path.abspath(str(f)) if not os.path.isabs(str(f)) else str(f) for f in (root, *folders) if f]
-    return _forms_of((*given, os.path.expanduser("~"), tempfile.gettempdir(), os.environ.get("TEMP") or "",
-                      os.environ.get("TMP") or ""))
+    return _forms_of((*given, tempfile.gettempdir(), os.environ.get("TEMP") or "", os.environ.get("TMP") or ""),
+                     os.path.expanduser("~"))
 
 
 def names_folder(text, forms):
-    """True when text holds one of the forms, up to the end of a segment. It may start anywhere, so nothing written in
-    front of it (file://, @fs, a loader's prefix, a quote) hides it. Linear, and nothing is looked up."""
+    """True when text holds one of the forms from a path start (_path_start) to the end of a segment: a folder's name
+    in front of it makes it a part of another path (frontend/src/app, /api/users/x). Linear, and nothing is looked
+    up."""
+    if "\\" in text:
+        text = _ESCAPED_BREAK.sub(" ", text)
     t = _plain(text)
     if "/" not in t:
         return False
     for form in forms:
-        i = t.find(form)
+        letter, below = ("", form) if form[0] == "/" else (form[0], form[2:])
+        i = t.find(below)
         while i >= 0:
-            if not _GOES_ON.match(t, i + len(form)):
+            if not _GOES_ON.match(t, i + len(below)) and (_drive_start(t, i, letter) if letter else _path_start(t, i)):
                 return True
-            i = t.find(form, i + 1)
+            i = t.find(below, i + 1)
     return False
 
 
 def machine_path(root, text, folders=()):
     """True when text names a place on THIS machine: it holds the project root, one of folders (a lane passes
-    Target.folders), the user's home or the temp folder, in any spelling folder_forms knows. The rule is on the text
+    Target.folders), the user's home or the temp folder, in any spelling folder_forms knows, at the start of a path. The
+    rule is on the text
     alone: whether anything exists there is never asked, so the same bytes give the same evidence. A place outside
     those folders (/etc/hosts, /users/public) is the target's own content and is no machine path. Not undone:
-    percent-encoding and '..'."""
+    percent-encoding and '..'; and a letter directly in front (-I/srv/x) hides a path."""
     return names_folder(str(text), known_folders(root, folders))
 
 

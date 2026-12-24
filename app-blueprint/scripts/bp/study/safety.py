@@ -5,8 +5,8 @@ characters of any target text, and never store a credential-like value (not even
 
 Imports the standard library and nothing of bp (contract 1.2: core only; it needs none of it). Public names:
 LIMITS, SKIP_REASONS, STOP_REASONS, Skip, Stop, Budget, scan_windows, finditer, SafeZip, walk, scrub,
-SECRET_PATTERNS, excerpt, one_line, clean_text, decode_text, read_file, is_link, PARSE_ERRORS, UTF8_NOTE, deeper_note,
-MISSING, ZIP_MAGIC, ZIP_SUFFIXES.
+SECRET_PATTERNS, PEM_HEAD, pattern_spans, Prepared, excerpt, one_line, clean_text, decode_text, read_file, is_link,
+PARSE_ERRORS, UTF8_NOTE, deeper_note, MISSING, ZIP_MAGIC, ZIP_SUFFIXES.
 """
 import bisect
 import io
@@ -228,7 +228,8 @@ _SECRET_RX = {name: re.compile(rx) for name, rx in SECRET_PATTERNS.items()}
 _SECRET_HINT = {"aws-key": "AKIA", "google-api-key": "AIza", "private-key": "-----BEGIN ", "jwt": ".eyJ",
                 "stripe-live": "k_live_", "slack": "xox", "github-token": "gh", "bearer": "bearer",
                 "url-password": "@"}
-_PEM_HEAD = re.compile(r"-----BEGIN (?:[A-Z ]{0,64}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
+PEM_HEAD = re.compile(r"-----BEGIN (?:[A-Z ]{0,64}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
+_PEM_HEAD = PEM_HEAD  # private names of before engine round A go when no lane uses them
 _PEM_END = re.compile(r"-----END (?:[A-Z ]{0,64}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
 _KEY_MARK = re.compile(r"-----(?:BEGIN|END) (?:[A-Z ]{0,64}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
 PLACEHOLDER = "<secret:private-key>"
@@ -244,7 +245,7 @@ def pem_spans(text):
         i = text.find("-----BEGIN ", pos)
         if i < 0:
             return out
-        head = _PEM_HEAD.match(text, i)
+        head = PEM_HEAD.match(text, i)
         if head is None:
             pos = i + 1
             continue
@@ -317,7 +318,8 @@ def _url_spans(text):
             out.append((colon + 1, at))
 
 
-def _spans(name, text):
+def pattern_spans(name, text):
+    """(start, end) of every match of one of SECRET_PATTERNS in text, in order, not overlapping; linear."""
     if name == "url-password":
         return _url_spans(text)
     if name == "private-key":
@@ -325,6 +327,9 @@ def _spans(name, text):
     if name == "jwt":
         return _jwt_spans(text)
     return [(g, g + len(m.group(0))) for g, m in finditer(_SECRET_RX[name], text)]
+
+
+_spans = pattern_spans
 
 
 def scrub(text):
@@ -338,7 +343,7 @@ def scrub(text):
         hint = _SECRET_HINT[name]
         if (hint not in text.lower()) if name == "bearer" else (hint not in text):
             continue
-        spans = _spans(name, text)
+        spans = pattern_spans(name, text)
         if spans:
             parts, pos = [], 0
             for s_, e in spans:
@@ -427,7 +432,7 @@ class Prepared:
                 t = self.text
                 if (hint not in t.lower()) if name == "bearer" else (hint not in t):
                     continue
-                spans += [(s, e, name) for s, e in _spans(name, t)]
+                spans += [(s, e, name) for s, e in pattern_spans(name, t)]
             spans.sort()
             merged = []
             for s, e, name in spans:
@@ -440,7 +445,7 @@ class Prepared:
             self._secret_starts = [s for s, _, _ in merged]
         return self._secrets
 
-    _secret_spans = secret_spans  # the name before engine round A; goes when no lane uses it
+    _secret_spans = secret_spans
 
     def at(self, offset):
         """The excerpt of the line holding offset, from that offset: the secret spans of the whole text are replaced

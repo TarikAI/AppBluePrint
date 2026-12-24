@@ -241,6 +241,10 @@ class Emitter:
             self._texts.pop(next(iter(self._texts)))
         self._texts[path] = safety.Prepared(text)
 
+    def prepared(self, path):
+        """The prepared text (safety.Prepared) registered for path by text(), or None: the last few are kept."""
+        return self._texts.get(path)
+
     def _on_machine(self, text):
         """True when a text to be stored names a folder of this machine: the project root, the studied folder, the home
         or the temp folder (evidence.machine_path, its folders resolved once for a study)."""
@@ -263,7 +267,7 @@ class Emitter:
                 stack.extend(v)
         return False
 
-    def _shown_path(self, path):
+    def shown_path(self, path):
         """The path as stored: a path holding a credential-like string is stored with the match replaced, and a
         second path that scrubs to the same text gets ~2 after its first placeholder (~3, ...), in the order the lane
         emits them (sorted, 6.3): two files never collapse into one, and nothing of the secret is stored."""
@@ -282,6 +286,8 @@ class Emitter:
                 self.note("a path held a credential-like string; it is stored with the match replaced")
         return shown
 
+    _shown_path = shown_path  # as in safety: until the lanes have moved
+
     def emit(self, kind, key, claim, *, path, digest, basis="observed", line=None, offset=None, excerpt=None,
              data=None, limitations=(), coverage="complete", links=(), by=None, col=None, artifact=None):
         """Store one record and return its id, or None when the record rules refuse a value or when its key, claim,
@@ -290,7 +296,7 @@ class Emitter:
         only, 6.3 G3) is stored as source.artifact in place of the target's name: a bare name (_bare_name); anything else is
         refused like any bad value, never cut."""
         ready = False
-        prepared = self._texts.get(path) if excerpt is None else None
+        prepared = self.prepared(path) if excerpt is None else None
         if prepared is not None and (line is not None or col is not None):
             try:
                 excerpt, ready = (prepared.at(col) if col is not None else prepared.line(line)) or None, True
@@ -299,7 +305,7 @@ class Emitter:
         name = self.artifact
         if artifact is not None:
             name = artifact if _bare_name(artifact) else None  # None is refused below
-        src = {"artifact": name, "path": self._shown_path(path), "line": line, "offset": offset,
+        src = {"artifact": name, "path": self.shown_path(path), "line": line, "offset": offset,
                "digest": digest, "excerpt": excerpt}
         try:
             rec = evidence.make_record(self.study, kind, key, claim, basis, src, data, limitations, coverage, links,
@@ -358,7 +364,7 @@ class Emitter:
             out = seen.get(s)
             if out is None:
                 path = s in self._alias or s in listed
-                out = seen[s] = safety.clean_text(self._shown_path(s)) if path else safety.final(safety.clean_text(s))
+                out = seen[s] = safety.clean_text(self.shown_path(s)) if path else safety.final(safety.clean_text(s))
                 if self._on_machine(out):
                     raise _NamesMachine
             return out

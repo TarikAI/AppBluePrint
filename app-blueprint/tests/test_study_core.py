@@ -1568,6 +1568,13 @@ def _r2_patterns():
         cmd._UNC_PATH.pattern: ("search", BS * 2, "a", BS),
         cmd._RUNS.pattern: ("sub", "/.", "/", "a"),
         cmd._GOES_ON.pattern: ("sub", ".", ".", "a"),
+        cmd._IN_SEGMENT.pattern: ("match", "a", "a", "/"),
+        cmd._BEFORE.pattern: ("search", "/mnt/", "/a", "/@fs"),
+        cmd._DRIVE_BEFORE.pattern: ("search", "/cygdrive/", "/a", "c:"),
+        cmd._ON_DRIVE.pattern: ("fullmatch", "/mnt/", "/a", BS),
+        cmd._USER_FOLDER.pattern: ("match", "/users/", "/home", "/x"),
+        cmd._ESCAPED_BREAK.pattern: ("sub", BS + "n", BS + "n", "/"),
+        cmd._WEB_SCHEME.pattern: ("search", "https", "https", ":"),
         engine._OLD_TRACES.pattern: ("fullmatch", "traces.1", "1", ".tmp"),
         safety._URL_START.pattern: ("sub", "a:", BS, "/"),
         safety._URL_AUTHORITY.pattern: ("match", "<secret:", "a", ">"),
@@ -1588,7 +1595,8 @@ class MachinePatternTest(unittest.TestCase):
         root = Path(tempfile.gettempdir()) / "probe" / "proj"
         for prefix, filler, term in (("C:", "a", "!"), ("//", "a", " "), ("/home", "a", "/"), ("/a/", "b/", "c"),
                                      ("/users/", "x/", "y"), ("x:", "a", BS), (BS, BS, "a"), (BS * 2, "a", BS),
-                                     (root.as_posix(), "/", "x"), ("/a/b ", "/a/b ", "/c"), ("/", "./", "x"),
+                                     (root.as_posix(), "/", "x"), ("/a/b ", "/a/b ", "/c"), ("/", "./", "x"), ("x", "../", root.as_posix()),
+                                     ("a" + root.as_posix(), " a" + root.as_posix(), "x"), (BS + "n", BS + "n/", "x"),
                                      (root.as_posix() + "x", "/", "x"), (root.as_posix() + "-", "a", "/")):
             for text in worst_cases(prefix, filler, term):
                 started = time.monotonic()
@@ -2419,6 +2427,20 @@ class MachineGuardTest(TempProject):
         s = self.run_lane(lambda target, em, opts: got.append(em.file("graph.json", good)), replace=True)
         self.assertEqual((got[-1], self.notes(s)), (True, []))
 
+    def test_a_listed_path_never_costs_the_graph(self):
+        """A relative path that repeats a known folder (a backup, src/app inside src/app) is the target's own."""
+        inner = "backup" + re.sub("^[A-Za-z]:", "", self.root.as_posix()) + "/x.js"
+        outside = self.tmp / "o"
+        self.put(inner, "a\n", outside)
+        got = []
+
+        def run(target, em, opts):
+            for rel in target.files():
+                got.append(em.emit("stub.file", rel, f"The folder holds {rel}.", path=rel, digest=None))
+                got.append(em.file("graph.json", {"files": [rel], "imports": {rel: [rel]}}))
+        s = self.run_lane(run, outside)
+        self.assertEqual((got[0] is not None, got[1], self.notes(s)), (True, True, []))
+
     def test_the_note_is_kept_after_many_others_and_one_record_reads_well(self):
         def run(target, em, opts):
             for n in range(engine.NOTES_MAX + 5):
@@ -2596,6 +2618,27 @@ class TracesTest(TempProject):
         with mock.patch.object(engine, "_drop", watch):
             self.study("two", replace=True)
         self.assertEqual(held, [True])
+
+
+class PublicNamesTest(unittest.TestCase):
+    """What a lane may use, and the private names that still work until the lanes have moved."""
+
+    def test_the_emitter(self):
+        em = engine.Emitter("S-a", ".", safety.Budget(), "tool:source@2.0.0")
+        self.assertIsNone(em.prepared("a.js"))
+        em.text("a.js", "one\ntwo")
+        self.assertEqual(em.prepared("a.js").line(2), "two")
+        self.assertIs(em._texts["a.js"], em.prepared("a.js"))
+        path = FT.SECRETS["aws-key"] + "/x.js"
+        self.assertEqual((em.shown_path(path), em._shown_path(path), em.shown_path("a.js")),
+                         ("<secret:aws-key>/x.js",) * 2 + ("a.js",))
+
+    def test_safety(self):
+        text = f"a {FT.SECRETS['aws-key']} {FT.SECRETS['private-key']}"
+        self.assertEqual(safety.pattern_spans("aws-key", text), [(2, 22)])
+        self.assertIs(safety._spans, safety.pattern_spans)
+        self.assertEqual(safety.PEM_HEAD.search(text).start(), 23)
+        self.assertIs(safety._PEM_HEAD, safety.PEM_HEAD)
 
 
 class SecretSpansTest(unittest.TestCase):
