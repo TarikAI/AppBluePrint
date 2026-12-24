@@ -2186,6 +2186,20 @@ class ArtifactTest(TempProject):
             rid = self.emit(em, good)
             self.assertEqual(em.records[rid]["source"]["artifact"], good)
 
+    def test_a_folder_target_is_stored_as_a_dot_and_keeps_its_id(self):
+        """The engine's own "." is the one exception; the id is the one version 1.9.3 of the code gave."""
+        self.put("src/a.js", "a" + chr(10))
+        ids = []
+
+        def run(target, em, opts):
+            fact = dict(path="a.js", digest="sha256:" + "0" * 64)
+            ids.append(em.emit("stub.file", "a", "A file.", **fact))
+            ids.append(em.emit("stub.file", "a", "A file.", artifact=".", **fact))
+        engine.run_study(self.root, "source", self.root / "src", study_id="S-g", own=True, lanes=[lane_of(run)])
+        self.assertEqual(ids, ["ev-5561fce86dfb1b0e", None])
+        rec, = evidence.load(self.root, "S-g")
+        self.assertEqual((rec["id"], rec["source"]["artifact"]), (ids[0], "."))
+
     def test_the_targets_own_name_is_not_held_to_it(self):
         """A folder target is stored as "."; a file may have any name its system allows."""
         for name in (".", "C:x.exe", " "):
