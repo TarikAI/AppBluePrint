@@ -126,7 +126,8 @@ def _parse_at(text):
 def project_id(root):
     """The projectId the tool's own friction uses (`learn.project_ident`), computed without starting git for the
     usual layouts: the repository's `config` file is read directly. Anything unusual (an include, an escape, a
-    second remote section) falls back to `learn.project_ident`, which asks git. None when `root` holds no plan."""
+    quoted value) falls back to `learn.project_ident`, which asks git (two processes when there is a remote). None
+    when `root` holds no plan."""
     if not (root / ".blueprint" / "blueprint.json").exists():
         return None
     ident = _fast_identity(root)
@@ -371,8 +372,12 @@ def _stamp(store, key, now):
             return "skip"
     keep = {}
     for k, v in stamps.items():
+        if k == key:
+            continue
         t = _parse_at(v)
-        if t is not None and -SKEW_SECONDS <= now - t < WINDOW_SECONDS and k != key:
+        if t is None or now - t < -SKEW_SECONDS:  # another code's hand edit: it must stay blocked, for an hour
+            keep[k] = _iso(now)
+        elif now - t < WINDOW_SECONDS:
             keep[k] = v
     if len(keep) >= MAX_STAMP_ENTRIES:  # keep the newest
         keep = dict(sorted(keep.items(), key=lambda kv: kv[1])[-(MAX_STAMP_ENTRIES - 1):])
