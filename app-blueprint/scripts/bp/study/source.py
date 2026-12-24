@@ -457,6 +457,8 @@ def _masked(text):
     for name in safety.SECRET_PATTERNS:
         parts, last, letter = [], 0, None
         for start, end in safety._spans(name, text):
+            if set(text[start:end]) <= {mark for mark, _ in marks}:
+                continue            # a key used as a password keeps its own name
             letter = letter or next(letters, chr(0x4E00))
             end = safety._PEM_HEAD.match(text, start).end() if name == "private-key" else end
             parts += [text[last:start], "\n".join(letter * len(x) for x in text[start:end].split("\n"))]
@@ -963,7 +965,9 @@ def sql_tables(src):
 # ------------------------------------------------------------------------------------------------ the lane
 
 def _ignore_filter(root):
-    """kept(path) by the plan's ignore rules, as status.repo_files keeps a path (6.4)."""
+    """kept(path) by the plan's ignore rules, as status.repo_files keeps a path (6.4); and the folder names no path
+    below which is ever kept, so a listing need not enter them (node_modules): rules that are one plain name, unless a
+    planned path or a pattern names such a folder."""
     plan = plan_module.load_plan(root)
     rules = plan_module.DEFAULT_IGNORE + list(plan.get("ignore", []))
     planned = {core.norm(f.get("path", "")) for f in plan["files"]}
@@ -979,13 +983,10 @@ def _ignore_filter(root):
         folders = [folder_rule_segments(g) for g in hits]
         return any(rx.match(path) and all(f is not None and all(x in segments for x in f) for f in folders)
                    for rx, segments in patterns)
-    return kept
-
-
-def _whole_path(text):
-    """True when the whole text is an absolute path that exists here. evidence.machine_path reads a sentence, so it
-    takes a path only up to a space; its rules about what may be looked up (never another host) hold here too."""
-    return evidence._local_token(text) and os.path.lexists(text)
+    names = {n for n in (g.strip().replace("\\", "/").removesuffix("/") for g in rules)
+             if n and not any(c in n for c in "/*?[")}
+    named = {x for p in planned for x in p.split("/")}.union(*(segments for _, segments in patterns))
+    return kept, frozenset(names - named - {".blueprint"} - VCS)
 
 
 class _Study:
@@ -994,8 +995,9 @@ class _Study:
     def __init__(self, target, em, opts):
         self.target, self.em = target, em
         self.root = opts["projectRoot"]
-        self.kept = _ignore_filter(self.root) if opts.get("isProjectRoot") else None
+        self.kept, self.prune = _ignore_filter(self.root) if opts.get("isProjectRoot") else (None, frozenset())
         self.files, self.known = [], set()
+        self.hidden = set()                 # files whose own path names a folder of this machine: known, never read
         self.languages = {}
         self.listed = False
         self.pending = 0                    # files that should be read and were not looked at yet
@@ -1011,8 +1013,7 @@ class _Study:
         self.secret_specs = 0               # import specifiers left out because they touch a secret
         self.left_out = {}                  # what -> how many texts named a path on this machine
         self._local = {}
-        # the studied folder itself, which evidence.machine_path does not know when it lies outside the project
-        self.here = [str(target.path)] if evidence._deep_enough(target.path) else []
+        self.forms = evidence.known_folders(self.root, target.folders)  # evidence.machine_path, built once
 
     # ---- listing
 
@@ -1023,7 +1024,7 @@ class _Study:
             names = core.git_ls_files(self.root)
             if names == []:
                 em.note(GIT_EMPTY)
-        for rel in names or target.files():
+        for rel in names or target.files(prune=self.prune):
             em.budget.check_time()
             if set(rel.split("/")) & VCS:       # target.files leaves them out already, git may list them (6.1)
                 em.note(safety.VCS_NOTE)
@@ -1047,8 +1048,13 @@ class _Study:
                 count = self.languages.setdefault(language, [0, 0])
                 count[0] += 1
                 count[1] += size
-            self.files.append(rel)
             self.known.add(rel)
+            if self.on_machine(rel):    # backup/home/<login>/x.js: one such text costs the whole graph (6.3)
+                self.hidden.add(rel)
+                self.left_out["files"] = self.left_out.get("files", 0) + 1
+                em.skip(rel, "unsafe-path")
+            else:
+                self.files.append(rel)
             if rel.endswith(".go") and not rel.endswith("_test.go"):
                 self.go_files.setdefault(_folder(rel), []).append(rel)
         self.listed = True
@@ -1077,15 +1083,22 @@ class _Study:
 
     # ---- what files share
 
+    def on_machine(self, text):
+        """evidence.machine_path for a text as it stands and as it would be stored: a placeholder can end a segment
+        that went on (/home/<login><a key>)."""
+        if evidence.names_folder(text, self.forms):
+            return True
+        stored = safety.final(text)
+        return stored != text and evidence.names_folder(stored, self.forms)
+
     def local(self, text, what):
-        """True for a text that names a place on this machine (evidence.machine_path, the studied folder, or a whole
-        path that exists here): it is not stored, and counted under what."""
+        """True for a text that names a folder of this machine: it is not stored, and counted under what. The emitter
+        and Emitter.file refuse such a text too, but with the whole record, or the whole graph."""
         if "/" not in text and "\\" not in text:
             return False
         if text not in self._local:
-            self.em.budget.check_time()     # the check asks the file system: about half a millisecond each
-            self._local[text] = evidence.machine_path(self.root, text) or _whole_path(text) \
-                or evidence._known_folder_hit(text, self.here)
+            self.em.budget.check_time()
+            self._local[text] = self.on_machine(text)
         if self._local[text]:
             self.left_out[what] = self.left_out.get(what, 0) + 1
         return self._local[text]
@@ -1158,9 +1171,12 @@ class _Study:
                     limitations=["not every file of the folder was read"] if self.pending else ())
         for what in sorted(self.left_out):
             em.note(f"{self.left_out[what]} {what} name a path on this machine and were left out", force=True)
+        if self.target.pruned:
+            em.note(f"{self.target.pruned} folders that the plan's ignore rules drop (node_modules and the like) were "
+                    "not listed", force=True)
         if self.secret_specs:
-            em.note(f"{self.secret_specs} import specifiers hold a credential-like string or a part of one and were left "
-                    "out", force=True)
+            em.note(f"{self.secret_specs} import specifiers hold a credential-like string or a part of one and were "
+                    "left out", force=True)
         if self.entries:
             em.note(f"{len(self.entries)} entry file(s) named by a package.json were not read or are not in the folder",
                     force=True)
@@ -1221,8 +1237,8 @@ class _File:
     def in_secret(self, start, end):
         """True when text[start:end] touches a secret of the whole text."""
         prepared = self.em._texts[self.rel]
-        spans = prepared._secret_spans()
-        k = bisect_left(prepared._secret_starts, end) - 1
+        spans = prepared.secret_spans()
+        k = bisect_left(spans, (end,)) - 1
         return k >= 0 and spans[k][1] > start
 
     def excerpt(self, col):
@@ -1235,8 +1251,8 @@ class _File:
         end = len(self.text) if end < 0 else end
         if end - col < safety.LIMITS["excerpt"] or excerpt == safety.PLACEHOLDER:
             return excerpt, excerpt
-        parts, pos, room, spans = [], col, 1024, prepared._secret_spans()
-        k = max(0, bisect_right(prepared._secret_starts, col) - 1)
+        parts, pos, room, spans = [], col, 1024, prepared.secret_spans()
+        k = max(0, bisect_left(spans, (col + 1,)) - 1)
         while pos < end and room > 0:
             while k < len(spans) and spans[k][1] <= pos:
                 k += 1
@@ -1384,7 +1400,7 @@ class _File:
         for _, spec, start, end in found:
             if spec not in done:
                 done[spec] = study.resolve(rel, spec)
-                resolved.update(done[spec])
+                resolved.update(set(done[spec]) - study.hidden)
                 study.em.budget.check_time()
             if done[spec] or spec in judged:
                 continue

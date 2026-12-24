@@ -630,7 +630,7 @@ class LimitsTest(Base):
             seen.append(path)
             return False
         with mock.patch.object(source.core, "git_ls_files", lambda root: [f"n/{i}.js" for i in range(500)]), \
-                mock.patch.object(source, "_ignore_filter", lambda root: kept):
+                mock.patch.object(source, "_ignore_filter", lambda root: (kept, frozenset())):
             self.lane(target=self.root, clock=Clock(50))
         self.assertEqual(self.cov["stoppedBy"], "time-limit")
         self.assertLess(len(seen), 50)
@@ -820,6 +820,30 @@ class ProjectRootTest(Base):
             self.lane(target=self.root)
         self.assertEqual(self.cov["stoppedBy"], "file-limit")
 
+    def test_ignored_folders_do_not_use_up_the_limit(self):
+        for i in range(30):
+            self.put(f"node_modules/p{i}/i.js", "")
+            self.put(f"pkg/a/dist/{i}.js", "")
+        self.put("src/app.js", "app.get('/x', h)")
+        self.put("dist/kept.js", "")
+        plan_file = self.root / ".blueprint/blueprint.json"
+        for files, want in (([], ["src/app.js"]), ([{"path": "dist/kept.js"}], ["dist/kept.js", "src/app.js"])):
+            plan_file.write_text(json.dumps({"version": 2, "app": {"name": "T"}, "files": files}), encoding="utf-8")
+            with mock.patch.object(source.core, "git_ls_files", lambda root: None), mock.patch.dict(safety.LIMITS, files=35):
+                self.lane(target=self.root)
+            self.assertEqual((self.graph["files"], self.cov["stoppedBy"]), (want, None))
+            self.note(f"{1 if files else 3} folders that the plan's ignore rules drop (node_modules and the like) were not listed")
+
+    def test_which_folder_names_are_never_entered(self):
+        (self.root / ".blueprint/blueprint.json").write_text(json.dumps({
+            "version": 2, "app": {"name": "T"}, "ignore": ["old/", "gone", "/top/", "a/b/", "x*/", "*.log", "ours/"],
+            "files": [{"path": "build/x.js"}], "patterns": [{"glob": "lib/ours/*.js"}]}), encoding="utf-8")
+        kept, prune = source._ignore_filter(self.root)
+        self.assertTrue({"old", "gone", "node_modules", "dist"} <= prune)
+        self.assertFalse({"build", "ours", "top", "a", "b", "a/b", "x*", "*.log", ".claude", ".git", ".blueprint", ""} & prune)
+        for name in prune:
+            self.assertFalse(kept(f"{name}/x.js") or kept(f"a1/{name}/lib/ours/x.js"), name)
+
     def test_the_graph_is_sorted_whatever_git_says(self):
         for name in ("b.js", "a.js", "a/b.js"):
             self.put(name, "")
@@ -885,13 +909,6 @@ class LeakTest(Base):
         self.assertFalse([m for m in machine if m in stored])
         self.assertTrue([m for m in machine if m in json.dumps({"x": here})])  # positive control
 
-    @unittest.skipIf(os.name == "nt", "an absolute path without a drive is a POSIX thing")
-    def test_a_path_with_a_space_is_a_path(self):
-        other = self.put("b.js", "", self.tmp / "an other").as_posix()
-        self.lane({"a.js": f"import '{other}'; import '{other}.no'"})
-        self.assertEqual(self.graph["unresolved"], {"a.js": [other + ".no"]})  # nothing there: some other machine's path
-        self.fails("usage", self.trace, other)
-
     def test_nothing_of_the_machine_or_a_secret_is_stored(self):
         for name in ("a repo", "ünï code"):
             repo = self.tmp / name
@@ -927,9 +944,11 @@ class LeakTest(Base):
     LOGIN = "fixturelogin"
 
     def person(self, tail):
-        """A path in this user's home folder (the login name is a made-up one)."""
-        self.addCleanup(mock.patch.stopall)
-        mock.patch.object(evidence, "_login_name", lambda: self.LOGIN).start()
+        """A path in this user's home folder (a made-up one, which is not on the disk)."""
+        home = os.path.abspath("/".join(("", "home", self.LOGIN)))
+        env = mock.patch.dict(os.environ, HOME=home, USERPROFILE=home)
+        env.start()
+        self.addCleanup(env.stop)
         return "/".join(("", "home", self.LOGIN, tail))
 
     def stored(self):
@@ -973,8 +992,8 @@ class LeakTest(Base):
         self.note("4 route paths name a path on this machine and were left out")
 
     def test_a_table_name_is_checked_before_it_is_lower_cased(self):
-        with mock.patch.object(evidence, "machine_path", lambda root, text: "/Home/Some" in text), \
-                mock.patch.object(source, "_whole_path", lambda text: False, create=True):
+        with mock.patch.object(evidence, "known_folders", lambda root, folders=(): ("/Home/Some",)), \
+                mock.patch.object(evidence, "names_folder", lambda text, forms: forms[0] in text):
             self.lane({"s.prisma": 'model A {\n  @@map("/Home/Some/x")\n}\nmodel B {\n}'})
         self.assertEqual(self.keys("source.table"), ["b"])
 
@@ -983,7 +1002,7 @@ class LeakTest(Base):
         secrets = dict(FT.SECRETS, **{"private-key": FT.SECRETS["private-key"].split("\n")[0] + body})
         secrets = list(secrets.items()) + [("google-api-key", "AIza" + "Sy-FixtureNot_ARealKey-abcdefghijklm"[:35]),
                                            ("google-api-key", "AIza" + "FixtureNotARealKeyOnlyLettersAbcdefgh"[:35])]
-        self.assertEqual({n for n, _ in secrets}, set(safety.SECRET_PATTERNS))
+        self.assertEqual({n for n, _ in secrets}, set(safety.SECRET_PATTERNS) - {"url-password"})  # the next test
         for name, secret in secrets:
             sole = body if name == "private-key" else FT.TOKEN if name == "bearer" else secret
             pieces = [sole[i:i + 10].lower() for i in range(0, len(sole) - 9)]
@@ -1015,6 +1034,89 @@ class LeakTest(Base):
             self.assertIn(f"GET /{shown}", self.keys("source.route", "c.js"))
             self.assertIn("ANY /d", self.keys("source.route", "d.py"))
 
+    def test_the_password_of_a_url_in_a_name(self):
+        word = "Fixture-Pass" + "Word"
+        url = "post" + "gres://bob:" + word + "@" + "h.test"
+        self.lane({"a.prisma": f'model A {{\n  @@map("{url}")\n}}', "a.js": f"app.get('/go/{url}/x', h); import '{url}/m.js'; import 'a'",
+                   "b.prisma": 'model A {\n  @@map("%s")\n}' % url.replace(word, FT.SECRETS["aws-key"])})
+        self.assertNotIn(word.lower(), self.stored().lower())
+        shown = url.replace(word, "<secret:url-password>")
+        self.assertEqual(self.keys("source.table", "a.prisma"), [shown])
+        self.assertEqual(self.keys("source.table", "b.prisma"), [url.replace(word, "<secret:aws-key>")])
+        self.assertEqual(self.keys("source.route"), ["GET /go/" + shown.replace("//", "/") + "/x"])
+        self.assertEqual(self.graph["unresolved"], {"a.js": ["a"]})
+
+    def test_a_path_that_is_nowhere_on_the_disk_is_left_out_all_the_same(self):
+        shallow = os.path.abspath("/t")  # else the temp folder these tests run in would cover the project root
+        temp = mock.patch.dict(os.environ, TEMP=shallow, TMP=shallow)
+        temp.start()
+        self.addCleanup(temp.stop)
+        temp = mock.patch.object(tempfile, "gettempdir", lambda: shallow)
+        temp.start()
+        self.addCleanup(temp.stop)
+        for base in (self.person("gone")[:-5], self.root.as_posix(), str(self.root)):
+            path = base.replace("\\", "/") + "/no-such/x"
+            self.assertFalse(os.path.exists(path))
+            self.lane({"a.js": f"import '{path}.js'; import 'file://{path}.js'; import 'raw!{path}?raw'; import 'ok'\n"
+                               f"app.get('/r{path if path[0] == '/' else '/' + path}', h)\napp.get('/ok', h) // {base}",
+                       "s.prisma": f'model A {{\n  @@map("{path}")\n}}\nmodel B {{\n}}'})
+            self.assertEqual((self.graph["unresolved"], self.graph["routes"]), ({"a.js": ["ok"]}, {"a.js": ["GET /ok"]}))
+            self.assertEqual(self.keys("source.table"), ["b"])
+            self.assertIsNone(self.one("source.route", "GET /ok")["source"]["excerpt"])
+            for n, what in ((3, "import specifiers"), (1, "route paths"), (1, "table names"), (1, "excerpts of lines that")):
+                self.note(f"{n} {what} name a path on this machine and were left out")
+            self.assertFalse([n for n in self.cov["notes"] if "not stored" in n])  # the engine's guard had nothing to do
+
+    def test_a_placeholder_that_ends_a_folder_name(self):
+        path = self.person("")[:-1] + FT.SECRETS["aws-key"]
+        self.lane({"a.js": f"import '{path}/x'; import 'ok'; app.get('{path}', h)", f"backup{path}/b.js": ""})
+        self.assertEqual(self.graph, {"files": ["a.js"], "imports": {}, "routes": {}, "tests": [], "unresolved": {"a.js": ["ok"]}})
+
+    def test_a_file_whose_own_path_names_a_folder_of_this_machine(self):
+        self.person("")
+        inside = f"backup/home/{self.LOGIN}"
+        self.lane({f"{inside}/x.js": "app.get('/x', h)", f"{inside}/package.json": '{"dependencies": {"react": 1}}',
+                   "backup/home/a.js": f"import './{self.LOGIN}/x'; import './b'; import 'c'", "backup/home/b.js": "", f"home/{self.LOGIN}2/y.js": ""})
+        self.assertEqual(self.graph["files"], ["backup/home/a.js", "backup/home/b.js", f"home/{self.LOGIN}2/y.js"])
+        self.assertEqual(self.graph["imports"], {"backup/home/a.js": ["backup/home/b.js"]})
+        self.assertEqual(self.graph["unresolved"], {"backup/home/a.js": ["c"]})
+        self.assertEqual((self.graph["routes"], self.keys("source.framework")), ({}, []))
+        self.note("2 files name a path on this machine and were left out")
+        self.assertEqual((self.cov["filesSkipped"], self.cov["skipped"]), (2, {"unsafe-path": 2}))
+        self.assertEqual(self.one("source.language", "JavaScript")["data"]["files"], 4)
+
+    def test_what_is_on_the_disk_changes_nothing(self):
+        """Only the project and the studied folder count as known here, so a path in the temp folder can come and go."""
+        there = self.tmp / "else where" / "x.js"
+        files = {"a.js": f"import '{there.as_posix()}'; import '/etc/hosts'\napp.get('/etc/hosts', h)\napp.get('/users/public', h)\n"
+                         f"app.get('/dev/null', h) // {there.as_posix()}\napp.get('/usr/bin/env', h)"}
+        with mock.patch.object(evidence, "known_folders", lambda root, folders=(): evidence.folder_forms([root, *folders])):
+            stored = []
+            for _ in range(2):
+                self.lane(files)
+                stored.append([(evidence.study_dir(self.root, SID) / n).read_bytes() for n in ("evidence.jsonl", "graph.json")])
+                there.parent.mkdir(exist_ok=True)
+                there.write_text("")
+        self.assertEqual(stored[0], stored[1])
+        self.assertEqual(self.graph["unresolved"], {"a.js": sorted([there.as_posix(), "/etc/hosts"])})
+        self.assertEqual(self.graph["routes"], {"a.js": ["GET /dev/null", "GET /etc/hosts", "GET /users/public", "GET /usr/bin/env"]})
+        self.assertTrue(all(r["source"]["excerpt"] for r in self.recs if r["kind"] == "source.route"))
+        for seed in ("GET /users/public", "/etc/hosts"):
+            self.assertEqual([f["path"] for f in self.trace(seed)["files"]], ["a.js"])
+
+    def test_nothing_here_asks_the_disk_about_a_text(self):
+        for path in OWN_SOURCES:
+            self.assertIsNone(re.search(r"exists\(|\.stat\(|_local_token", path.read_text("utf-8")), path.name)
+
+    def test_a_folder_typed_through_a_link_is_known_both_ways(self):
+        real, link = self.tmp / "real", self.tmp / "link"
+        real.mkdir()
+        if not FA._link(link, real, True):
+            self.skipTest("no link can be made here")
+        with mock.patch.object(evidence, "known_folders", lambda root, folders=(): evidence.folder_forms(folders)):
+            self.lane({"a.js": "".join(f"import '{x.as_posix()}/app/y';" for x in (real, link)) + "import 'ok'"}, target=link / "app")
+        self.assertEqual(self.graph["unresolved"], {"a.js": ["ok"]})
+
     def test_a_specifier_that_touches_a_secret_is_left_out(self):
         for secret in ("AIza" + "Sy-FixtureNot_ARealKey-abcdefghijklm"[:35], FT.SECRETS["slack"], FT.SECRETS["aws-key"]):
             self.lane({"a.py": f"import {secret}\nimport os, {secret}\nfrom {secret} import x\nimport json", "b.js": f"import './{secret}'; import 'react'",
@@ -1028,7 +1130,7 @@ class LeakTest(Base):
 
     def test_a_path_with_backslashes_only(self):
         self.person("")
-        path = "\\".join(("", "Users", self.LOGIN, "work", "a.txt"))
+        path = "\\".join(("", "home", self.LOGIN, "work", "a.txt"))
         self.lane({"a.py": f"os.environ['A']  # {path}", "s.prisma": f'model A {{\n  @@map("{path}")\n}}\nmodel B {{\n}}'})
         self.assertIsNone(self.one("source.env", "A")["source"]["excerpt"])
         self.assertEqual(self.keys("source.table"), ["b"])
@@ -1037,10 +1139,10 @@ class LeakTest(Base):
     def test_a_studied_folder_at_the_top_of_the_disk_is_no_prefix(self):
         top = Path(os.path.abspath("/fixture-top"))  # every route below /fixture-top would be lost
         for folder, want in ((top, False), (top / "deep" / "er", True)):
-            study = source._Study(types.SimpleNamespace(path=folder), engine.Emitter(SID, ".", safety.Budget(), "tool:source@0"),
+            study = source._Study(types.SimpleNamespace(path=folder, folders=(str(folder),)), engine.Emitter(SID, ".", safety.Budget(), "tool:source@0"),
                                   {"projectRoot": self.root})
-            with mock.patch.object(evidence, "machine_path", lambda *a, **kw: False):
-                self.assertIs(bool(study.local(folder.as_posix() + "/x.js", "x")), want)
+            route = folder.as_posix().removeprefix(folder.drive) + "/x.js"
+            self.assertIs(study.local(route, "x"), want)
 
     def test_the_letters_a_secret_is_masked_with_are_not_in_the_text(self):
         key = FT.SECRETS["aws-key"]
@@ -1374,17 +1476,15 @@ class TraceTest(Base):
         self.assertNotIn(False, [h for _, h in held])
 
     def test_a_trace_that_cannot_be_put_in_place_leaves_the_old_one(self):
-        self.lane({"a.js": "import './b'", "b.js": ""})
-        self.trace("a.js")
+        self.chain()
+        self.trace("c0.js", 1)
         folder = evidence.study_dir(self.root, SID) / "traces"
         file, = folder.iterdir()
         old = file.read_bytes()
-        self.lane({"a.js": "import './b'; import './c'", "c.js": ""})
         with mock.patch.object(core, "_retry_windows", side_effect=PermissionError(13, "Permission denied")):
-            self.fails("write-failed", self.trace, "a.js")
-        if folder.exists():
-            self.assertIn([p.read_bytes() for p in folder.iterdir()], ([old], []))
-        self.trace("a.js")
+            self.fails("write-failed", self.trace, "c0.js", 2)
+        self.assertEqual([p.read_bytes() for p in folder.iterdir()], [old])
+        self.trace("c0.js", 2)
         self.assertNotEqual(file.read_bytes(), old)  # positive control
 
     def test_error_identifiers(self):
