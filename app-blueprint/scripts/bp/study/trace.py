@@ -77,6 +77,7 @@ def trace(root, seed, sid, depth=3):
 
     files = _walk(graph, seeds, depth, limits)
     inside = {f["path"] for f in files if f["role"] != "test"}
+    cut = bool(limits)  # an import that names a package is no gap in the trace; what stands so far is
     missing = sum(graph.unresolved.get(p, 0) for p in inside)
     if missing:
         limits.append(f"{missing} imports of these files name no file of the target (packages, standard libraries or "
@@ -84,7 +85,7 @@ def trace(root, seed, sid, depth=3):
     shown = safety.final(seed)
     result = {"seed": shown, "files": files, "env": _touched(records, "source.env", inside),
               "tables": _touched(records, "source.table", inside), "limitations": limits}
-    new = _records(sid, shown, files, records, route_keys, limits)
+    new = _records(sid, shown, files, records, route_keys, limits, cut)
     rel = f"traces/{_file_name(shown)}"
     _write(root, sid, graph, rel, result, new)
     return result, _lines(sid, result, f".blueprint/studies/{sid}/{rel}")
@@ -305,7 +306,7 @@ def _touched(records, kind, paths):
                    if r["kind"] == kind and _path_of(r) in paths})
 
 
-def _records(sid, seed, files, records, route_keys, limits):
+def _records(sid, seed, files, records, route_keys, limits, cut):
     """The trace.file records, at most what the caps of 6.2 leave."""
     digests = _digests(records)
     seeds = {f["path"] for f in files if f["role"] == "seed"}
@@ -326,7 +327,7 @@ def _records(sid, seed, files, records, route_keys, limits):
             {"artifact": ".", "path": path, "line": None, "offset": None, "digest": digest, "excerpt": None},
             {"role": role, "depth": f["depth"]},
             [] if digest else ["no record of the study holds the digest of this file, so its freshness is unknown"],
-            "partial" if limits else "complete", links, by=f"tool:trace@{TOOL_VERSION}"))
+            "partial" if cut else "complete", links, by=f"tool:trace@{TOOL_VERSION}"))
     return out
 
 
