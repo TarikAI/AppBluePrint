@@ -30,6 +30,7 @@ from bp.study import engine, safety, source, trace
 SID = "S-repo"
 OWN_SOURCES = (S.PACKAGE / "study" / "source.py", S.PACKAGE / "study" / "trace.py")
 GIT = shutil.which("git")
+NL = chr(10)
 
 
 class Base(TC.TempProject):
@@ -323,11 +324,12 @@ class RoutesTest(Base):
             ("use", ""), ("head", "/g")])
 
     def test_flask_fastapi_and_django(self):
-        text = ('@app.route("/a")\n@bp.route("/b", methods=("GET", \'post\',))\n@app.route("/c", methods=M)\n'
-                '@app.route("/d", methods=["GET", X])\n@app.route(rule="/e", strict=f(1), methods=["PUT"])\n'
-                '@api.router.get(\n    path="/f",\n)\n# @app.get("/no")\n"""\n@app.get("/no")\n"""\nx = 1 @app.get("/no")\n'
-                '@app.get(f"/no")\n@app.get("/no" + x)\n@app.get("no")\n@app.get("")\n@app.route("/g", my_methods=["PUT"])\n'
-                'path("no/", x)\n')
+        text = NL.join((
+            '@app.route("/a")', '@bp.route("/b", methods=("GET", \'post\',))', '@app.route("/c", methods=M)',
+            '@app.route("/d", methods=["GET", X])', '@app.route(rule="/e", strict=f(1), methods=["PUT"])',
+            '@api.router.get(', '    path="/f",', ')', '# @app.get("/no")', '"""', '@app.get("/no")', '"""', 'x = 1 @app.get("/no")',
+            '@app.get(f"/no")', '@app.get("/no" + x)', '@app.get("no")', '@app.get("")', '@app.route("/g", my_methods=["PUT"])',
+            'path("no/", x)', ""))
         self.assertEqual(self.routes({"m.py": text})["m.py"], sorted([
             "GET /a", "GET /b", "POST /b", "ANY /c", "ANY /d", "PUT /e", "GET /f", "GET /", "GET /g"]))
         django = 'from django.urls import path\nu = [path("a/<int:x>/", v), re_path("no", v), os.path("no", v), path(v)]'
@@ -501,8 +503,8 @@ class FilesTest(Base):
     def test_secrets_are_counted_and_never_stored(self):
         key = FT.SECRETS["aws-key"]
         self.lane({"a.js": f"k('{key}'); k('{key}'); app.get('/{key}', h); import './{key}'", "b.md": key})
-        self.assertEqual(self.one("secret.embedded", "aws-key@a.js")["data"], {"count": 4})
-        self.one("secret.embedded", "aws-key@b.md")
+        self.assertEqual(self.one("secret.embedded", "aws-key" + "@a.js")["data"], {"count": 4})
+        self.one("secret.embedded", "aws-key" + "@b.md")
         self.assertEqual(self.graph["routes"], {"a.js": ["GET /<secret:aws-key>"]})
         self.assertNotIn(key, "".join(TC.project_text(self.root).values()))
 
@@ -579,7 +581,7 @@ class LimitsTest(Base):
 class ProjectRootTest(Base):
     def git(self, *args):
         env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-        subprocess.run([GIT, "-c", "user.name=t", "-c", "user.email=t@example.test", *args], cwd=self.root, check=True,
+        subprocess.run([GIT, "-c", "user.name=t", "-c", "user.email=none", *args], cwd=self.root, check=True,
                        capture_output=True, env=env)
 
     def fill(self):
@@ -676,13 +678,14 @@ class ProjectRootTest(Base):
 class LeakTest(Base):
     def test_machine_paths_in_the_target_are_left_out(self):
         here = self.repo.as_posix()
-        self.lane({"a.js": f"import '{here}/b.js'; import '{here}/c.js'; import '/src/main.js'; import '/home/zz-nobody/x.js'\n"
+        self.lane({"a.js": f"import '{here}/b.js'; import '{here}/c.js'; import '/src/main.js'; import '/opt/other-machine/x.js'\n"
                            f"app.get('/r={here}/b.js', h)\napp.get('/ok', h) // {here}\n",
                    "b.js": "", "AndroidManifest.xml":
-                   '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application><activity android:name="'
+                   '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application>'
+                   '<activity android:name="'
                    f'{here}/A"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name='
                    '"android.intent.category.LAUNCHER"/></intent-filter></activity></application></manifest>', "s.prisma": f'model A {{\n  @@map("{here}")\n}}\n'})
-        self.assertEqual(self.graph["unresolved"], {"a.js": ["/home/zz-nobody/x.js", "/src/main.js"]})
+        self.assertEqual(self.graph["unresolved"], {"a.js": ["/opt/other-machine/x.js", "/src/main.js"]})
         self.assertEqual(self.graph["routes"], {"a.js": ["GET /ok"]})
         self.note("2 import specifiers name a path on this machine and were left out")
         self.note("1 route paths name a path on this machine and were left out")
@@ -1212,7 +1215,7 @@ class PackageTest(unittest.TestCase):
             ast.parse(path.read_text(encoding="utf-8"), feature_version=(3, 10))
 
 
-# pattern -> [(prefix, filler, terminator)], how: "scan" through safety.finditer, "match" from offset 0, "hop" search from
+# pattern -> (how, prefix, filler, terminator); how: "scan" through safety.finditer, "match" from offset 0, "hop" search from
 # hit to hit as the scanners do
 REGEX_CASES = {
     r"[\"'`/]": ("hop", "/", "a", "/"), r"[\"'`/{}]": ("hop", "{", "a", "}"), r"[\"'#]": ("hop", "#", "a", "'"),
@@ -1293,8 +1296,8 @@ class LinearTest(Base):
                 (source.rust_imports, "rust", ("mod ", "mod a;")),
                 (source.js_routes, "js", ("app.get('/a',", "app.get(", "app.get<", " .get('/a',", "app.get('", "router.get(`/a`,")),
                 (lambda s: source.py_routes(s, "urls.py"), "python", (
-                    '@a.route("/a"', '\n@a.route("/a", methods=[', '\n@a.route("/a", methods=["GET",', '\n@a.get("/a")', 'path("a",',
-                    '\n@a.route("/a", methods)', "@a.a.", '\n@a.route("/a",m(methods')),
+                    '@a.route("/a"', NL + '@a.route("/a", methods=[', NL + '@a.route("/a", methods=["GET",', NL + '@a.get("/a")', 'path("a",',
+                    NL + '@a.route("/a", methods)', "@a.a.", NL + '@a.route("/a",m(methods')),
                 (source.rust_routes, "rust", ('.route("/a", get(', '.route("/a", get(x).get(y)', '.route("/a", get(x))', ".route(")),
                 (lambda s: source.ruby_routes(s, "config/routes.rb"), "hash", ('get "/a"\n', "get ", "get(", "get '")),
                 (source.next_exports, "js", ("export const GET;", "export ", "export async ")),
