@@ -158,7 +158,7 @@ def _add(args, root):
     if args.by is not None:
         named.append(("--by", args.by))
     for name, value in named:
-        if evidence.machine_path(root, value):
+        if evidence.typed_path(root, value):
             raise usage(f"{name} holds a path on this machine; nothing was stored. Use --path for a file of the "
                         "project, or describe the place in words")
     rec = evidence.make_record(study, args.kind, args.key, args.claim, args.basis, src, None,
