@@ -4,13 +4,17 @@ Everything is read through Target and safety, nothing is run or loaded. From a H
 no header value, cookie, query value or body value. sourcesContent of a source map is scanned in memory and never
 written. A lane keeps nothing between runs.
 
+Not read: a <script> with a data-type="text/..." attribute is taken as that type and not scanned; a secret in a base64
+body that is not JSON is not reported; when the time limit stops a file, its secret.embedded records and whatever was
+not yet emitted are lost, and a study note says so.
+
 Imports study.safety, study.keys and study.jsscan only.
 """
 import base64
 import calendar
 import json
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 from bp.study import jsscan, keys, safety
 
@@ -32,7 +36,7 @@ TOO_DEEP = "body nested deeper than the parser allows; not shaped"
 NOT_BASE64 = "body not valid base64; not shaped"
 _SCHEMES = ("http", "https", "ws", "wss")
 
-# (?i) alternations of literals; matched against one path, one tag or one tag name
+# matched against one path, one tag or one tag name; the auth words are case-sensitive, as 6.5 writes them
 _AUTH_PATH = re.compile(r"login|logout|auth|token|session|oauth|signin|signup|sso|2fa|otp")
 _SCRIPT_OPEN = re.compile(r"(?i)<script(?=[\s/>])")
 _SCRIPT_CLOSE = re.compile(r"(?i)</script(?=[\s/>])")
@@ -47,14 +51,23 @@ def detect(path):
     return path.is_dir() or path.suffix.lower() in SUFFIXES
 
 
+STOPPED = "the reading stopped inside a file; not all of its records, secret findings included, are stored"
+LEFT_OUT = ("{} path literals that name a file on a computer were not recorded as routes",
+            "{} query parameters that are a value written as a name were not recorded")
+
+
 def run(target, em, opts):
+    left = [0, 0]  # LEFT_OUT, over every file
     if target.kind == "folder":
         for rel in target.files():
             suffix = _suffix(rel)
             if suffix in SUFFIXES:
-                _file(target, em, rel, suffix)
+                _file(target, em, rel, suffix, left)
     else:
-        _file(target, em, ".", _suffix(target.name))
+        _file(target, em, ".", _suffix(target.name), left)
+    for note, count in zip(LEFT_OUT, left):
+        if count:
+            em.note(note.format(count))
 
 
 def _suffix(name):
@@ -63,7 +76,7 @@ def _suffix(name):
     return name[dot:] if dot >= 0 else ""
 
 
-def _file(target, em, rel, suffix):
+def _file(target, em, rel, suffix, left):
     em.budget.check_time()
     try:
         data = target.read(rel, em.budget.limits["textBytes"])
@@ -76,20 +89,28 @@ def _file(target, em, rel, suffix):
         return
     f = _File(em, rel, target.digest_of(rel, data), replaced)
     pieces = []  # texts embedded in this one, scanned for secrets too
+    done = False
     try:
-        if suffix == ".har":
-            _har(f, _parse(text), pieces)
-        elif suffix == ".map":
-            _source_map(f, _parse(text), pieces)
-        elif suffix == ".html":
-            _html(f, text)
-        else:
-            jsscan.analyze(text, rel, f.digest, em, replaced=replaced)
-    except RecursionError:
-        em.skip(rel, "depth")
-    except safety.PARSE_ERRORS:
-        em.skip(rel, "malformed")
-    _secrets(f, text, pieces)
+        try:
+            if suffix == ".har":
+                _har(f, _parse(text), pieces)
+            elif suffix == ".map":
+                _source_map(f, _parse(text), pieces)
+            elif suffix == ".html":
+                _html(f, text)
+            else:
+                f.files += jsscan.analyze(text, rel, f.digest, em, replaced=replaced)
+        except RecursionError:
+            em.skip(rel, "depth")
+        except safety.PARSE_ERRORS:
+            em.skip(rel, "malformed")
+        _secrets(f, text, pieces)
+        done = True
+    finally:  # a Stop goes on to the engine; the note says what it cost
+        if not done:
+            em.note(STOPPED, force=True)
+        left[0] += f.files
+        left[1] += f.queries
 
 
 class _File:
@@ -97,6 +118,7 @@ class _File:
 
     def __init__(self, em, rel, digest, replaced):
         self.em, self.rel, self.digest, self.replaced = em, rel, digest, replaced
+        self.files = self.queries = 0  # what was left out (LEFT_OUT)
 
     def emit(self, kind, key, claim, data, limitations=(), excerpt=None):
         self.em.budget.check_time()
@@ -144,8 +166,8 @@ def _list(value):
 # ------------------------------------------------------------------------------------------------ HAR
 
 def _url(url):
-    """(host, path template, raw url) of an http(s) or ws(s) URL, or None."""
-    if not isinstance(url, str):
+    """(host, path template, path before templating) of an http(s) or ws(s) URL, or None."""
+    if not isinstance(url, str) or jsscan._split_url(url) is None:
         return None
     try:
         parts = urlsplit(url)
@@ -158,7 +180,7 @@ def _url(url):
     if not host or len(host) > 255 or not all(c.isalnum() or c in ".-_:[]" for c in host):
         return None
     path = jsscan.path_of(parts.path or "/")
-    return host, keys.path_template(path, concrete=True)
+    return host, keys.path_template(path, concrete=True), path
 
 
 def _mime(value):
@@ -221,23 +243,55 @@ def _sets_cookie(response):
     return bool(_list(response.get("cookies"))) or any(n == "set-cookie" for n, _ in _headers(response))
 
 
-def _query_names(request):
-    """The names of the query parameters; a bare value written without '=' and long enough to be a token is left out,
-    and an e-mail address is hidden."""
+def _is_id(text):
+    """True for what concrete templating writes as {id}: digits, a UUID, 16+ hex or 20+ base64url characters."""
+    return bool(text) and not any(c in "/?#" for c in text) and keys.path_template(text, concrete=True) == "/{id}"
+
+
+def _is_value(name):
+    """A query "name" that is really a value: it, or a part of it between dots or slashes, would be templated, with or
+    without base64 padding."""
+    plain = name.replace("%3D", "=").replace("%3d", "=").rstrip("=")
+    return any(_is_id(p.rstrip("=")) for p in [plain] + plain.replace("/", ".").split("."))
+
+
+def _query_names(f, request, url):
+    """The names of the query parameters. A bare token is not a name: one written without '=' (no value field, or so in
+    the URL) or one that looks like a value (_is_value); it is counted. An e-mail address is hidden."""
+    bare = {unquote_plus(p) for p in urlsplit(url).query.split("&") if p and "=" not in p}
     for q in _list(request.get("queryString")):
         q = _obj(q)
         name = q.get("name")
-        if not isinstance(name, str) or not name or len(name) > 100:
+        if not isinstance(name, str) or not name:
             continue
-        if q.get("value") == "" and keys.path_template(name, concrete=True) == "/{id}":
+        if not isinstance(q.get("value"), str) or name in bare or _is_value(name) or len(name) > 100:
+            f.queries += 1
             continue
         yield jsscan.hide_emails(name)
 
 
+def _merge(a, b):
+    """Two shapes that now share the key {id}: the keys of both objects; else the first."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        out = dict(a)
+        for k, v in b.items():
+            out[k] = _merge(out[k], v) if k in out else v
+        return out
+    if isinstance(a, list) and isinstance(b, list):
+        return [_merge(a[0], b[0])] if a and b else a or b
+    return a
+
+
 def _clean_shape(shape):
-    """The shape with e-mail addresses used as key names hidden."""
+    """The shape with every key name that is an identifier or holds an e-mail address written {id}; such siblings
+    become one entry."""
     if isinstance(shape, dict):
-        return {jsscan.hide_emails(k): _clean_shape(v) for k, v in shape.items()}
+        out = {}
+        for k, v in shape.items():
+            k = "{id}" if _is_id(k) or jsscan.hide_emails(k) != k else k
+            v = _clean_shape(v)
+            out[k] = _merge(out[k], v) if k in out else v
+        return out
     if isinstance(shape, list):
         return [_clean_shape(v) for v in shape]
     return shape
@@ -288,7 +342,7 @@ def _har(f, doc, pieces):
         if target is None:
             ignored += 1
             continue
-        host, path = target
+        host, path, untemplated = target
         verb = keys.route_key(method, "/").split(" ", 1)[0]
         key = f"{verb} {host}{path}"
         e = endpoints.setdefault(key, {"statuses": set(), "request": set(), "response": set(), "count": 0,
@@ -297,7 +351,7 @@ def _har(f, doc, pieces):
         status = response.get("status")
         if type(status) is int and 0 <= status <= 999:
             e["statuses"].add(status)
-        e["query"].update(_query_names(request))
+        e["query"].update(_query_names(f, request, url))
         post, content = _obj(request.get("postData")), _obj(response.get("content"))
         request_mime, response_mime = _mime(post.get("mimeType")), _mime(content.get("mimeType"))
         for side, mime, container, encoded in (
@@ -321,7 +375,7 @@ def _har(f, doc, pieces):
         if response_mime == "text/html":
             pages[host + path] = None
             page_hosts[host] = page_hosts.get(host, 0) + 1
-        if _AUTH_PATH.search(path):
+        if _AUTH_PATH.search(untemplated):  # before templating: a long segment is {id} after it
             step = auth.setdefault(key, {"first": None, "cookie": False, "scheme": None})
             order = (_when(entry.get("startedDateTime")), index)
             scheme = _auth_scheme(request)
@@ -361,22 +415,24 @@ def _segments(source):
     """The folder and file segments of one `sources` entry, or None when it points outside the project: absolute, a
     drive letter, '..', a file: URL, or a home folder (which would name a user)."""
     s = source.replace("\\", "/")
-    if s.startswith("/") or (s[1:2] == ":" and s[:1].isalpha()):
+    if s.startswith("/") or (s[1:2] in (":", "|") and s[:1].isalpha()):
         return None
     head, sep, rest = s.partition("://")
     if sep and head and head[0].isalpha() and all(c.isalnum() or c in "+.-" for c in head):
         if head.lower() == "file":
             return None
         if head.lower() in _SCHEMES:  # a real URL: its user part, query and fragment are not part of a folder name
-            netloc, slash, tail = rest.split("?", 1)[0].split("#", 1)[0].partition("/")
-            rest = netloc.rsplit("@", 1)[-1] + slash + tail
+            url = jsscan._split_url(s)
+            if url is None:
+                return None
+            rest = url[1] + url[2].split("?", 1)[0].split("#", 1)[0]
         s = rest[1:] if rest.startswith("/") else rest
         if s.startswith("/"):
             return None
     parts = [p for p in s.split("/") if p not in ("", ".")]
-    if ".." in parts or any(len(p) == 2 and p[1] == ":" and p[0].isalpha() for p in parts):
+    if ".." in parts or any(len(p) == 2 and p[1] in (":", "|") and p[0].isalpha() for p in parts):
         return None
-    if len(parts) > 2 and parts[0] in ("Users", "home"):
+    if len(parts) > 2 and parts[0].lower() in ("users", "home"):
         return None
     return parts
 
@@ -406,6 +462,8 @@ def _source_map(f, doc, pieces):
             f.em.budget.check_time()
         if not isinstance(source, str) or not source:
             continue
+        # a framework shows in any path, also one that points outside the project ('../../node_modules/react')
+        frameworks.update(_frameworks_of(source.replace("\\", "/").split("/")))
         parts = _segments(source)
         if parts is None:
             module = "(outside)"
@@ -413,7 +471,6 @@ def _source_map(f, doc, pieces):
             continue
         else:
             module = jsscan.hide_emails("/".join(parts[:-1][:2])) or "(root)"
-            frameworks.update(_frameworks_of(parts))
         modules[module] = modules.get(module, 0) + 1
     for module in sorted(modules):
         f.emit("web.source-module", module, f"The source map lists original sources under {module}.",
@@ -433,7 +490,7 @@ def _source_map(f, doc, pieces):
             continue
         content = safety.clean_text(content.lstrip("\ufeff"))
         pieces.append(content)
-        jsscan.analyze(content, f.rel, f.digest, f.em, embedded=True, replaced=f.replaced)
+        f.files += jsscan.analyze(content, f.rel, f.digest, f.em, embedded=True, replaced=f.replaced)
 
 
 # ------------------------------------------------------------------------------------------------ HTML
@@ -466,7 +523,8 @@ def _html(f, text):
         kind = _SCRIPT_TYPE.search(tag)
         if kind and kind.group(1).lower() in _DATA_SCRIPTS:
             continue
-        jsscan.analyze(body, f.rel, f.digest, f.em, embedded=True, replaced=f.replaced, source="html")
+        f.files += jsscan.analyze(body, f.rel, f.digest, f.em, embedded=True, replaced=f.replaced, source="html",
+                                  markers=False)
 
 
 def _next_data(f, body):
@@ -478,7 +536,10 @@ def _next_data(f, body):
     page = _obj(doc).get("page")
     if not isinstance(page, str) or not page.startswith("/") or len(page) > 200 or any(c.isspace() for c in page):
         return
-    page = jsscan.path_of(page)
+    if jsscan._is_file_path(page):
+        f.files += 1
+        return
+    page = jsscan.path_of(page.split("?", 1)[0].split("#", 1)[0])
     key = keys.path_template(page)
     # the excerpt is the value itself, never the line: the block around it holds the page's data
     f.emit("web.route", key, f"The app has the route {key}.", {}, excerpt=page)

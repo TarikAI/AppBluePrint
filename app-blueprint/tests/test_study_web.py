@@ -158,7 +158,7 @@ class FixtureTest(Project):
         got = by_kind(records)
         call = got["web.api-call"]["GET /api/items"]["source"]
         self.assertIsNone(call["line"])
-        self.assertTrue(call["excerpt"].startswith('.get("/api/items")'), call["excerpt"])
+        self.assertTrue(call["excerpt"].startswith('.get("/api/items"'), call["excerpt"])
         self.assertNotIn(FT.MAP_MARKER, self.stored())
 
 
@@ -349,7 +349,7 @@ def planted_js():
     """Code that holds every planted value next to a fact, so it would sit in that fact's excerpt."""
     q = '"'
     lines = [
-        'fetch("/api/marker"); var VISIBLE_MARKER_7q = 1;',
+        'fetch("/api/VISIBLE_MARKER_7q");',
         f'fetch("/api/a?key={OPAQUE}&next={SESSION}"); x = "{EMAIL}";',
         f'fetch("/api/b", {{headers:{{Authorization:"Basic {OPAQUE}", "X-Api-Key": "{SESSION}"}}}});',
         f'fetch("/api/c", {{body:"user={EMAIL}&password={PASSWORD}"}}); login({{password:{q}{PASSWORD}{q}}});',
@@ -463,11 +463,351 @@ class PrivacyTest(Project):
         self.assertEqual(out[0], out[1])
 
 
+def excerpts(records):
+    return {(r["kind"], r["key"]): r["source"]["excerpt"] for r in records if r["kind"] != "secret.embedded"}
+
+
+PERSON = "Jane " + "Roe"
+
+
+class ExcerptTest(Project):
+    """An excerpt holds matched expressions only (review round 1, M1 to M3)."""
+
+    def of(self, name, text):
+        _, records = self.study(self.put(f"{self.n}/{name}", text))
+        return excerpts(records)
+
+    def test_markers_are_the_token_alone(self):
+        for tail, token, name in (('<script id="__NEXT_DATA__">{"n":"' + PERSON + '"}</script>', "__NEXT_DATA__", "next"),
+                                  ('<script>window.__NUXT__={n:"' + PERSON + '"}</script>', "__NUXT__", "nuxt"),
+                                  ('<div data-reactroot=""><h1>' + PERSON + '</h1></div>', "data-reactroot", "react"),
+                                  ('<app-root ng-version="17"><b>' + PERSON + '</b>', "ng-version", "angular"),
+                                  ('<div __SVELTEKIT x="' + PERSON + '">', "__SVELTEKIT", "sveltekit")):
+            with self.subTest(token=token):
+                self.assertEqual(self.of("a.html", tail), {("web.framework", name): token})
+                self.assertNotIn(PERSON, self.stored())
+
+    def test_each_kind_shows_its_match_only(self):
+        ui = "Your basket " + "is empty"
+        cases = [
+            ('login("x","' + PERSON + '");t("cart.title","' + ui + '");', "web.i18n-key", 't("cart.title"'),
+            ('i.formatMessage({id:"a.hi",defaultMessage:"' + ui + '"})', "web.i18n-key", 'formatMessage({id:"a.hi"'),
+            ('x.$t("a.b",{defaultValue:"' + ui + '"})', "web.i18n-key", '$t("a.b"'),
+            ('i18n.t("a.b")', "web.i18n-key", 'i18n.t("a.b"'),
+            ('this.$i18n.t("a.b")', "web.i18n-key", '$i18n.t("a.b"'),
+            ('r={path:"/a",title:"' + PERSON + '"}', "web.route", 'path:"/a"'),
+            ('<Route title="' + PERSON + '" path="/a" x="' + PERSON + '"/>', "web.route", '<Route path="/a"'),
+            ('__NEXT_DATA__={"n":"' + PERSON + '","page":"/a","m":1}', "web.route", '"page":"/a"'),
+            ('__BUILD_MANIFEST={"/a":["' + PERSON + '"]}', "web.route", '"/a":'),
+            ('fetch("/api/a",{body:"' + PERSON + '",method:"PUT",x:1})', "web.api-call", 'fetch("/api/a" method:"PUT"'),
+            ('c.post("/api/a",{name:"' + PERSON + '"})', "web.api-call", '.post("/api/a"'),
+            ('x.open("GET","/api/a",u,"' + PERSON + '")', "web.api-call", '.open("GET","/api/a"'),
+            ('u="https://h.test/api/a";n="' + PERSON + '"', "web.api-call", '"https://h.test/api/a"'),
+            ('isEnabled("f",{user:"' + PERSON + '"})', "web.flag", 'isEnabled("f"'),
+            ('require("unleash");flags.beta="' + PERSON + '"', "web.flag", "flags.beta"),
+        ]
+        for code, kind, excerpt in cases:
+            with self.subTest(code=code[:40]):
+                got = self.of("a.js", code)
+                self.assertEqual([v for (k, _), v in got.items() if k == kind][:1], [excerpt])
+                for text in (PERSON, ui):
+                    self.assertNotIn(text, self.stored())
+
+    def test_matches_on_one_line_share_an_excerpt_and_lines_stay(self):
+        code = 'fetch("/api/a");secret_thing("' + PERSON + '");t("a.b");\n  fetch("/api/c")'
+        got = self.of("a.js", code)
+        self.assertEqual(got[("web.api-call", "ANY /api/a")], 'fetch("/api/a" t("a.b"')
+        self.assertEqual(got[("web.i18n-key", "a.b")], 't("a.b"')
+        self.assertEqual(got[("web.api-call", "ANY /api/c")], 'fetch("/api/c"')
+
+    def test_urls_hide_query_fragment_parameters_and_expressions(self):
+        def stars(n):
+            return "*" * n
+        cases = {'fetch("/api/a?AbC123tok#x")': f'fetch("/api/a?{stars(11)}"',
+                 'fetch("/api/a#AbC123tok")': f'fetch("/api/a#{stars(9)}"',
+                 'fetch("/api/a;sid=ZZ9/b;v")': f'fetch("/api/a;{stars(7)}/b;v"',
+                 'fetch(`/api/${a.b}/x`)': 'fetch(`/api/${a.b}/x`',
+                 'fetch(`/api/${k||7777}/x`)': f'fetch(`/api/${{{stars(10)}`',
+                 'fetch(`/api/${a?.b}/x`)': 'fetch(`/api/${a?.b}/x`',
+                 'r={path:"/p?tok=1"}': f'path:"/p?{stars(5)}"'}
+        for code, excerpt in cases.items():
+            with self.subTest(code=code):
+                self.assertEqual(list(self.of("a.js", code).values()), [excerpt])
+
+    def test_one_record_per_framework_of_a_page(self):
+        _, records = self.study(self.put("a.html", '<script>window.__NUXT__={}</script>'))
+        self.assertEqual([(r["key"], r["source"]["line"]) for r in records], [("nuxt", 1)])
+
+
+class GuardTest(Project):
+    """One test for each guard that protects privacy or a rule of the contract."""
+
+    js = BehaviourTest.js
+    har = BehaviourTest.har
+
+    def assertMasked(self, text, *values):
+        out = jsscan.mask(text)
+        self.assertEqual((len(out), out.count("\n")), (len(text), text.count("\n")))
+        for value in values:
+            self.assertNotIn(value, out, out)
+
+    def test_every_name_of_a_credential(self):
+        for name in ("password", "passwd", "pwd", "secret", "token", "api_key", "apikey", "api-key", "Authorization",
+                     "Cookie", "credential", "session", "private_key", "privatekey", "client_id", "clientid"):
+            with self.subTest(name=name):
+                self.assertMasked(name + ':"v4lu3X9"', "v4lu3X9")
+                self.assertMasked(name + "=v4lu3X9&b", "v4lu3X9")
+        self.assertIn("v4lu3X9", jsscan.mask("password,v4lu3X9"))  # only after '=' is a bare word a value
+        for attribute in ("value", "content"):
+            self.assertNotIn("v4lu3X9", jsscan.mask(attribute + "=v4lu3X9", html=True))
+            self.assertIn("v4lu3X9", jsscan.mask(attribute + "=v4lu3X9"))
+
+    def test_quotes_escapes_concatenations_and_lists(self):
+        bs = "\\"
+        self.assertMasked('password:"ab' + bs + '"cdTAIL"', "cdTAIL")
+        self.assertMasked("s=\"{" + bs + '"password' + bs + '":' + bs + '"hunTAIL' + bs + '"}";', "hunTAIL")
+        self.assertMasked('s="{' + bs + '"password' + bs + '":' + bs + '"a' + bs * 3 + '"bTAIL' + bs + '"}"', "bTAIL")
+        self.assertMasked('password:"ab' + bs * 2 + '";x="KEEP"', "ab")
+        self.assertIn("KEEP", jsscan.mask('password:"ab' + bs * 2 + '";x="KEEP"'))
+        self.assertMasked('Authorization:"Basic "+"Ym9iOnB3",n=1', "Ym9iOnB3")
+        self.assertMasked('h="Basic "+btoa("bob:TAIL16");', "TAIL16")
+        self.assertMasked('h="Bearer "+ "TAILB" + x + "TAILC";', "TAILB", "TAILC")
+        self.assertMasked('h={"Cookie":["sid=TAIL24","b=TAIL25"]}', "TAIL24", "TAIL25")
+        self.assertIn("KEEP", jsscan.mask('h={"Cookie":["sid=1"],a:"KEEP"}'))
+        # an unterminated literal is covered; the next line is not
+        self.assertMasked('password="abcTAIL', "abcTAIL")
+        self.assertIn("NEXT", jsscan.mask('password="abc\nNEXT"'))
+        self.assertEqual(jsscan.mask('token="' + "v" * 5000 + '"').count("*"), 4095)
+        self.assertEqual(jsscan.mask("token=" + "v" * 100).count("*"), 100)
+        self.assertEqual(jsscan.mask("?a=" + "v" * 5000).count("*"), 4096)
+
+    def test_what_is_masked_ends_where_the_value_ends(self):
+        bs = "\\"
+        self.assertIn("KEEP", jsscan.mask("s=\"{" + bs + '"password' + bs + '":' + bs + '"x' + bs + '",' + bs
+                                          + '"n' + bs + '":' + bs + '"KEEP' + bs + '"}";'))
+        self.assertMasked('token:"ab"+"TAILQ"+"TAILR";', "TAILQ", "TAILR")
+
+    def test_a_secret_inside_a_match_is_covered_before_the_engine_sees_it(self):
+        _, records = self.study(self.put("a.js", 'isEnabled("' + FT.SECRETS["aws-key"] + '")'))
+        flag = [r for r in records if r["kind"] == "web.flag"][0]
+        self.assertEqual(flag["source"]["excerpt"], 'isEnabled("' + "*" * len(FT.SECRETS["aws-key"]) + '"')
+
+    def test_secrets_touched_by_a_mask_are_covered_whole(self):
+        tail = "0123456789abcdef"
+        self.assertMasked("token=!a" "@" "b.co!" + "bearer " + tail, tail)
+        pem = 'token="' + PEM + '"'
+        self.assertMasked(pem, PEM_LINES[0], PEM_LINES[1])
+
+    def test_user_parts(self):
+        self.assertMasked("x://q" "@" "h.test", "q" "@")
+        self.assertMasked("x://us:p" "@" "ssTAIL" "@" "h.test/a", "ssTAIL")
+        for url in ("https://ad:S3cr#et1" "@" "db.test/x", "https://ad:S3c?ret" "@" "h/x", "https://ad:S3/cr" "@" "h/x",
+                    "https://ad:12#TAIL" "@" "h.test/", "https://ad:12/TAIL" "@" "h.test/",
+                    "https://ad.min:12/TAIL" "@" "h.test/", "https://ad:S3/api/TAIL" "@" "h.test/",
+                    "https://u:p" "@" "ss/TAIL" "@" "h.test/"):
+            with self.subTest(url=url):
+                self.assertMasked(url, url[8:url.rindex("@")])
+                self.assertEqual(list(jsscan.endpoint_literals(f'a="{url}"')), [])
+                got = self.js(f'a="{url}";fetch("{url}");')
+                self.assertEqual(got, {})
+        self.assertEqual([v for _, v in jsscan.endpoint_literals(
+            'a="https://u:p' '@' 'ssw' '@' 'h.test/x";b="https://api.x.test/u/jane' '@' 'x.com";'
+            'c="http://' '@' '/x";d="https://h.test/a;k=1#f"')],
+            ["https://h.test/x", "https://api.x.test/u/{id}", "https://h.test/a"])
+        self.assertEqual(jsscan.endpoint_literals("a='/api/u/a" "@" "b.cd;k=1?q'").__next__()[1], "/api/u/{id}")
+        _, got = self.har([FT.har_entry("GET", "https://ad:12#TAIL" "@" "h.test/")])
+        self.assertEqual(got, {})
+
+    def test_email_addresses_however_written(self):
+        forms = ["jane" "@" "example.com", "jane%40example.com", "jane%2540example.com", "jane\\u0040example.com",
+                 "jane\\x40example.com", "jane&#64;example.com", "jane&#x40;example.com", "jane&commat;example.com",
+                 "jane%40example%2Ecom", "jane" "@" "example.com-2024", "jane" "@" "example.xn--p1ai", "jane" "@" "b.co",
+                 "jane" "@" "example.com.", "jöne" "@" "example.com"]
+        for form in forms:
+            with self.subTest(form=form):
+                self.assertEqual(jsscan.hide_emails(f"/{form}/").rstrip("./"), "/<email>")
+                self.assertMasked(f"x {form} y", form.rstrip(".")[-8:])
+                self.assertEqual(jsscan.path_of("/u/" + form), "/u/{id}")
+        for plain in ("react@18.2.0", "%40types%2Fnode", "a@@b", "@scope/pkg", "a@b"):
+            self.assertEqual(jsscan.hide_emails(plain), plain)
+
+    def test_path_parameters_are_dropped(self):
+        for path, out in (("/a;JSESSIONID=1/x", "/a/x"), ("/a;sid=S/x", "/a/x"), ("/a%3Btoken=T", "/a"),
+                          ("/a%3bsid%3Dz;v", "/a;v"), ("/a;v/b", "/a;v/b")):
+            self.assertEqual(jsscan.path_of(path), out, path)
+        got = self.js('fetch("/api/a;sid=ZZ");r={path:"/p;token=ZZ"}')
+        self.assertEqual((set(got["web.api-call"]), set(got["web.route"])), ({"ANY /api/a"}, {"/p"}))
+
+    def test_file_paths_are_not_routes(self):
+        bs = "\\"
+        paths = ["C:/Users/" "janeroe/p/a.ts", "/C:/p/a.ts", "C|/p/a.ts", "file:/home/" "x", "FILE:x",
+                 "/Users/" "janeroe/dev/app/Home.tsx", "/Users/" "janeroe/dev"]
+        code = "".join(f'a={{path:"{p}"}};' for p in paths) + 'b={path:"C:' + bs * 2 + 'x"};'
+        study, records = self.study(self.put("a.js", code))
+        self.assertEqual(records, [])
+        self.assertEqual(study["coverage"]["notes"], [web.LEFT_OUT[0].format(len(paths) + 1)])
+        routes = ["/home/" "janeroe", "/Users/" ":id/edit", "/Users/" "{id}/edit", "/Users/" "janeroe", "/api/Users/" "a/b", "/c:d"]
+        got = self.js("".join(f'a={{path:"{p}"}};' for p in routes))
+        self.assertEqual(len(got["web.route"]), 5, sorted(got["web.route"]))  # the two parameter forms are one route
+        study, records = self.study(self.put("n.html",
+                                             '<script id="__NEXT_DATA__">{"page":"/Users/' 'janeroe/x"}</script>'))
+        self.assertEqual([r["kind"] for r in records], ["web.framework"])
+        self.assertIn(web.LEFT_OUT[0].format(1), study["coverage"]["notes"])
+        study, _ = self.study(self.put("b.html", '<script id="__NEXT_DATA__">{"page":"/x' + bs * 2 + 'y"}</script>'))
+        self.assertIn(web.LEFT_OUT[0].format(1), study["coverage"]["notes"])
+
+    def test_frameworks_from_paths_outside_the_project(self):
+        doc = {"sources": ["../../node_modules/react/i.js", "/srv/node_modules/vue/i.js",
+                           "C:\\x\\node_modules\\svelte\\i.js", "../node_modules/next/dist/c.js",
+                           "file:///x/@angular/core.js"]}
+        _, records = self.study(self.put("a.map", json.dumps(doc)))
+        self.assertEqual({r["key"] for r in records if r["kind"] == "web.framework"},
+                         {"react", "vue", "svelte", "next", "angular"})
+
+    def test_source_folders_that_would_name_a_person(self):
+        doc = {"sources": ["C:janeroe/a.js", "webpack:///C:/janeroe/a.js", "a/C:/janeroe/b.js",
+                           "webpack:///C|/Users/" "janeroe/a.js", "C|/janeroe/a.js", "users/janeroe/p/a.js",
+                           "HOME/janeroe/p/a.js", "https://ad:12#janeroe" "@" "h.test/a.js"]}
+        _, records = self.study(self.put("a.map", json.dumps(doc)))
+        self.assertEqual({r["key"]: r["data"]["sources"] for r in records}, {"(outside)": 8})
+
+    def test_identifiers_as_json_keys_are_one_entry(self):
+        body = {"1002003004": {"a": 1}, "9f8e7d6c5b4a39281706f5e4d3c2b1a0": {"b": "x"},
+                "123e4567-e89b-12d3-a456-426614174000": {"a": "later"}, "jane@example.com-1": {"c": True},
+                "jane_roe": 1, "list": [{"a%40b.cd": 1, "42": 2}]}
+        e = FT.har_entry("GET", "https://a.test/x", resp_mime="application/json", resp_body=body)
+        _, got = self.har([e])
+        shape = got["web.payload-shape"]["GET a.test/x response"]["data"]["shape"]
+        self.assertEqual(shape, {"{id}": {"a": "number", "b": "string", "c": "boolean"}, "jane_roe": "number",
+                                 "list": [{"{id}": "number"}]})
+
+    def test_query_values_written_as_names(self):
+        token = "dGVzdHRva2VudGVzdHRva2Vu"
+        bare = [{"name": token + "==", "value": "x"}, {"name": token, "value": "="}, {"name": token},
+                {"name": "a.b/" + token, "value": ""}, {"name": token + "%3D%3D", "value": ""},
+                {"name": "no-value"}, {"name": "debug", "value": ""}, {"name": "n" * 101, "value": "1"}]
+        e = FT.har_entry("GET", "https://a.test/x?debug&flag=&b+c")
+        e["request"]["queryString"] = bare + [{"name": "flag", "value": ""}, {"name": "b c", "value": ""},
+                                              {"name": "q.page", "value": "1"}]
+        study, records = self.study(self.put("q.har", json.dumps({"log": {"entries": [e]}})))
+        got = by_kind(records)
+        self.assertEqual(got["web.endpoint"]["GET a.test/x"]["data"]["queryParams"], ["flag", "q.page"])
+        self.assertIn(web.LEFT_OUT[1].format(9), study["coverage"]["notes"])
+        self.assertNotIn(token, self.stored())
+
+    def test_sign_in_words_are_read_before_templating(self):
+        _, got = self.har([FT.har_entry("POST", "https://a.test/api/two-factor-authentication"),
+                           FT.har_entry("GET", "https://a.test/x;jsessionid=1")])
+        self.assertEqual(set(got["web.auth-step"]), {"POST a.test/api/{id}"})
+
+    def test_hosts_order_cookies_and_entries(self):
+        def page(url):
+            return FT.har_entry("GET", url, resp_mime="text/html", resp_body="<p>")
+        _, got = self.har([page("https://z.test/"), page("https://z.test/b"), page("https://a.test/")])
+        self.assertEqual(set(got["web.host"]), {"a.test"})
+        a = FT.har_entry("GET", "https://a.test/login")
+        b = FT.har_entry("GET", "https://a.test/token")
+        a["startedDateTime"], b["startedDateTime"] = "2026-01-01T10:00:00+02:00", "2026-01-01T09:00:00Z"
+        first = FT.har_entry("GET", "https://a.test/token", resp_headers=[("Set-Cookie", "a=1")])
+        first["startedDateTime"] = "2026-01-01T11:00:00Z"
+        odd = FT.har_entry("GET", "https://a.test/s")
+        odd["response"]["status"] = True
+        study, got = self.har([a, first, b, odd, {"request": 1}, {"request": {}, "response": {}},
+                               FT.har_entry("GET", "https://" + "h" * 256 + ".test/")])
+        self.assertEqual({k: v["data"]["order"] for k, v in got["web.auth-step"].items()},
+                         {"GET a.test/login": 1, "GET a.test/token": 2})
+        self.assertTrue(got["web.auth-step"]["GET a.test/token"]["data"]["sets-cookie"])
+        self.assertEqual(got["web.endpoint"]["GET a.test/s"]["data"]["statuses"], [])
+        self.assertEqual(study["coverage"]["skipped"], {"malformed": 2})
+        self.assertEqual(len(got["web.endpoint"]), 3)
+
+    def test_mime_types_and_shape_keys_in_lists(self):
+        e = [FT.har_entry("GET", f"https://a.test/{'abcd'[i]}", resp_mime=m, resp_body="x")
+             for i, m in enumerate(("te<xt/x", "text/x y", "text/" + "a" * 100, "téxt/x"))]
+        _, got = self.har(e)
+        self.assertEqual([v["data"]["responseTypes"] for v in got["web.endpoint"].values()], [[]] * 4)
+
+    def test_bounds_of_names_keys_paths_and_calls(self):
+        got = self.js('t("a.' + "b" * 149 + '");isEnabled("' + "f" * 101 + '");xisEnabled("no");\n'
+                      'r={path:"/' + "p/" * 150 + '"};fetch("/api/' + "a/" * 150 + '");x.open("FOO","/api/x");\n'
+                      '<Route x="' + "y" * 400 + '" path="/far"/>;fetch("https://' + "h" * 256 + '.test/api/h");\n'
+                      'fetch("/api/m",{a:"' + "z" * 300 + '",method:"PUT"});fetch("/api/n#frag/x");\n')
+        self.assertNotIn("web.i18n-key", got)
+        self.assertNotIn("web.flag", got)
+        self.assertNotIn("web.route", got)
+        self.assertEqual({k: v["data"]["host"] for k, v in got["web.api-call"].items()},
+                         {"PUT /api/m": None, "ANY /api/n": None, "ANY /api/h": None})
+
+    def test_next_data_page_and_a_block_too_deep(self):
+        for page in ('"/' + "a" * 201 + '"', '"/a b"', "1"):
+            _, records = self.study(self.put("n.html", f'<script id="__NEXT_DATA__">{{"page":{page}}}</script>'))
+            self.assertEqual([r["kind"] for r in records], ["web.framework"], page)
+        deep = "[" * 100000 + "]" * 100000
+        study, records = self.study(self.put("d.html", f'<script id="__NEXT_DATA__">{deep}</script>'
+                                                       '<script>fetch("/api/after")</script>'))
+        self.assertIn("ANY /api/after", {r["key"] for r in records})
+        self.assertEqual(study["coverage"]["skipped"], {})
+
+    def test_the_lengths_and_small_cases_the_scans_keep(self):
+        at = "@"
+        self.assertMasked("x://u:" + "p" * 100 + at + "h", "ppp")
+        self.assertMasked("x://us:p" + at + "ssTAIL" + at + "h/a", "ssTAIL")
+        self.assertEqual(jsscan.mask("?a=Z&"), "?a=*&")
+        self.assertEqual([v for _, v in jsscan.endpoint_literals('a="/api/x?k=QQ";b="/api/y#QQ"')], ["/api/x", "/api/y"])
+        got = self.js('fetch("/api/a#' + "x" * 400 + '");fetch("/api/b?' + "y" * 3000 + '");')
+        self.assertEqual(set(got["web.api-call"]), {"ANY /api/a"})  # a literal is at most 2048 characters (6.2 rule 7)
+
+    def test_query_names_with_an_address_or_too_long(self):
+        e = FT.har_entry("GET", "https://a.test/x")
+        e["request"]["queryString"] = [{"name": "jane" "@" "b.co", "value": "1"}, {"name": "n n" * 40, "value": "1"}]
+        _, records = self.study(self.put("q.har", json.dumps({"log": {"entries": [e]}})))
+        self.assertEqual(by_kind(records)["web.endpoint"]["GET a.test/x"]["data"]["queryParams"], ["<email>"])
+
+    def test_each_record_found_looks_at_the_time(self):
+        real, calls = safety.Budget.check_time, []
+        with mock.patch.object(safety.Budget, "check_time", lambda self: calls.append(1) or real(self)):
+            run_lane(self.put("m.js", "".join(f't("a.k{i}");' for i in range(300))))
+        self.assertGreaterEqual(len(calls), 600)  # once when found, once when emitted
+        entries = [FT.har_entry("GET", f"https://a.test/p{i}") for i in range(300)]
+        del calls[:]
+        with mock.patch.object(safety.Budget, "check_time", lambda self: calls.append(1) or real(self)):
+            run_lane(self.put("m.har", json.dumps({"log": {"entries": entries}})))
+        self.assertGreaterEqual(len(calls), 600)  # each entry, each record
+
+    def test_a_port_out_of_range_is_not_a_url(self):
+        _, got = self.har([FT.har_entry("GET", "https://a.test:99999/x")])
+        self.assertEqual(got, {})
+
+    def test_hermes_says_it_is_not_decoded(self):
+        _, records = self.study(self.put("h.js", jsscan.HERMES_MAGIC + b"\x00x"))
+        self.assertEqual([r["limitations"] for r in records], [[jsscan.HERMES_NOTE]])
+
+    def test_the_time_limit_is_looked_at_in_every_loop(self):
+        entries = [FT.har_entry("GET", "https://a.test/x") for _ in range(600)]
+        files = {"a.har": json.dumps({"log": {"entries": entries}}),
+                 "a.map": json.dumps({"sources": ["a/b.js"] * 2560})}
+        counts = {}
+        for name, text in files.items():
+            real, calls = safety.Budget.check_time, []
+            with mock.patch.object(safety.Budget, "check_time", lambda self: calls.append(1) or real(self)):
+                run_lane(self.put(name, text))
+            counts[name] = len(calls)
+        self.assertGreaterEqual(counts["a.har"], 601)  # each entry and the record
+        self.assertGreaterEqual(counts["a.map"], 11)  # each 256 sources and the record
+
+    def test_a_file_the_time_limit_stopped_is_noted(self):
+        path = self.put("s.js", 'var k="' + FT.SECRETS["aws-key"] + '";' + 't("a.b");\n' * 30000)
+        ticks = iter(range(10 ** 9))
+        study, records = self.study(path, clock=lambda: next(ticks), time_limit=15)
+        self.assertEqual((study["coverage"]["stoppedBy"], records), ("time-limit", []))
+        self.assertIn(web.STOPPED, study["coverage"]["notes"])
+
 # ------------------------------------------------------------------------------------------------ hostile inputs
 
 FIVE_MIB = 5 * 2 ** 20
 # every regex of web.py and jsscan.py: name -> (literal prefix, filler of its class, terminator)
 REGEX_CASES = {
+    "jsscan._PATH_BACKSLASH": [("path:", " ", '"'), ('path:"', "a", "\\")],
     "jsscan._PATH_KEY": [("path:", " ", '"'), ('path:"', "a", '"'), ("path", " ", ":")],
     "jsscan._JSX_ROUTE": [("<Route", " ", 'path="/"'), ("<Route path=", " ", '"'), ('<Route path="', "a", '"')],
     "jsscan._MANIFEST": [("__BUILD_MANIFEST", " ", "=")],
@@ -486,6 +826,8 @@ REGEX_CASES = {
     "jsscan._FORMAT_MESSAGE": [("formatMessage({", " ", "}"), ('formatMessage({id:"', "a", '"')],
     "jsscan._INTERPOLATION": [("${", "a", "}")],
     "jsscan._ENDPOINT": [('"/api/', "a", '"'), ('"http://', "a", '"')],
+    "jsscan._AT": [("%", "25", "40"), ("&#", "0", "64;"), ("@", "a", "."), ("\\", "u", "0040")],
+    "jsscan._SCHEME": [("Basic", " ", '"'), ('Bearer "', " ", "+")],
     "jsscan._QUERY_HEAD": [("?a=", "a", "&"), ("?", "a", "=")],
     "jsscan._SECRET_NAME": [("token", "a", "="), ("password=", "a", '"'), ('pwd="', "a", '"'), ("secret", " ", ":")],
     "jsscan._HTML_VALUE": [("value", " ", "="), ('content="', "a", '"'), ("value=", "a", "&")],
@@ -495,7 +837,8 @@ REGEX_CASES = {
     "web._SCRIPT_TYPE": [("type", " ", "="), ("type=", "a", '"')],
 }
 # shapes that would make a hand-written loop quadratic
-HAND_CASES = ["a@", "@" + "a" * 3 + ".bc", "://", "://" + "a" * 2000, "?a=", "token=", 'token="', "password:'", "<script>",
+HAND_CASES = ["a@", "a%40", "a%40b.cd", "token:[", '"Basic "+', 'token="x"+', 'password:\\"', "://a:1#@", "path:\"/a;x=", 
+              "@" + "a" * 3 + ".bc", "://", "://" + "a" * 2000, "?a=", "token=", 'token="', "password:'", "<script>",
               "<script", "${", "path:'", "fetch(\"", "fetch(`/a`,", "__NEXT_DATA__={", "__BUILD_MANIFEST=\"/\":", "a@" + "b.cd",
               '"https://', "t(\"a.", "\n", "\"", "{path:\"/a\"}", "t(\"a.b\");\n"]
 
@@ -537,7 +880,8 @@ class LinearTest(Project):
     def test_whole_files_built_to_hurt(self):
         """The largest file the lane reads, as one line, through the whole lane."""
         for i, piece in enumerate(HAND_CASES):
-            text = (piece * (FIVE_MIB // len(piece) + 1))[:FIVE_MIB]
+            fact = 'fetch("/api/z");\n'  # without a fact there is no excerpt copy, so no masking
+            text = (fact + piece * (FIVE_MIB // len(piece) + 1))[:FIVE_MIB]
             for suffix in (".js", ".html"):
                 with self.subTest(piece=piece[:30], suffix=suffix):
                     path = self.put(f"{i}/a{suffix}", text)

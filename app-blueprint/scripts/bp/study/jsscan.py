@@ -7,8 +7,21 @@ safety.finditer, so a scan is linear on every input.
 Public: KINDS, HERMES_MAGIC, HERMES_NOTE, analyze(), framework_markers(), is_hermes(), emit_hermes(),
 endpoint_literals(), mask(), hide_emails(), path_of().
 
-Excerpts are taken from a masked copy of the text (mask(), same length, same lines): e-mail addresses, the user part of
-a URL, query values and literals named like a credential never reach an excerpt, whatever the secret patterns match.
+Excerpts. A text is scanned first; then a copy of it, the same length with the same lines, is registered in which every
+character outside the matched expressions of the records is a space, and mask() and every secret pattern are applied to
+what is left. An excerpt therefore holds matched expressions only, never the text around them: when two matches share
+a line it shows both, one space between them. The matched expression of each kind:
+
+  web.framework  the marker token (__NEXT_DATA__, data-reactroot, ...), nothing after it
+  web.route      the path literal with its name (path:"/x", "/x": in a build manifest, "page":"/x"; <Route path="/x")
+  web.api-call   the callee and the URL or path literal (fetch("/x", .get("/x", .open("GET","/x", or the literal alone),
+                 and the method literal (method:"PUT") when one is read
+  web.flag       the call and the name literal (isEnabled("x", or flags.x)
+  web.i18n-key   the call name and the key literal (t("a.b", i18n.t("a.b", formatMessage({id:"a.b"), never a default
+                 text or a later argument
+
+In a URL or path literal the query, the fragment, ';name=value' parameters and an interpolation that is more than a
+dotted name are '*'.
 
 Imports core, study.safety and study.keys only (contract 1.2), so the desktop and mobile lanes use it without web.
 """
@@ -42,6 +55,7 @@ _FETCH = re.compile(r"fetch\s{0,16}\(\s{0,64}" + _LIT)
 _VERB_CALL = re.compile(r"\.(get|post|put|patch|delete)\(\s{0,64}" + _LIT)
 _XHR = re.compile(r'''\.open\(\s{0,64}(?:"([A-Za-z]{3,7})"|'([A-Za-z]{3,7})'|`([A-Za-z]{3,7})`)\s{0,64},\s{0,64}'''
                   + _LIT)
+_PATH_BACKSLASH = re.compile(r'''path\s{0,16}:\s{0,16}["'`][^"'`\\\n]{0,2048}\\''')
 _METHOD = re.compile(r'''method\s{0,16}:\s{0,16}["'`]([A-Za-z]{1,10})["'`]''')
 _ABSOLUTE = re.compile(r'''(?:"(https://[^"\\\n]{0,2048})"|'(https://[^'\\\n]{0,2048})'|`(https://[^`\\\n]{0,2048})`)''')
 _FLAG_CALL = re.compile(r"(?:isEnabled|useFlag|useFeatureFlag|getFeatureValue|variation)\(\s{0,64}" + _LIT)
@@ -53,10 +67,12 @@ _INTERPOLATION = re.compile(r"\$\{([^{}]{0,200})\}")
 _ENDPOINT = re.compile(r'''(?:"((?:https?://|/api/|/v[0-9]/)[^"\\\s]{0,2048})"'''
                        r"""|'((?:https?://|/api/|/v[0-9]/)[^'\\\s]{0,2048})'"""
                        r"""|`((?:https?://|/api/|/v[0-9]/)[^`\\\s]{0,2048})`)""")
-# masking (excerpts only)
+# masking
+_AT = re.compile(r"@|%(?:25){0,3}40|\\u0040|\\x40|&#0{0,4}64;|&#[xX]0{0,4}40;|&commat;")  # an at sign, however written
 _QUERY_HEAD = re.compile(r"[?&][A-Za-z0-9_.\-\[\]%]{1,64}=(?!=)")
 _SECRET_NAME = re.compile(r'''(?i)(?:passw|pwd|secret|token|api_?key|api-key|authorization|cookie|credential|session'''
-                          r'''|private_?key|client_?id)[\w-]{0,40}["'`]?\s{0,8}([:=,])\s{0,8}''')
+                          r'''|private_?key|client_?id)[\w-]{0,40}(?:\\{0,7}["'`])?\s{0,8}([:=,])\s{0,8}''')
+_SCHEME = re.compile(r'''(?:Basic|Bearer|basic|bearer|BASIC|BEARER)\s{1,8}(?=["'`])''')  # "Basic " + credential
 _HTML_VALUE = re.compile(r'''(?i)(?:value|content)\s{0,8}(=)\s{0,8}''')
 
 _FLAG_LIBRARIES = ("launchdarkly", "unleash", "growthbook")
@@ -66,8 +82,6 @@ _FRAMEWORK_NAMES = {"next": "Next.js", "nuxt": "Nuxt", "angular": "Angular", "re
                     "sveltekit": "SvelteKit"}
 
 _WORD = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$")
-_EMAIL_LOCAL = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-")
-_EMAIL_DOMAIN = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
 _NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.:/")
 _KEY_PART = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 _ROUTE_CHARS = _KEY_PART | frozenset(":*./?()[]{}@~$+%")  # a path without a leading '/' (Angular)
@@ -78,68 +92,106 @@ _VALUE_MAX = 4096
 # ------------------------------------------------------------------------------------------------ e-mail addresses
 
 def _email_spans(text):
-    """(start, end) of every e-mail address (a local part, an at sign, a domain whose last label is letters). Each character is looked at a
-    bounded number of times: '@' is in neither character set, so no run reaches over another '@'."""
-    pos, n = 0, len(text)
-    while True:
-        at = text.find("@", pos)
-        if at < 0:
-            return
+    """(start, end) of every e-mail address: a local part, an at sign (also %40, %2540, \\u0040, \\x40, &#64;,
+    &#x40;, &commat;), and a domain with a dot (also %2E) followed by two letters (xn-- included). The whole run of
+    domain characters is taken, so "a@b.com-2024" is covered. No run reaches back over an earlier at sign: the scan
+    is linear."""
+    n, previous = len(text), 0
+    for at, m in safety.finditer(_AT, text):
+        if at < previous:
+            continue
         start = at
-        while start > 0 and text[start - 1] in _EMAIL_LOCAL:
+        while start > previous and (text[start - 1].isalnum() or text[start - 1] in "._%+-"):
             start -= 1
-        end = at + 1
-        while end < n and text[end] in _EMAIL_DOMAIN:
-            end += 1
-        labels = text[at + 1:end].rstrip(".-").split(".")
-        if start < at and len(labels) > 1 and len(labels[-1]) > 1 and labels[-1].isalpha():
+        previous = end = at + len(m.group(0))
+        domain = end
+        while end < n:
+            if text[end].isalnum() or text[end] in ".-":
+                end += 1
+            elif text[end:end + 3] in ("%2e", "%2E"):
+                end += 3
+            else:
+                break
+        labels = text[domain:end].replace("%2e", ".").replace("%2E", ".").rstrip(".-").split(".")
+        if start < at and any(len(x) > 1 and x[:2].isalpha() for x in labels[1:]):
             yield start, end
-        pos = at + 1
 
 
 def hide_emails(text, mark="<email>"):
-    """text with every e-mail address (a '%40' counts as '@') replaced by mark."""
-    if "@" not in text and "%40" not in text:
-        return text
-    plain = text.replace("%40", "@")
+    """text with every e-mail address (its at sign however it is written) replaced by mark."""
     parts, pos = [], 0
-    for start, end in _email_spans(plain):
-        if start >= pos:
-            parts += [plain[pos:start], mark]
+    for start, end in _email_spans(text):
+        if end > pos:
+            parts += [text[pos:max(pos, start)], mark]
             pos = end
-    return "".join(parts) + plain[pos:] if parts else text
+    return "".join(parts) + text[pos:] if parts else text
 
 
 def path_of(path):
-    """A URL path as a lane may key it: a ';jsessionid=...' parameter (a cookie value carried in the path) is dropped
-    and a segment that holds an e-mail address becomes '{id}'."""
+    """A URL path as a lane may key it: every ';name=value' parameter is dropped (a session id carried in the path;
+    ';' may be written %3B) and a segment that holds an e-mail address becomes '{id}'."""
     out = []
     for seg in str(path).split("/"):
-        cut = seg.lower().find(";jsessionid=")
-        if cut >= 0:
-            seg = seg[:cut]
+        plain = seg.replace("%3B", ";").replace("%3b", ";")
+        if ";" in plain:
+            head, *params = plain.split(";")
+            kept = [p for p in params if "=" not in p and "%3d" not in p.lower()]
+            if len(kept) != len(params):
+                seg = ";".join([head] + kept)
         out.append("{id}" if hide_emails(seg) != seg else seg)
     return "/".join(out)
+
+
+def _split_url(url):
+    """(scheme, host with its port, rest) of an absolute URL, the user part removed; None when the URL has no usable
+    host or when one cannot tell where a user part ends (a password with '#', '?' or '/' in it). No part of a user
+    part is ever returned."""
+    scheme, sep, rest = url.partition("://")
+    end = min([i for i in (rest.find(c) for c in "/?#") if i >= 0], default=len(rest))
+    authority, tail = rest[:end], rest[end:]
+    host = authority.rsplit("@", 1)[-1]
+    name, colon, port = host.rpartition(":")
+    if not colon or "]" in port:
+        name, port = host, ""
+    if not sep or not name or not all(c.isalnum() or c in ".-_[]:{}$" for c in name):
+        return None
+    if port and not (port.isascii() and port.isdigit()) and not port.startswith(("{", "${")):
+        return None
+    if "@" in tail:  # a later '@': only a plain dotted host followed by a path is certainly not a cut user part
+        plain = not port and ("." in name or name == "localhost" or name.startswith("["))
+        if "@" in authority or not tail.startswith("/") or not plain:
+            return None
+    return scheme, host, tail
 
 
 # ------------------------------------------------------------------------------------------------ masking
 
 def _userinfo_spans(text):
-    pos = 0
+    pos, n = 0, len(text)
     while True:
         i = text.find("://", pos)
         if i < 0:
             return
         start = pos = i + 3
-        last = -1
-        for j in range(start, min(len(text), start + _PASSWORD_MAX)):
+        inside = last = -1  # the last '@' of the authority, and of the whole literal
+        authority = True
+        j = start
+        while j < min(n, start + _PASSWORD_MAX):
             c = text[j]
             if c == "@":
                 last = j
-            elif c in "/?#\"'`<>\\" or c.isspace():
+                if authority:
+                    inside = j
+            elif c in "/?#":
+                authority = False
+            elif c in "\"'`<>\\" or c.isspace() or (c == ":" and text.startswith("//", j + 1)):
                 break
-        if last > start:
-            yield start, last
+            j += 1
+        end = inside
+        if last > inside and _split_url("x://" + text[start:j]) is None:
+            end = last  # where the user part ends cannot be told: cover up to the last '@'
+        if end > start:
+            yield start, end
 
 
 def _query_spans(text):
@@ -156,43 +208,136 @@ def _query_spans(text):
             yield start, end
 
 
+def _quoted_end(text, start, stop, quote, escapes):
+    """Where the literal that begins at start ends: the closing quote, written after as many backslashes as the opening
+    one (escaped JSON inside a string) or bare; a line end; else stop."""
+    j = start
+    while j < stop:
+        c = text[j]
+        if c == "\\":
+            k = j
+            while k < stop and text[k] == "\\":
+                k += 1
+            if k < stop and text[k] == quote:
+                if escapes and k - j == escapes:
+                    return j
+                if not escapes and not (k - j) % 2:
+                    return k
+                k += 1
+            j = k
+        elif c == quote or c == "\n":
+            return j
+        else:
+            j += 1
+    return stop
+
+
+def _operand_end(text, start, stop):
+    """The end of one expression: the first ',', ';', '+', line end or unmatched closing bracket outside its own
+    brackets and literals."""
+    depth, j = 0, start
+    while j < stop:
+        c = text[j]
+        if c in "\"'`":
+            j = _quoted_end(text, j + 1, stop, c, 0) + 1
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if not depth:
+                break
+            depth -= 1
+        elif c == "\n" or (not depth and c in ",;+"):
+            break
+        j += 1
+    return min(j, stop)
+
+
+def _concatenated(text, pos, stop):
+    """The operands of '+ x + y' that start at pos."""
+    while True:
+        while pos < stop and text[pos].isspace():
+            pos += 1
+        if pos >= stop or text[pos] != "+":
+            return
+        pos += 1
+        while pos < stop and text[pos].isspace():
+            pos += 1
+        end = _operand_end(text, pos, stop)
+        yield pos, end
+        pos = end
+
+
 def _named_spans(rx, text):
-    """The value after a credential-like name: a quoted literal (to its closing quote on the same line), or after '='
-    an unquoted run."""
+    """The value after a credential-like name: a quoted literal (to its closing quote on the same line, escaped quotes
+    skipped, and what is concatenated to it), a whole list, or after '=' an unquoted run."""
     done, n = 0, len(text)
     for g, m in safety.finditer(rx, text):
         start = g + len(m.group(0))
         if start < done or start >= n:
             continue
         stop = min(n, start + _VALUE_MAX)
-        if text[start] in "\"'`":
-            quote, start = text[start], start + 1
-            end = text.find(quote, start, stop)
-            if end < 0:
-                end = stop
-            line_end = text.find("\n", start, end)
-            if line_end >= 0:
-                end = line_end
+        first = start
+        while first < stop and text[first] == "\\":
+            first += 1
+        if first < stop and text[first] in "\"'`":
+            end = _quoted_end(text, first + 1, stop, text[first], first - start)
+            done = max(end, first + 1)
+            if end > first + 1:
+                yield first + 1, end
+            for s, e in _concatenated(text, end + (first - start) + 1, stop):
+                done = e
+                yield s, e
+        elif text[start] == "[":
+            end = _operand_end(text, start, stop)
+            done = end
+            yield start, end
         elif m.group(1) == "=":
             end = start
             while end < stop and text[end] not in "&\"'`;,<>" and not text[end].isspace():
                 end += 1
-        else:
+            done = end
+            if end > start:
+                yield start, end
+
+
+def _scheme_spans(text):
+    """The credential concatenated to a "Basic " or "Bearer " literal."""
+    done, n = 0, len(text)
+    for g, m in safety.finditer(_SCHEME, text):
+        start = g + len(m.group(0)) + 1
+        if start < done:
             continue
-        done = max(end, start)
-        if end > start:
-            yield start, end
+        for s, e in _concatenated(text, start, min(n, start + _VALUE_MAX)):
+            done = e
+            yield s, e
+
+
+def _stars(text, spans):
+    """text with the spans as '*', the same length with the same line feeds."""
+    parts, pos = [], 0
+    for start, end in sorted(spans):
+        start = max(start, pos)
+        if end <= start:
+            continue
+        parts.append(text[pos:start])
+        parts.append("\n".join("*" * len(piece) for piece in text[start:end].split("\n")))
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts)
 
 
 def mask(text, *, html=False):
     """A copy of text for excerpts, the same length with the same line feeds: e-mail addresses, the user part of a
-    URL, query values and the values named like a credential (in HTML also value= and content= attributes) are '*'.
-    A secret of safety.SECRET_PATTERNS that such a span touches is covered whole, so no part of it is left that the
-    patterns would no longer recognise."""
+    URL, query values, the values named like a credential and what is concatenated to "Basic " or "Bearer " (in HTML
+    also value= and content= attributes) are '*'. A secret of safety.SECRET_PATTERNS that such a span touches is
+    covered whole, so no part of it is left that the patterns would no longer recognise. It is a second layer: a value
+    under a name it does not know stays, which is why analyze() keeps matched expressions only."""
     spans = list(_email_spans(text))
     spans += _userinfo_spans(text)
     spans += _query_spans(text)
     spans += _named_spans(_SECRET_NAME, text)
+    spans += _scheme_spans(text)
     if html:
         spans += _named_spans(_HTML_VALUE, text)
     if not spans:
@@ -207,32 +352,40 @@ def mask(text, *, html=False):
         k = bisect.bisect_left(starts, e) - 1
         if k >= 0 and reach[k] > s:
             spans.append((s, e))
-    spans.sort()
+    return _stars(text, spans)
+
+
+def _excerpt_text(text, keep, hide, html=False):
+    """The copy of text that is registered for excerpts: spaces everywhere but in the keep spans; there, the mask, every
+    secret pattern and the hide spans apply."""
+    if not keep:
+        return ""
+    secrets = [(s, e) for s, e, _ in safety.Prepared(text)._secret_spans()]
+    covered = _stars(mask(text, html=html), secrets + list(hide))
     parts, pos = [], 0
-    for start, end in spans:
-        start = max(start, pos)
-        if end <= start:
-            continue
-        parts.append(text[pos:start])
-        parts.append("\n".join("*" * len(piece) for piece in text[start:end].split("\n")))
-        pos = end
-    parts.append(text[pos:])
+    for start, end in sorted(keep) + [(len(text), len(text))]:
+        if start > pos:
+            parts.append("\n".join(" " * len(piece) for piece in text[pos:start].split("\n")))
+            pos = start
+        if end > pos:
+            parts.append(covered[pos:end])
+            pos = end
     return "".join(parts)
 
 
 # ------------------------------------------------------------------------------------------------ one text
 
 class _Text:
-    """One text being scanned: where its records point and how they are emitted."""
+    """One text being scanned: the records found, the spans their excerpts may show, and how they are emitted."""
 
     def __init__(self, text, path, digest, em, embedded, replaced, html=False):
         self.text = safety.clean_text(text)
-        self.path, self.digest, self.em, self.embedded = path, digest, em, embedded
+        self.path, self.digest, self.em, self.embedded, self.html = path, digest, em, embedded, html
         self.coverage = "partial" if replaced else "complete"
         self.limitations = (safety.UTF8_NOTE,) if replaced else ()
         self.breaks = None
-        self.seen = set()
-        em.text(path, mask(self.text, html=html))
+        self.found, self.keep, self.hide = {}, [], []
+        self.left_out = 0  # path literals that name a file on a computer
 
     def line(self, offset):
         if self.embedded:
@@ -245,13 +398,21 @@ class _Text:
             self.breaks = breaks
         return bisect.bisect_left(self.breaks, offset) + 1
 
-    def emit(self, kind, key, claim, offset, data, basis="observed"):
-        if (kind, key) in self.seen:  # one record per key and text: the first occurrence
+    def add(self, kind, key, claim, offset, data, spans, hide=(), basis="observed"):
+        if (kind, key) in self.found:  # one record per key and text: the first occurrence
             return
-        self.seen.add((kind, key))
         self.em.budget.check_time()
-        self.em.emit(kind, key, claim, path=self.path, digest=self.digest, basis=basis, line=self.line(offset),
-                     col=offset, data=data, coverage=self.coverage, limitations=self.limitations)
+        self.found[kind, key] = (claim, offset, data, basis)
+        self.keep += spans
+        self.hide += hide
+
+    def flush(self):
+        """Register the copy that holds the matched expressions, then emit the records."""
+        self.em.text(self.path, _excerpt_text(self.text, self.keep, self.hide, self.html))
+        for (kind, key), (claim, offset, data, basis) in self.found.items():
+            self.em.budget.check_time()
+            self.em.emit(kind, key, claim, path=self.path, digest=self.digest, basis=basis, line=self.line(offset),
+                         col=offset, data=data, coverage=self.coverage, limitations=self.limitations)
 
     def matches(self, rx):
         for i, (g, m) in enumerate(safety.finditer(rx, self.text)):
@@ -286,10 +447,13 @@ def _plain_path(path, limit=300):
 
 
 def _host(url):
-    """The host of a URL literal, or None when it has none that can be trusted."""
+    """The host of an absolute or protocol-relative URL literal, or None when it has none that can be trusted."""
+    parts = _split_url("https:" + url if url.startswith("//") else url)
+    if parts is None:
+        return None
+    url = parts[0] + "://" + parts[1]
     try:
-        parts = urlsplit(url)
-        parts.port  # noqa: B018 - raises for a port that is not a number
+        urlsplit(url).port  # noqa: B018 - raises for a port that is not a number
     except ValueError:
         return None
     host = keys.url_host(url)
@@ -304,6 +468,8 @@ def _call_target(value, quote):
     if value.startswith("/") and not value.startswith("//"):
         host, path = None, value
     elif value.startswith(("https://", "//")):
+        if _split_url("https:" + value if value.startswith("//") else value) is None:
+            return None  # no host, or a user part that may reach into the path
         host, path = _host(value), keys.url_path(value)
         if not (path.startswith("/api") or (path.startswith("/v") and path[2:3].isdigit())):
             return None
@@ -313,14 +479,51 @@ def _call_target(value, quote):
     return (path, host) if path and _plain_path(path) else None
 
 
-def _api_call(t, offset, method, target):
+def _hidden_in_url(value, offset):
+    """The spans of a URL or path literal (which starts at offset) that an excerpt covers: the query, the fragment,
+    ';name=value' parameters, and everything from the first interpolation that is more than a dotted name."""
+    spans, plain, pos = [], value, 0
+    while True:
+        i = plain.find("${", pos)
+        if i < 0:
+            break
+        j = plain.find("}", i + 2)
+        name = plain[i + 2:j].replace("?.", ".") if j >= 0 else ""
+        if not name or not all(c.isalnum() or c in "_$." for c in name):
+            spans.append((i + 2, len(value)))
+            break
+        plain = plain[:i] + "x" * (j + 1 - i) + plain[j + 1:]
+        pos = j + 1
+    cut = min([i for i in (plain.find("?"), plain.find("#")) if i >= 0], default=-1)
+    if cut >= 0:
+        spans.append((cut + 1, len(value)))
+    i = plain.find(";")
+    while i >= 0:
+        end = plain.find("/", i)
+        end = len(value) if end < 0 else end
+        if "=" in plain[i:end]:
+            spans.append((i + 1, end))
+        i = plain.find(";", end)
+    return [(offset + s, offset + e) for s, e in spans if e > s]
+
+
+def _api_call(t, offset, method, target, spans, hide):
     path, host = target
     key = keys.route_key(method, path_of(path))
-    t.emit("web.api-call", key, f"The code calls {key}.", offset, {"host": host})
+    t.add("web.api-call", key, f"The code calls {key}.", offset, {"host": host}, spans, hide)
 
 
 def _api_calls(t):
     used = set()  # offsets of the literals a call has taken
+
+    def call(g, m, method, first=1, check=True):
+        value, quote, at = _literal(m, first)
+        target = _call_target(value, quote)
+        used.add(g + at)
+        if target is None or not check:
+            return
+        _api_call(t, g, method, target, [(g, g + len(m.group(0)))], _hidden_in_url(value, g + at))
+
     for g, m in t.matches(_FETCH):
         if t.before(g) in _WORD:
             continue
@@ -333,31 +536,33 @@ def _api_calls(t):
         tail = t.text[end:end + 600]
         close = tail.find(")")
         found = _METHOD.search(tail if close < 0 else tail[:close])
-        _api_call(t, g, found.group(1) if found else None, target)
+        spans = [(g, end)] + ([(end + found.start(), end + found.end())] if found else [])
+        _api_call(t, g, found.group(1) if found else None, target, spans, _hidden_in_url(value, g + at))
     for g, m in t.matches(_VERB_CALL):
-        value, quote, at = _literal(m, 2)
-        target = _call_target(value, quote)
-        used.add(g + at)
-        if target is not None:
-            _api_call(t, g, m.group(1), target)
+        call(g, m, m.group(1), 2)
     for g, m in t.matches(_XHR):
         method = (m.group(1) or m.group(2) or m.group(3)).upper()
-        value, quote, at = _literal(m, 4)
-        target = _call_target(value, quote)
-        used.add(g + at)
-        if target is not None and method in keys.METHODS:
-            _api_call(t, g, method, target)
+        call(g, m, method, 4, method in keys.METHODS)
     for g, m in t.matches(_ABSOLUTE):
-        value, quote, at = _literal(m)
-        if g + at in used:
-            continue
-        target = _call_target(value, quote)
-        if target is not None:
-            _api_call(t, g, None, target)
+        if g + _literal(m)[2] not in used:
+            call(g, m, None)
 
 
-def _route(t, offset, value, relative):
+def _is_file_path(value):
+    """A literal that names a file on a computer: a drive prefix, a backslash, a file: URL, or /Users/<name>/ with
+    more below it (a route parameter in the name's place keeps it a route)."""
+    s = value.lstrip("/")
+    if "\\" in value or s[:5].lower() == "file:" or (s[:1].isalpha() and s[1:2] in (":", "|") and s[2:3] == "/"):
+        return True
+    parts = [p for p in value.split("/") if p]
+    return value.startswith("/Users/") and len(parts) > 2 and parts[1][0] not in ":{[*$<("
+
+
+def _route(t, offset, value, relative, spans):
     """One web.route from a path literal; a path without a leading '/' only when `relative` allows it."""
+    if _is_file_path(value):
+        t.left_out += 1
+        return
     if not _plain_path(value, 200) or "://" in value or value.startswith(("//", "./", "../", "#")):
         return
     data = {}
@@ -366,7 +571,9 @@ def _route(t, offset, value, relative):
             return
         data = {"relative": True}
     key = keys.path_template(path_of(value))
-    t.emit("web.route", key, f"The app has the route {key}.", offset, data)
+    at = t.text.find(value, offset, spans[-1][1]) if value else -1
+    t.add("web.route", key, f"The app has the route {key}.", offset, data, spans,
+          _hidden_in_url(value, at) if at >= 0 else [])
 
 
 def _routes(t):
@@ -374,46 +581,52 @@ def _routes(t):
         if t.before(g) in _WORD:
             continue
         value, quote, _ = _literal(m)
-        _route(t, g, _interpolate(value) if quote == "`" else value, True)
+        _route(t, g, _interpolate(value) if quote == "`" else value, True, [(g, g + len(m.group(0)))])
+    for g, m in t.matches(_PATH_BACKSLASH):
+        if t.before(g) not in _WORD:
+            t.left_out += 1
     for g, m in t.matches(_JSX_ROUTE):
-        value = _literal(m)[0]
+        value, _, at = _literal(m)
         if value.startswith("/"):
-            _route(t, g, value, False)
+            name = g + m.group(0).rfind("path", 0, at)
+            _route(t, g, value, False, [(g, g + len("<Route")), (name, g + len(m.group(0)))])
     manifest = next(t.matches(_MANIFEST), None)
     if manifest is not None:
         for g, m in t.matches(_MANIFEST_KEY):
             if g > manifest[0]:
-                _route(t, g, m.group(1) or m.group(2), False)
+                _route(t, g, m.group(1) or m.group(2), False, [(g, g + len(m.group(0)))])
     for g, m in t.matches(_NEXT_ASSIGN):
         start = g + len(m.group(0))
         found = _NEXT_PAGE.search(t.text, start, start + 4096)
         if found:
-            _route(t, found.start(), found.group(1), False)
+            _route(t, found.start(), found.group(1), False, [found.span()])
 
 
-def _flag(t, offset, name):
+def _flag(t, offset, name, end):
     if 0 < len(name) <= 100 and all(c in _NAME_CHARS or c == "$" for c in name):
-        t.emit("web.flag", name, f"The code checks the feature flag {name}.", offset, {}, basis="inferred")
+        t.add("web.flag", name, f"The code checks the feature flag {name}.", offset, {}, [(offset, end)],
+              basis="inferred")
 
 
 def _flags(t):
     for g, m in t.matches(_FLAG_CALL):
         if t.before(g) not in _WORD:
-            _flag(t, g, _literal(m)[0])
+            _flag(t, g, _literal(m)[0], g + len(m.group(0)))
     library = any(any(name in _literal(m)[0].lower() for name in _FLAG_LIBRARIES) for _, m in t.matches(_FLAG_LIB))
     if not library:
         return
     for g, m in t.matches(_FLAGS_DOT):
         after = t.text[g + len(m.group(0)):g + len(m.group(0)) + 1]
         if t.before(g) not in _WORD and after != "(" and m.group(1) != "length":
-            _flag(t, g, m.group(1))
+            _flag(t, g, m.group(1), g + len(m.group(0)))
 
 
-def _i18n_key(t, offset, key):
+def _i18n_key(t, offset, key, end):
     parts = key.split(".")
     if len(parts) < 2 or len(key) > 150 or not all(p and all(c in _KEY_PART for c in p) for p in parts):
         return
-    t.emit("web.i18n-key", key, f"The code uses the translation key {key}.", offset, {"namespace": parts[0]})
+    t.add("web.i18n-key", key, f"The code uses the translation key {key}.", offset, {"namespace": parts[0]},
+          [(offset, end)])
 
 
 def _i18n(t):
@@ -423,37 +636,52 @@ def _i18n(t):
             continue
         if before == "." and not (t.text[max(0, g - 5):g] == "i18n." and t.before(g - 5) not in _WORD - {"$"}):
             continue
-        _i18n_key(t, g, _literal(m)[0])
+        start = g - 1 if before == "$" else g
+        if before == ".":
+            start = g - 5 - (t.before(g - 5) == "$")
+        _i18n_key(t, start, _literal(m)[0], g + len(m.group(0)))
     for g, m in t.matches(_FORMAT_MESSAGE):
-        _i18n_key(t, g, _literal(m)[0])
+        _i18n_key(t, g, _literal(m)[0], g + len(m.group(0)))
 
 
 def _markers(t, source):
     for marker, name in _MARKERS:
         offset = t.text.find(marker)
         if offset >= 0:
-            t.emit("web.framework", name, f"The app uses {_FRAMEWORK_NAMES[name]}.", offset, {"from": source})
+            t.add("web.framework", name, f"The app uses {_FRAMEWORK_NAMES[name]}.", offset, {"from": source},
+                  [(offset, offset + len(marker))])
 
 
 # ------------------------------------------------------------------------------------------------ public
 
-def analyze(text, path, digest, em, *, embedded=False, replaced=False, source="bundle"):
+def analyze(text, path, digest, em, *, embedded=False, replaced=False, source="bundle", markers=True):
     """Emit the web.* facts of one JavaScript text (6.5): routes, API calls, flags, translation keys and framework
-    markers. path and digest are those of the file the text is, or is inside of. It registers the masked text with
-    em.text(path, ...) itself and emits with line= and col=; with embedded=True (a sourcesContent entry, an inline
-    script) line is null. replaced=True (undecodable bytes) marks every record partial. source is the framework
-    markers' data.from: "bundle", or "html" for a script inside an .html file."""
+    markers. path and digest are those of the file the text is, or is inside of. It scans, registers with
+    em.text(path, ...) a copy that holds the matched expressions only (see the module docstring) and emits with line=
+    and col=; with embedded=True (a sourcesContent entry, an inline script) line is null. replaced=True (undecodable
+    bytes) marks every record partial. source is the framework markers' data.from: "bundle", or "html" for a script
+    inside an .html file. markers=False leaves the framework markers out (the caller has read them from the whole file).
+
+    Returns the number of path literals that name a file on a computer and were not recorded as routes; the caller
+    notes it. Not seen: a method: more than 600 characters after the URL of a fetch (the call is then ANY). When the
+    time limit stops the scan of a text, none of its records is emitted."""
     t = _Text(text, path, digest, em, embedded, replaced)
-    _markers(t, source)
+    if markers:
+        _markers(t, source)
     _routes(t)
     _api_calls(t)
     _flags(t)
     _i18n(t)
+    t.flush()
+    return t.left_out
 
 
 def framework_markers(text, path, digest, em, *, source="html", replaced=False):
-    """Only the framework markers of a whole text (an .html file), with their line numbers."""
-    _markers(_Text(text, path, digest, em, False, replaced, html=True), source)
+    """Only the framework markers of a whole text (an .html file), with their line numbers; the excerpt of each is the
+    marker token alone."""
+    t = _Text(text, path, digest, em, False, replaced, html=True)
+    _markers(t, source)
+    t.flush()
 
 
 def is_hermes(data):
@@ -469,17 +697,18 @@ def emit_hermes(path, digest, em):
 
 def endpoint_literals(text):
     """(offset, literal) of every quoted literal that starts http://, https://, /api/ or /v<digit>/, in text order.
-    The user part of a URL, the query and the fragment are removed and an e-mail segment is '{id}'; the offset is
-    that of the opening quote. For lanes that record endpoint strings."""
+    The user part of a URL, the query, the fragment and ';name=value' parameters are removed and an e-mail segment is
+    '{id}'; a URL whose user part cannot be told from its host or path is left out. The offset is that of the opening
+    quote. A caller that wants an excerpt shall register mask(text) with em.text, never the text itself (or use
+    analyze(), whose excerpts hold matched expressions only)."""
     for g, m in safety.finditer(_ENDPOINT, text):
-        value = (m.group(1) or m.group(2) or m.group(3)).split("#", 1)[0].split("?", 1)[0]
-        scheme, sep, rest = value.partition("://")
-        if sep:
-            netloc, slash, tail = rest.partition("/")
-            netloc = netloc.rsplit("@", 1)[-1]
-            if not netloc:
+        value = m.group(1) or m.group(2) or m.group(3)
+        if "://" in value:
+            parts = _split_url(value)
+            if parts is None:
                 continue
-            value = scheme + sep + netloc + slash + path_of(tail)
+            scheme, host, tail = parts
+            value = f"{scheme}://{host}" + path_of(tail.split("#", 1)[0].split("?", 1)[0])
         else:
-            value = path_of(value)
+            value = path_of(value.split("#", 1)[0].split("?", 1)[0])
         yield g, value
