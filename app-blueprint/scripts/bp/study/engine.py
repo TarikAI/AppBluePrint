@@ -11,7 +11,11 @@ built is simply not passed. This module never runs, loads or imports the target,
 subprocess: whether a folder is tracked by git is decided by the caller (`tracked`).
 """
 import hashlib
+import math
 import os
+import re
+import stat
+import unicodedata
 from pathlib import Path
 
 from bp import core, evidence
@@ -25,7 +29,10 @@ OWN_STATEMENT = "the user's own software"                    # --own
 PROJECT_STATEMENT = "own project"                            # the source lane on the project or a tracked folder in it
 AUTHORIZATION_MIN = 15
 STATEMENT_MAX = 500
+LANE_FILES = {"graph.json": "source"}   # the files a lane may hand over (Emitter.file) and the lane each belongs to
+LANE_FILE_DEPTH = 40
 NOTES_MAX = 200
+ARTIFACT_MAX = 255
 NOTE_LEN = 300
 NOT_AUTHORIZED = ('State that you may analyse this target: --authorization "I wrote this app" or "the vendor\'s '
                   'licence allows analysis" (or --own).')
@@ -89,13 +96,16 @@ class Target:
         self.on_skip = None
         self.on_note = None
         self._zip = None
+        self.listed = set()  # the paths files() gave: Emitter.file tells a path from other text by them
 
     def files(self):
         if self.kind != "folder":
-            return iter(())
+            return
         # the project's own .blueprint folder (the plan, state, studies) is never part of what a study reads
-        return safety.walk(self.path, self.budget, skip=self._skip, note=self._note,
-                           prune=(".blueprint",) if self.is_project_root else ())
+        for rel in safety.walk(self.path, self.budget, skip=self._skip, note=self._note,
+                               prune=(".blueprint",) if self.is_project_root else ()):
+            self.listed.add(rel)
+            yield rel
 
     def _skip(self, rel, reason, note=None):
         if self.on_skip is not None:
@@ -105,11 +115,14 @@ class Target:
         if self.on_note is not None:
             self.on_note(text)
 
-    def read(self, rel, cap):
+    def _locate(self, rel):
+        """The real path of rel ("." is a file target itself), or the Skip every way of looking at it gives; checks
+        the time limit."""
         if self.kind == "file":
             if rel != ".":
                 raise safety.Skip(safety.MISSING)
-            return safety.read_file(self.path, cap, self.budget)
+            self.budget.check_time()
+            return self.path
         if not evidence._safe_rel(rel) or rel == ".":
             raise safety.Skip("unsafe-path")
         full = self.path / rel
@@ -118,7 +131,19 @@ class Target:
         if not real.startswith(base.rstrip(os.sep) + os.sep):
             raise safety.Skip("unsafe-path")
         self.budget.check_time()
-        return safety.read_file(full, cap, self.budget)
+        return full
+
+    def read(self, rel, cap):
+        return safety.read_file(self._locate(rel), cap, self.budget)
+
+    def head(self, rel, n):
+        """The first n bytes of a file, at most 64 KiB, whatever its size (6.3 G2). The bytes count in bytesRead, and
+        a later read counts them again; the file is not counted as scanned."""
+        return safety.read_head(self._locate(rel), max(0, min(int(n), self.budget.limits["headBytes"])), self.budget)
+
+    def size_of(self, rel):
+        """The size of a file in bytes (6.3 G2): opens nothing and counts nothing."""
+        return safety.file_size(self._locate(rel))
 
     def zip(self):
         if self.kind != "file":
@@ -148,6 +173,18 @@ def _note_text(text):
     return safety.one_line(redact(safety.scrub(safety.clean_text(str(text)))[0]))[:NOTE_LEN]
 
 
+def _bare_name(v):
+    """True for a value that can be a file's name (6.3 G3): not blank once spaces and format characters are taken out,
+    not "." or "..", no drive prefix, at most 255 characters. Separators are refused by the record rules."""
+    if not isinstance(v, str) or len(v) > ARTIFACT_MAX or v in (".", "..") or re.match(r"[A-Za-z]:", v):
+        return False
+    return not all(c.isspace() or unicodedata.category(c) == "Cf" for c in v)
+
+
+class _TooLarge(Exception):
+    """A lane's file is over its cap (Emitter.file)."""
+
+
 class Emitter:
     """What a lane writes through (6.3). emit() builds a record with evidence.make_record and returns its id (the
     first of two records with one id wins); skip() counts a unit not read, by reason; note() adds a study note;
@@ -169,6 +206,10 @@ class Emitter:
         self._notes = set()
         self._dropped = set()
         self._scrubbed_path = False
+        self.lane = None       # the lane that is running (run_study): Emitter.file checks it
+        self.target = None     # the target it reads
+        self.lane_files = {}   # {name: text} for commit
+        self._named = set()
         self.coverage = evidence.empty_coverage()
 
     def text(self, path, text):
@@ -199,7 +240,10 @@ class Emitter:
         return shown
 
     def emit(self, kind, key, claim, *, path, digest, basis="observed", line=None, offset=None, excerpt=None,
-             data=None, limitations=(), coverage="complete", links=(), by=None, col=None):
+             data=None, limitations=(), coverage="complete", links=(), by=None, col=None, artifact=None):
+        """Store one record and return its id, or None when the record rules refuse a value. artifact (importers only,
+        6.3 G3) is stored as source.artifact in place of the target's name: a bare name (_bare_name); anything else is
+        refused like any bad value, never cut."""
         ready = False
         prepared = self._texts.get(path) if excerpt is None else None
         if prepared is not None and (line is not None or col is not None):
@@ -207,7 +251,10 @@ class Emitter:
                 excerpt, ready = (prepared.at(col) if col is not None else prepared.line(line)) or None, True
             except (TypeError, ValueError):
                 excerpt = None
-        src = {"artifact": self.artifact, "path": self._shown_path(path), "line": line, "offset": offset,
+        name = self.artifact
+        if artifact is not None:
+            name = artifact if _bare_name(artifact) else None  # None is refused below
+        src = {"artifact": name, "path": self._shown_path(path), "line": line, "offset": offset,
                "digest": digest, "excerpt": excerpt}
         try:
             rec = evidence.make_record(self.study, kind, key, claim, basis, src, data, limitations, coverage, links,
@@ -232,6 +279,79 @@ class Emitter:
         if len(ids) > 2 * cap:
             self._prune(kind, cap)
         return rid
+
+    def file(self, name, data):
+        """Hand the engine a JSON object to store beside the study's records (6.3 G1): written by commit in the same
+        locked step. True when it will be stored; False, with a study note, when it is over 32 MiB. Every string in it,
+        keys included, is scrubbed like any stored string, and a path is named as emit names it. A name off the list,
+        the wrong lane, a second call with one name, or a value that is not a JSON object is a bug of the lane."""
+        if not isinstance(name, str) or LANE_FILES.get(name) is None or LANE_FILES[name] != self.lane:
+            raise RuntimeError(f"the lane {self.lane!r} may not store the file {name!r}")
+        if name in self._named:
+            raise RuntimeError(f"the lane handed over {name} twice")
+        self._named.add(name)
+        if not isinstance(data, dict):
+            raise RuntimeError(f"{name} must be a JSON object")
+        cap = self.budget.limits["laneFileBytes"]
+        room, seen = [cap - 1], {}  # what is left of the cap; the file ends with a line feed
+        listed = self.target.listed if self.target is not None else ()
+
+        def spend(n):  # at least this many bytes of the file
+            room[0] -= n
+            if room[0] < 0:
+                raise _TooLarge
+
+        def spend_brackets(count, depth, more):  # brackets, line feeds, indentation and commas, as dump_json writes them
+            spend(2 + (count * (2 * depth + 2 + more) + 2 * (depth - 1) if count else 0))
+
+        def text(s):
+            spend(len(s) + 2)
+            out = seen.get(s)
+            if out is None:
+                path = s in self._alias or s in listed
+                out = seen[s] = safety.clean_text(self._shown_path(s)) if path else safety.final(safety.clean_text(s))
+            return out
+
+        def clean(v, depth):
+            if depth > LANE_FILE_DEPTH:
+                raise RuntimeError(f"{name} is nested deeper than {LANE_FILE_DEPTH} levels")
+            if isinstance(v, str):
+                return text(v)
+            if isinstance(v, dict):
+                spend_brackets(len(v), depth, 2)  # and ": " after each key
+                out, used = {}, {}
+                for k, x in v.items():
+                    if not isinstance(k, str):
+                        raise RuntimeError(f"{name} holds a key that is not text")
+                    key = first = text(k)
+                    while key in out:  # two keys that scrub to one text: both are kept
+                        n = used[first] = used.get(first, 1) + 1
+                        key = f"{first}~{n}"
+                    out[key] = clean(x, depth + 1)
+                return out
+            if isinstance(v, (list, tuple)):
+                spend_brackets(len(v), depth, 0)
+                return [clean(x, depth + 1) for x in v]
+            spend(1)
+            if v is None or isinstance(v, (bool, int)):
+                return v
+            if isinstance(v, float):
+                return v if math.isfinite(v) else None
+            raise RuntimeError(f"{name} holds a {type(v).__name__}, which is not JSON")
+        try:
+            cleaned = clean(data, 1)
+            try:
+                body = evidence.dump_json(cleaned)
+                size = len(body.encode("utf-8"))
+            except ValueError as e:  # a whole number too long to write: not a parse error of the target
+                raise RuntimeError(f"{name} holds a value that is too long to write ({type(e).__name__})") from None
+            if size > cap:
+                raise _TooLarge
+        except _TooLarge:
+            self.note(f"{name} is larger than {cap // safety.MIB} MiB and was not stored", force=True)
+            return False
+        self.lane_files[name] = body
+        return True
 
     def _prune(self, kind, cap):
         ids = sorted(self._kinds[kind])
@@ -403,12 +523,44 @@ def _cited(root):
     return cited
 
 
-def commit(root, study, records, replace=False):
+def _lane_file_path(folder, name):
+    """Where a lane's file goes. A folder in its place is write-failed, before anything is written; a link or a named
+    pipe there is removed itself, never opened or followed."""
+    path = folder / name
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError:
+        return path
+    if stat.S_ISDIR(mode) and not safety.is_link(path):
+        label = f".blueprint/studies/{folder.name}/{name}"
+        raise BlueprintError("write-failed", f"{label} is a folder; nothing was written", entry=label,
+                             next=f"move it away, then {core.AGAIN}")
+    return path
+
+
+def _remove_held(path):
+    try:
+        core._retry_windows(os.unlink, path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        label = f".blueprint/studies/{path.parent.name}/{path.name}"
+        raise BlueprintError("write-failed", f"cannot remove the old {label} ({e.strerror or e}); nothing was "
+                             "written", entry=label, next=f"make it writable, then {core.AGAIN}") from None
+
+
+def commit(root, study, records, replace=False, files=None):
     """Write a study in one step under core.state_lock (5.5): with replace, the old records that are cited (or all of
     them, when a citation source cannot be read) and not emitted again are kept with superseded: true; then
     evidence.jsonl, study.json (last, so a study.json always describes complete evidence) and the sharing
     .gitignore are written atomically, and the log line appended. A study that exists without replace is
-    study-exists, checked again inside the lock."""
+    study-exists, checked again inside the lock. files ({name: text}, the names of LANE_FILES) are a lane's own files:
+    written after evidence.jsonl and before study.json. An old file of that list is removed before anything is written,
+    given again or not, so at no point does an old one stand beside new evidence; when it cannot be removed, nothing
+    is written and the old study is whole."""
+    files = dict(files or {})
+    if not set(files) <= set(LANE_FILES):
+        raise RuntimeError("commit() takes only the files of LANE_FILES")
     sid = study["id"]
     new = {r["id"]: r for r in records}
     with core.state_lock(root):
@@ -416,6 +568,7 @@ def commit(root, study, records, replace=False):
         if (folder / evidence.STUDY_FILE).exists() and not replace:
             raise BlueprintError("study-exists", f"study {sid} exists already", entry=f"study {sid}",
                                  next=f"{core.AGAIN} with --replace to study it again, or with another --id")
+        places = {name: _lane_file_path(folder, name) for name in sorted(LANE_FILES)}
         if replace and folder.is_dir():
             cited = _cited(root)
             for old in evidence.load(root, sid):
@@ -424,7 +577,12 @@ def commit(root, study, records, replace=False):
                 new[old["id"]] = dict(old, superseded=True)
         out = evidence.sort_records(list(new.values()))
         study = dict(study, counts=evidence.counts_of(out))
+        evidence._ensure_dir(root, sid)  # a study folder that is a link is refused before anything in it is removed
+        for path in places.values():
+            _remove_held(path)
         evidence.write_records_held(root, sid, out)
+        for name in sorted(files):
+            evidence.write_text(places[name], files[name])
         evidence.write_study_held(root, study)
         evidence.sharing_held(root, sid, study["target"]["own"] is True)
         core.append_log(root, {"event": "study", "study": sid, "kind": study["kind"], "lanes": study["lanes"],
@@ -480,6 +638,7 @@ def run_study(root, kind, target_path, study_id=None, authorization=None, own=Fa
                   for lane in lanes]
     em = Emitter(sid, "." if target.kind == "folder" else target.name, budget,
                  f"tool:{lane_names[0] if lane_names else kind}@{TOOL_VERSION}")
+    em.target = target
     target.on_skip = em.skip
     target.on_note = em.note
     if target.hash_stopped:
@@ -491,6 +650,7 @@ def run_study(root, kind, target_path, study_id=None, authorization=None, own=Fa
     try:
         for lane, name in zip(lanes, lane_names):
             em.by = getattr(lane, "BY", None) or f"tool:{name}@{TOOL_VERSION}"
+            em.lane = name
             try:
                 lane.run(target, em, run_opts)
             except safety.Skip as e:
@@ -505,7 +665,7 @@ def run_study(root, kind, target_path, study_id=None, authorization=None, own=Fa
         target.close()
     records, coverage = em.finish()
     study = study_record(sid, kind, target, auth, mine, lane_names, limits, coverage, records, at=started)
-    return commit(root, study, records, replace)
+    return commit(root, study, records, replace, em.lane_files)
 
 
 # ------------------------------------------------------------------------------------------------ manifest_facts
