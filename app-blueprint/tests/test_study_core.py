@@ -7,6 +7,7 @@ and lanes arriving one by one. CLI tests run the launcher of a copy of the skill
 workstream's files and the stand-ins they name (isolated_launcher), so they hold whatever sibling modules exist.
 """
 import atexit
+import contextlib
 import errno
 import io
 import json
@@ -337,7 +338,7 @@ class ScrubTest(unittest.TestCase):
     def test_every_pattern_starts_with_a_literal(self):
         for name, rx in safety.SECRET_PATTERNS.items():
             body = rx[4:] if rx.startswith("(?i)") else rx
-            self.assertTrue(re.match(r"[A-Za-z0-9-]|\[[a-z]{2}\]", body), name)
+            self.assertTrue(re.match(r"[A-Za-z0-9:-]|\[[a-z]{2}\]", body), name)
         self.assertEqual(set(safety.SECRET_PATTERNS) >= set(FT.SECRET_REGEXES), True)
 
     def test_the_pathological_line_stays_under_the_time_bound(self):
@@ -351,6 +352,86 @@ class ScrubTest(unittest.TestCase):
             sum(1 for _ in safety.finditer(rx, text))
         safety.excerpt(text, len(text) // 2)
         self.assertLess(time.monotonic() - started, 10.0)
+
+
+class UrlPasswordTest(TempProject):
+    """Engine round A, item 5: the password of a URL with userinfo."""
+
+    PW = "fixture-pw-9"
+    MARK = "<secret:url-password>"
+
+    def test_the_scheme_the_user_and_the_host_stay(self):
+        for scheme in ("postgres", "https", "redis", "mongodb+srv", "amqps", "git+ssh", "jdbc:postgresql", "S3"):
+            for user in ("bob", "", "b%40b", "me@corp"):
+                out, found = safety.scrub(f'x = "{scheme}://{user}:{self.PW}@db.example.test:5432/app?x=1"; y')
+                self.assertEqual((out, found), (f'x = "{scheme}://{user}:{self.MARK}@db.example.test:5432/app?x=1"; y',
+                                                ["url-password"]))
+        for pw in ("a:b", "a@b", "a%2Fb", "$ecret", "{x", "p{ab}", "%sx", "a" + BS + BS + "b", "123", "\u00e9"):
+            self.assertEqual(safety.scrub(f"a://b:{pw}@h/")[0], f"a://b:{self.MARK}@h/", pw)
+        two = f"a://b:{self.PW}@h1/x a://c:{self.PW}@h2;e://f:{self.PW}@h3"
+        self.assertEqual(safety.scrub(two), (two.replace(self.PW, self.MARK), ["url-password"] * 3))
+
+    def test_what_is_no_password(self):
+        for ok in ("http://localhost:3000/x@y", "http://h:80?mail=a" + "@b.test", "https://bob@h/x", "https://h/a:b@c",
+                   "http://[::1]:80/@x", "a://b:@h", "mailto:a:b@c", "see http://h:80 or a:b@c", "x: //b:c@d",
+                   "npm://@scope/x@1:2", 'f("http://h:80", "a@' + 'b.test")', "://b:c@d",
+                   "pg://${user}:${pass}@${host}", "pg://{u}:{p.word}@{h}", "pg://{{u}}:{{p}}@h", "pg://%s:%s@%s",
+                   "pg://%(u)s:%(p)s@h"):
+            self.assertEqual(safety.scrub(ok), (ok, []), ok)
+        self.assertNotIn("hunter2", safety.scrub('pg://u:${P||"hunter2"}@h pg://u:${P||hunter2}@h')[0].split(" ")[1])
+
+    def test_with_another_secret_inside(self):
+        key = FT.SECRETS["aws-key"]
+        self.assertEqual(safety.scrub(f"a://b:{key}@h"), ("a://b:<secret:aws-key>@h", ["aws-key"]))
+        self.assertEqual(safety.scrub(f"a://b:pre{key}.post@h")[0], f"a://b:{self.MARK}@h")
+        self.assertEqual(safety.scrub(f"a://{key}:{self.PW}@h")[0], f"a://<secret:aws-key>:{self.MARK}@h")
+
+    def test_the_authorization_statement(self):
+        """learn.redact takes a URL apart, so the password goes first."""
+        auth, _ = engine.authorize("web", False, False, f"The owner of https://bob:{self.PW}@localhost/m agreed.")
+        self.assertNotIn(self.PW, auth["statement"])
+
+    def test_every_route(self):
+        url = f"postgres://bob:{self.PW}@db.example.test/app"
+        raw = {"raw": url, "json": json.dumps(url)[1:-1], "escaped slashes": url.replace("/", BS + "/"),
+               "escaped twice": url.replace("/", BS * 3 + "/"), "in json": json.dumps({"u": url, "pem": "x"})}
+        for name, text in raw.items():
+            self.assertNotIn(self.PW, safety.scrub(text)[0], name)
+            self.assertNotIn(self.PW, safety.loose_excerpt(text), name)
+            self.assertNotIn(self.PW, json.dumps(json.loads(json.dumps(safety.final(text)))), name)
+            for col in range(len(text)):
+                got = safety.excerpt(text, col)
+                self.assertFalse(any(self.PW[i:] in got for i in range(4)), (name, col, got))
+        for size in (engine.NOTE_LEN, evidence.KEY_MAX, evidence.CLAIM_MAX, safety.LIMITS["excerpt"]):
+            for before in range(size - 45, size + 2):  # the cut falls at every place of the URL
+                text = "k" * (before - 1) + " " + url
+                rec = evidence.make_record("S-a", "note.x", text, text, "observed",
+                                           {"artifact": ".", "path": "a.txt", "line": 1, "offset": None, "digest": None,
+                                            "excerpt": text}, limitations=[text], data={"v": [text], text: 1}, by="agent:t")
+                self.assertNotIn(self.PW[:4], json.dumps(rec), before)
+                self.assertFalse(evidence._holds_secret(rec))
+                self.assertNotIn(self.PW[:4], engine._note_text(text))
+        rec = evidence.make_record("S-a", "note.x", "k", "c", "observed",
+                                   {"artifact": ".", "path": None, "line": None, "offset": None, "digest": None},
+                                   data={"v": [url] * 200}, by="agent:t")  # the cut of data
+        self.assertNotIn(self.PW, json.dumps(rec))
+
+    def test_no_file_of_a_study_holds_it(self):
+        url = f"https://bob:{self.PW}@host.example.test/m.js"
+        self.put("src/a.js", f"import '{url}'\n")
+
+        def run(target, em, opts):
+            em.text("a.js", (self.root / "src/a.js").read_text(encoding="utf-8"))
+            em.emit("stub.file", url, f"It loads {url}.", path="a.js", digest=None, line=1, data={"u": url})
+            em.note("saw " + url)
+            em.file("graph.json", {"unresolved": {"a.js": [url]}, url: 1})
+        engine.run_study(self.root, "source", self.root / "src", study_id="S-u", lanes=[lane_of(run)],
+                         authorization=f"The owner of {url} allowed this.")
+        stored = project_text(self.root)
+        self.assertIn(".blueprint/studies/S-u/graph.json", stored)
+        for name, text in stored.items():
+            self.assertNotIn(self.PW, text, name)
+        self.assertIn(self.MARK, stored[".blueprint/studies/S-u/graph.json"])
 
 
 class ExcerptTest(unittest.TestCase):
@@ -1116,6 +1197,8 @@ SECRET_CASES = {   # name -> extra worst cases beyond the generic three
             ("eyJ" + "a" * 12 + ".eyJ" + "a" * 12 + ".", "a", "!")],
     "stripe-live": [("sk_live_", "a", "!")], "slack": [("xoxb-", "a", "!")], "github-token": [("ghp_", "a", "!")],
     "bearer": [("bearer", " ", "x" * 16), ("Bearer ", "a", "!")],
+    "url-password": [("://", "a", "@"), ("a://b:", "a", "@"), ("a://b:", ":", "@"), ("a://", "@", ":"),
+                     ("a://b:", "{", "@"), ("a:" + BS, BS, "/"), ("a://b:<secret:", "a", ">@")],
 }
 
 
@@ -1483,8 +1566,12 @@ def _r2_patterns():
         safety._KEY_MARK.pattern: ("search", "-----BEGIN PGP PRIVATE KEY ", "A", "BLOCK-----"),
         cmd._DRIVE_PATH.pattern: ("search", "a:", "a", "/"),
         cmd._UNC_PATH.pattern: ("search", BS * 2, "a", BS),
-        cmd._TOKEN_SPLIT.pattern: ("sub", " ", " ", "a"),
-        cmd._ENDS.pattern: ("sub", ".", ".", "a"),
+        cmd._RUNS.pattern: ("sub", "/.", "/", "a"),
+        cmd._GOES_ON.pattern: ("sub", ".", ".", "a"),
+        engine._OLD_TRACES.pattern: ("fullmatch", "traces.1", "1", ".tmp"),
+        safety._URL_START.pattern: ("sub", "a:", BS, "/"),
+        safety._URL_AUTHORITY.pattern: ("match", "<secret:", "a", ">"),
+        safety._URL_HOLE.pattern: ("search", "${", "{", "}"),
         safety._KEY_LINE.pattern: ("fullmatch", "A", "A", "!"),
         safety._PGP_SUM.pattern: ("fullmatch", "=", "A", "!"),
     }
@@ -1501,11 +1588,22 @@ class MachinePatternTest(unittest.TestCase):
         root = Path(tempfile.gettempdir()) / "probe" / "proj"
         for prefix, filler, term in (("C:", "a", "!"), ("//", "a", " "), ("/home", "a", "/"), ("/a/", "b/", "c"),
                                      ("/users/", "x/", "y"), ("x:", "a", BS), (BS, BS, "a"), (BS * 2, "a", BS),
-                                     (root.as_posix(), "/", "x"), ("/a/b ", "/a/b ", "/c")):
+                                     (root.as_posix(), "/", "x"), ("/a/b ", "/a/b ", "/c"), ("/", "./", "x"),
+                                     (root.as_posix() + "x", "/", "x"), (root.as_posix() + "-", "a", "/")):
             for text in worst_cases(prefix, filler, term):
                 started = time.monotonic()
                 cmd.machine_path(root, text)
+                cmd.typed_path(root, text)
                 self.assertLess(time.monotonic() - started, 10, prefix)
+
+    def test_many_short_texts(self):
+        """1 ms for each text was too slow (PR #26, finding 9): 100,000 texts take well under 10 s."""
+        root = Path(tempfile.gettempdir()) / "probe" / "proj"
+        evidence.machine_path(root, "warm")
+        started = time.monotonic()
+        for i in range(100_000):
+            evidence.machine_path(root, f"GET /api/items/{i}/comments")
+        self.assertLess(time.monotonic() - started, 10)
 
 
 class ScrubLastTest(TempProject):
@@ -2235,3 +2333,275 @@ class ResolversTest(TempProject):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ------------------------------------------------------------------------------------------------ engine round A
+
+class MachineGuardTest(TempProject):
+    """Item 1f: nothing a lane gives the engine is stored when it names a known folder."""
+
+    def run_lane(self, run, target=None, **kw):
+        target = target or self.put("src/a.js", "a\n").parent
+        return engine.run_study(self.root, "source", target, study_id="S-g", own=True, lanes=[lane_of(run)], **kw)
+
+    def notes(self, s):
+        return [n for n in s["coverage"]["notes"] if "folder of this machine" in n]
+
+    def test_every_field_of_a_record(self):
+        place = self.root.as_posix() + "/x.js"
+        cases = {"key": {"key": place}, "claim": {"claim": f"It reads {place}."}, "excerpt": {"excerpt": f"see {place} now"},
+                 "data": {"data": {"a": [{"b": place}]}}, "data key": {"data": {place: 1}},
+                 "limitation": {"limitations": [f"not {place}"]}, "json text": {"data": {"j": json.dumps({"p": str(self.root)})}}}
+        ids = []
+
+        def run(target, em, opts):
+            for name, kw in cases.items():
+                kw = dict({"key": name, "claim": "C."}, **kw)
+                ids.append(em.emit("stub.file", kw.pop("key"), kw.pop("claim"), path="a.js", digest=None, **kw))
+                em.emit("stub.file", kw.get("key", place), "C.", path="a.js", digest=None)
+            em.text("a.js", f"open('{place}')\n")
+            ids.append(em.emit("stub.file", "by line", "C.", path="a.js", digest=None, line=1))
+            self.assertIsNotNone(em.emit("stub.file", "GET /etc/hosts", "A route.", path="a.js", digest=None))
+        s = self.run_lane(run)
+        self.assertEqual(ids, [None] * (len(cases) + 1))
+        self.assertEqual([r["key"] for r in evidence.load(self.root, "S-g")], ["GET /etc/hosts"])
+        self.assertEqual(self.notes(s), [f"{len(cases) + 1} records that named a folder of this machine were not stored"])
+        self.assertEqual(s["coverage"]["skipped"], {})
+        for name, text in project_text(self.root).items():
+            self.assertNotIn(self.root.as_posix(), text, name)
+
+    def test_the_excerpt_as_stored_is_what_counts(self):
+        """PR #26, finding 1: a long secret in front shrinks, and text far behind it comes into the excerpt."""
+        jwt = "eyJ" + "a" * 1200 + ".eyJ" + "b" * 40 + "." + "c" * 40
+        text = f"app.get('/x', h) // {jwt} {self.root.as_posix()}/private.txt"
+        got = []
+
+        def run(target, em, opts):
+            em.text("a.js", text)
+            got.append(em.emit("stub.file", "k", "C.", path="a.js", digest=None, line=1))
+        self.run_lane(run)
+        self.assertEqual(got, [None])
+
+    def test_the_studied_folder_outside_the_project(self):
+        outside = self.tmp / "other place" / "app"
+        self.put("a.js", "a\n", outside)
+        got = []
+
+        def run(target, em, opts):
+            got.append(em.emit("stub.file", f"{outside.as_posix()}/a.js", "C.", path="a.js", digest=None))
+            got.append(em.file("graph.json", {"files": [str(outside)]}))
+            self.assertTrue(evidence.machine_path(self.root, str(outside), target.folders))
+        self.run_lane(run, outside)
+        self.assertEqual(got, [None, False])
+
+    @unittest.skipIf(os.name == "nt", "links need a right on Windows")
+    def test_the_studied_folder_through_a_linked_parent(self):
+        real = self.tmp / "real" / "app"
+        self.put("a.js", "a\n", real)
+        os.symlink(self.tmp / "real", self.tmp / "link")
+        got = []
+
+        def run(target, em, opts):
+            for p in (self.tmp / "link" / "app", real):
+                got.append(em.emit("stub.file", f"{p}/a.js", "C.", path="a.js", digest=None))
+        self.run_lane(run, self.tmp / "link" / "app")
+        self.assertEqual(got, [None, None])
+
+    def test_a_graph_is_refused_whole(self):
+        place = self.root.as_posix() + "/x"
+        good = {"files": ["a.js"], "routes": {"a.js": ["GET /etc/hosts"]}}
+        for data in ({"files": [place]}, {place: 1}, {"m": {"a": [[{"b": place}]]}}):
+            got = []
+            s = self.run_lane(lambda target, em, opts: got.append(em.file("graph.json", dict(good, **data))), replace=True)
+            self.assertEqual(got, [False])
+            self.assertFalse((self.root / ".blueprint/studies/S-g/graph.json").exists())
+            self.assertEqual(self.notes(s), ["graph.json named a folder of this machine and was not stored"])
+        s = self.run_lane(lambda target, em, opts: got.append(em.file("graph.json", good)), replace=True)
+        self.assertEqual((got[-1], self.notes(s)), (True, []))
+
+    def test_the_note_is_kept_after_many_others_and_one_record_reads_well(self):
+        def run(target, em, opts):
+            for n in range(engine.NOTES_MAX + 5):
+                em.note(f"note {n}")
+            for _ in range(3):  # the same record three times is one record
+                em.emit("stub.file", str(self.root), "C.", path="a.js", digest=None)
+        self.assertEqual(self.notes(self.run_lane(run)), ["1 record that named a folder of this machine was not stored"])
+
+
+class PruneTest(TempProject):
+    """Item 3: Target.files(prune)."""
+
+    def target(self, **limits):
+        return engine.Target(self.root / "src", safety.Budget(limits or None), root=self.root)
+
+    def test_pruned_folders_are_not_listed_and_not_counted(self):
+        for rel in ("node_modules/a/1.js", "node_modules/a/2.js", "node_modules/b/node_modules/3.js", "lib/app.js",
+                    "lib/node_modules/4.js", "z.js", "vendor", "node_modules2/k.js"):
+            self.put("src/" + rel, "x")
+        t = self.target(files=4)
+        self.assertEqual(t.pruned, 0)
+        self.assertEqual(list(t.files({"node_modules", "vendor"})),
+                         ["lib/app.js", "node_modules2/k.js", "vendor", "z.js"])  # a file of that name is a file
+        self.assertEqual((t.pruned, t.budget.files_seen), (2, 4))
+        self.assertEqual(t.listed, {"lib/app.js", "node_modules2/k.js", "vendor", "z.js"})
+        t = self.target(files=4)
+        with self.assertRaises(safety.Stop):
+            list(t.files())
+        self.assertEqual(t.pruned, 0)
+        t = self.target()
+        self.assertEqual((len(list(t.files())), t.pruned), (8, 0))
+        list(t.files(["lib"]))
+        self.assertEqual((next(t.files(["lib"])), t.pruned), ("node_modules/a/1.js", 1))  # known with the first path
+
+    def test_a_stopped_listing_still_says_what_was_left_out(self):
+        for rel in ("a/1.js", "b/2.js", "z.js"):
+            self.put("src/" + rel, "x")
+        t = self.target(files=1)
+        with self.assertRaises(safety.Stop):
+            list(t.files({"a"}))
+        self.assertEqual(t.pruned, 1)
+
+    def test_a_text_is_not_a_set_of_names(self):
+        self.put("src/a.js", "x")
+        with self.assertRaises(TypeError):
+            list(self.target().files("node_modules"))
+
+    def test_version_control_folders_keep_their_note(self):
+        self.put("src/.git/x", "x")
+        t, notes = self.target(), []
+        t.on_note = notes.append
+        self.assertEqual((list(t.files({".git"})), t.pruned, notes), ([], 0, [safety.VCS_NOTE]))
+
+
+class TracesTest(TempProject):
+    """Item 4: the old traces go with the old graph."""
+
+    def study(self, name="one", graph=True, replace=False):
+        self.put("src/a.js", "a\n")
+
+        def run(target, em, opts):
+            em.emit("stub.file", name, "A file.", path="a.js", digest=None)
+            if graph:
+                em.file("graph.json", {"files": [name]})
+        return engine.run_study(self.root, "source", self.root / "src", study_id="S-t", own=True, replace=replace,
+                                lanes=[lane_of(run)])
+
+    def setUp(self):
+        super().setUp()
+        self.study()
+        self.folder = self.root / ".blueprint/studies/S-t"
+        for rel in ("traces/a.json", "traces/deep/b.json"):
+            self.put(rel, "{}", self.folder)
+
+    def names(self):
+        return sorted(p.name for p in self.folder.iterdir())
+
+    def test_they_are_removed(self):
+        for graph in (True, False):
+            self.put("traces/a.json", "{}", self.folder)
+            self.study("two", graph, replace=True)
+            self.assertEqual(self.names(), ["evidence.jsonl"] + ["graph.json"] * graph + ["study.json"])
+
+    def test_a_read_only_trace_goes_too(self):
+        os.chmod(self.folder / "traces/a.json", stat.S_IREAD)
+        self.study("two", replace=True)
+        self.assertEqual(self.names(), ["evidence.jsonl", "graph.json", "study.json"])
+
+    def refused(self, *patches, name="traces"):
+        before = project_text(self.root)
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            with self.assertRaises(BlueprintError) as cm:
+                self.study("two", replace=True)
+        self.assertEqual(cm.exception.error, "write-failed")
+        self.assertIn("nothing was written", cm.exception.message)
+        self.assertIn(name, cm.exception.message)
+        self.assertEqual(project_text(self.root), before)
+
+    def test_a_removal_that_fails_leaves_the_whole_old_study(self):
+        busy = OSError(errno.EBUSY, "Device or resource busy")
+        rename, unlink = os.rename, os.unlink
+
+        def no_rename(a, b, **kw):
+            if Path(a).name == "traces":
+                raise busy
+            return rename(a, b, **kw)
+
+        def no_unlink(p, *a, **kw):
+            if str(p).endswith("graph.json"):
+                raise busy
+            return unlink(p, *a, **kw)
+        self.refused(mock.patch.object(os, "rename", no_rename))
+        self.refused(mock.patch.object(os, "unlink", no_unlink), name="graph.json")  # the traces come back
+
+    @unittest.skipUnless(os.name == "nt", "an open file holds its folder on Windows only")
+    def test_a_trace_held_open_leaves_the_whole_old_study(self):
+        with open(self.folder / "traces/a.json", "rb"):
+            self.refused()
+
+    def test_a_link_is_refused_and_not_followed(self):
+        outside = self.tmp / "outside"
+        os.rename(self.folder / "traces", outside)
+        try:
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(outside), str(self.folder / "traces"))
+            else:
+                os.symlink(outside, self.folder / "traces", target_is_directory=True)
+        except OSError:
+            self.skipTest("no links here")
+        self.refused()
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ["a.json", "deep"])
+
+    def test_a_link_inside_is_removed_itself(self):
+        outside = self.tmp / "outside"
+        self.put("keep.txt", "keep", outside)
+        try:
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(outside), str(self.folder / "traces/link"))
+            else:
+                os.symlink(outside, self.folder / "traces/link", target_is_directory=True)
+        except OSError:
+            self.skipTest("no links here")
+        self.study("two", replace=True)
+        self.assertEqual(self.names(), ["evidence.jsonl", "graph.json", "study.json"])
+        self.assertEqual((outside / "keep.txt").read_text(encoding="utf-8"), "keep")
+
+    def test_a_write_that_fails_later_leaves_no_old_traces(self):
+        real = evidence.write_text
+
+        def write(path, text):
+            if path.name == "graph.json":
+                raise BlueprintError("write-failed", "disk full")
+            return real(path, text)
+        with mock.patch.object(evidence, "write_text", write), self.assertRaises(BlueprintError):
+            self.study("two", replace=True)
+        self.assertEqual(self.names(), ["evidence.jsonl", "study.json"])
+
+    def test_what_a_stopped_removal_left_goes_the_next_time(self):
+        self.put("traces.99-0123abcd.tmp/a.json", "{}", self.folder)
+        self.put("traces.mine", "keep", self.folder)
+        self.put("traces.mine.tmp", "keep", self.folder)
+        self.study("two", replace=True)
+        self.assertEqual(self.names(), ["evidence.jsonl", "graph.json", "study.json", "traces.mine", "traces.mine.tmp"])
+
+    def test_all_of_it_under_the_lock(self):
+        held, real = [], engine._drop
+
+        def watch(path):
+            held.append(bool(core._HELD))
+            return real(path)
+        with mock.patch.object(engine, "_drop", watch):
+            self.study("two", replace=True)
+        self.assertEqual(held, [True])
+
+
+class SecretSpansTest(unittest.TestCase):
+    """Item 2: the public name."""
+
+    def test_the_public_name_and_the_old_one(self):
+        p = safety.Prepared(f"a {FT.SECRETS['aws-key']} b")
+        self.assertEqual(p.secret_spans(), [(2, 22, "aws-key")])
+        self.assertEqual(p._secret_spans(), p.secret_spans())

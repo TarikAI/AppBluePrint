@@ -14,6 +14,7 @@ stderr) where every study is listed; a record that cannot be identified or rehas
 
 Imports core, version and study.safety only (contract 1.2); asar freshness reaches it through the resolvers table.
 """
+import functools
 import hashlib
 import json
 import math
@@ -1313,7 +1314,7 @@ def import_bundle(root, bundle):
     return dict(total, **parts)
 
 
-# ------------------------------------------------------------------------------------------------ paths on this machine in typed text
+# ------------------------------------------------------------------------------------------------ paths on this machine
 
 def _short_name(path):
     """The 8.3 short form of an existing path on Windows (what some programs and CI runners type), else None."""
@@ -1328,28 +1329,91 @@ def _short_name(path):
         return None
 
 
-def _spellings(path):
-    """Every way a folder can be typed: as given, absolute, resolved (long names), its 8.3 short form, each with
-    either separator and without a trailing separator. Very short forms (a drive, '/') are left out."""
+_RUNS = re.compile(r"/(?:\.?/)+")   # a run of separators, with "." segments between them
+_GOES_ON = re.compile(r"[\w~+@-]|\.[\w-]")   # what continues a folder's name: /srv/x is not /srv/xy or /srv/x.bak
+
+
+def _plain(text):
+    """text for comparing: every separator '/', runs of separators and '.' segments as one, any case on Windows."""
+    t = text.replace("\\", "/")
+    if "//" in t or "/./" in t:
+        t = _RUNS.sub("/", t)
+    return t.lower() if os.name == "nt" else t
+
+
+def folder_forms(folders):
+    """The texts by which names_folder() knows some folders of this machine: each folder as given, absolute, resolved
+    and, on Windows, in its 8.3 short form, all as _plain gives them. A folder two segments or more below its root is
+    known without its drive, so /c/Users/x and file:///C:/Users/x are found too; one of a single segment (/tmp, /proj)
+    is left out, except on Windows, where it counts with its drive. This is the only place that looks at the disk, and
+    only for the folders themselves."""
     forms = set()
-    for form in (str(path), os.path.abspath(str(path)), os.path.realpath(str(path)), _short_name(path)):
-        if form:
-            for f in (form, form.replace("\\", "/"), form.replace("/", "\\")):
-                f = f.rstrip("\\/")
-                if len(f) > 3:
-                    forms.add(f)
-    return forms
+    for folder in folders:
+        folder = str(folder)
+        if not folder or not os.path.isabs(folder):
+            continue
+        spelled = [folder, os.path.abspath(folder), _short_name(folder)]
+        try:
+            spelled.append(os.path.realpath(folder))
+        except (OSError, ValueError):
+            pass
+        for form in filter(None, spelled):
+            form = _plain(form).rstrip("/")
+            if os.name == "nt":
+                for device in ("/?/unc", "/?/"):  # \\?\UNC\host and \\?\C:, separators collapsed
+                    if form.startswith(device):
+                        form = form[len(device):]
+            drive, below = (form[:2], form[2:]) if os.name == "nt" and form[1:2] == ":" else ("", form)
+            depth = len([p for p in below.split("/") if p])
+            if depth >= 2:
+                forms.add(below)
+            elif depth and drive:
+                forms.add(form)
+    return tuple(sorted(f for f in forms if not any(f.startswith(g + "/") for g in forms)))
+
+
+@functools.lru_cache(maxsize=64)
+def _forms_of(folders):
+    return folder_forms(folders)
+
+
+def known_folders(root, folders=()):
+    """The forms (folder_forms) of this machine's folders that stored text must not name: the project root, each of
+    folders (what a study reads, Target.folders), the user's home and the temp folder. Built once for one set of
+    folders."""
+    import tempfile
+    given = [os.path.abspath(str(f)) if not os.path.isabs(str(f)) else str(f) for f in (root, *folders) if f]
+    return _forms_of((*given, os.path.expanduser("~"), tempfile.gettempdir(), os.environ.get("TEMP") or "",
+                      os.environ.get("TMP") or ""))
+
+
+def names_folder(text, forms):
+    """True when text holds one of the forms, up to the end of a segment. It may start anywhere, so nothing written in
+    front of it (file://, @fs, a loader's prefix, a quote) hides it. Linear, and nothing is looked up."""
+    t = _plain(text)
+    if "/" not in t:
+        return False
+    for form in forms:
+        i = t.find(form)
+        while i >= 0:
+            if not _GOES_ON.match(t, i + len(form)):
+                return True
+            i = t.find(form, i + 1)
+    return False
+
+
+def machine_path(root, text, folders=()):
+    """True when text names a place on THIS machine: it holds the project root, one of folders (a lane passes
+    Target.folders), the user's home or the temp folder, in any spelling folder_forms knows. The rule is on the text
+    alone: whether anything exists there is never asked, so the same bytes give the same evidence. A place outside
+    those folders (/etc/hosts, /users/public) is the target's own content and is no machine path. Not undone:
+    percent-encoding and '..'."""
+    return names_folder(str(text), known_folders(root, folders))
 
 
 _DRIVE_PATH = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]")       # 1. a Windows drive path, C:\ or C:/
 _UNC_PATH = re.compile(r"\\\\(?:[?.]\\|[A-Za-z0-9_.$-]{1,255}\\[A-Za-z0-9_.$-])")   # 2. \\host\share, \\?\, \\.\
-_TOKEN_SPLIT = re.compile(r"(?i:file://)|[\s\"'`(\[=]+")   # what a path in a sentence can follow
-_TOKEN_TRIM = ".,;:!?)]}>"
-_ENDS = re.compile(r"(?=[\s\"'`,;:!?)\]}>]|$|\.(?:\s|$))")   # where a path written in a sentence can end
-_MAX_PROBES = 50
-_NETWORK_FOLDERS = ("net", "network", "afs")   # in any case: looking inside them can contact another host
 _LOGIN_MIN = 3
-_PATH_MAX = 4096   # no path is longer without a \\?\ prefix, and normpath is quadratic on Python 3.10
 
 
 def _login_name():
@@ -1361,109 +1425,23 @@ def _login_name():
         return None
 
 
-def _deep_enough(folder):
-    """True when a folder lies at least two segments below the filesystem root (/workspace/proj; not /app or
-    /tmp)."""
-    return len(Path(os.path.abspath(folder)).parts) >= 3
-
-
-def _known_folders(root):
-    """The folders of this machine that typed text must not name: the project root, the home folder and the temp
-    folder, each only when it lies at least two segments below the filesystem root (/workspace/proj; not /app,
-    /tmp, /root)."""
-    import tempfile
-    out = []
-    for folder in (str(root), os.path.expanduser("~"), tempfile.gettempdir(), os.environ.get("TEMP"),
-                   os.environ.get("TMP")):
-        if folder and os.path.isabs(folder) and _deep_enough(folder) and folder not in out:
-            out.append(folder)
-    return out
-
-
-def _known_folder_hit(text, folders):
-    """Item 3: a known folder in any spelling (either separator, any case on Windows, 8.3 short and long forms) as a
-    whole-path prefix: not after a letter, digit, dot, '_', '~', '/', '\\' or '-' (a file:// URL is such a path too), and
-    followed by a separator, the end of the text, whitespace, a quote or closing punctuation."""
-    norm = str(text).replace("\\", "/")
-    if os.name == "nt":
-        norm = norm.lower()
-    for folder in folders:
-        for form in _spellings(folder):
-            form = form.replace("\\", "/")
-            form = form.lower() if os.name == "nt" else form
-            i = norm.find(form)
-            while i >= 0:
-                before = norm[i - 1] if i else " "
-                j = i + len(form)
-                starts = not (before.isalnum() or before in "._~/-") or norm[max(0, i - 7):i].lower() == "file://"
-                if starts and (norm[j:j + 1] == "/" or _ENDS.match(norm, j)):
-                    return True
-                i = norm.find(form, i + 1)
-    return False
-
-
 def _login_hit(text, login):
-    """Item 4: the login name (three characters or more) as the segment after a segment that is exactly Users or
-    exactly home, with at least one more segment after it: a folder of this user, not a route such as /users/me. The
-    login name is compared in any case on Windows, exactly elsewhere."""
+    """The login name (three characters or more) as the segment after a segment that is exactly Users or exactly home,
+    with at least one more segment after it: a folder of this user, not a route such as /users/me. The login name is
+    compared in any case on Windows, exactly elsewhere."""
     if not login or len(login) < _LOGIN_MIN:
         return False
     name = f"(?i:{re.escape(login)})" if os.name == "nt" else re.escape(login)
     return re.search(r"(?<![\w.~-])(?:Users|home)[\\/]{1,4}" + name + r"[\\/]{1,4}[^\s\"'`\\/]", str(text)) is not None
 
 
-def _local_token(token):
-    """True when a token may be looked up in the file system: it starts with one '/', has two segments or more, and
-    nothing in it can lead to another host. A backslash, a leading '//', anything Windows reads as a drive, UNC or
-    device path, the network folders (/net, /Network, /afs) and a token longer than any path are never looked up."""
-    if len(token) > _PATH_MAX:
-        return False
-    parts = [p for p in token.split("/") if p]
-    if not token.startswith("/") or token.startswith("//") or "\\" in token or len(parts) < 2:
-        return False
-    if os.path.splitdrive(token)[0] or os.path.splitdrive(os.path.normpath(token))[0]:
-        return False
-    walked = []  # by text only: every folder the lookup would pass, so /./net and /a/../net count as /net
-    for part in parts:
-        if part == "..":
-            del walked[-1:]
-        elif part != ".":
-            walked.append(part.lower())
-        if walked[:1] and walked[0] in _NETWORK_FOLDERS:
-            return False
-    return os.name != "nt" or not any(c in token for c in '<>:"|?*')  # no file name there holds one of these
-
-
-def _existing_absolute(text):
-    """Item 5: a token that looks like an absolute POSIX path (starts with '/', two segments or more) and exists on
-    this machine (os.path.lexists: never read, and never another host, see _local_token). A token starts after
-    whitespace, a quote, '(', '[', '=' or file://. At most the first 50 such tokens are looked at."""
-    probes = 0
-    for token in _TOKEN_SPLIT.split(str(text)):
-        token = token.rstrip(_TOKEN_TRIM)
-        if not _local_token(token):
-            continue
-        probes += 1
-        if probes > _MAX_PROBES:
-            return False
-        try:
-            if os.path.lexists(token):
-                return True
-        except (OSError, ValueError):
-            continue
-    return False
-
-
-def machine_path(root, text):
-    """True when typed text names a place on THIS machine (the R3 rule): 1. a Windows drive path; 2. a backslash UNC
-    or device path (\\\\host\\share, \\\\?\\, \\\\.\\); 3. this machine's project root, home folder or temp folder in
-    any spelling as a whole-path prefix, when it lies at least two segments below the filesystem root; 4. a folder
-    of this user: the login name after a Users or home segment, with more after it; 5. an absolute POSIX path of two segments or more that exists here.
-    Routes and URL paths (/api/users, /media/upload, //cdn.example.com/x.js), ~/.cache, $HOME, %USERPROFILE%, regex text
-    such as \\\\d+, //TODO and relative paths are not machine paths."""
+def typed_path(root, text):
+    """True when text a person typed (evidence add, --authorization) holds a path of a machine: machine_path, or 1. a
+    Windows drive path; 2. a backslash UNC or device path (\\\\host\\share, \\\\?\\, \\\\.\\); 3. a folder of this
+    user: the login name after a Users or home segment, with more after it. Stricter than what holds for a target's
+    own text, because a person can say it in words. Nothing is looked up here either."""
     s = str(text)
-    return bool(_DRIVE_PATH.search(s) or _UNC_PATH.search(s) or _known_folder_hit(s, _known_folders(root))
-                or _login_hit(s, _login_name()) or _existing_absolute(s))
+    return bool(_DRIVE_PATH.search(s) or _UNC_PATH.search(s) or _login_hit(s, _login_name()) or machine_path(root, s))
 
 
 # ------------------------------------------------------------------------------------------------ hooks

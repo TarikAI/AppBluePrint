@@ -207,6 +207,10 @@ def decode_text(data):
 #     (pem_spans): every line inside it is key material, the END line and a short last line included;
 #   jwt: three runs of word characters or '-' (10+ after "eyJ", 10+ after ".eyJ", 10+ after the next "."), found
 #     from each literal ".eyJ" and expanded by hand, so each character is looked at a bounded number of times.
+#   url-password: the password of scheme://user:PASSWORD@host (_url_spans): the text after "://" up to white space, a
+#     quote, "/", "?", "#", "<" or ">" is the authority; its password lies between its first ":" and its last "@". Only
+#     the password is replaced. A template's hole (${pass}, {pass}, %s) is no password. It runs last, so a key used as
+#     a password keeps its own name.
 # bearer allows any run of whitespace or control characters before the token (the run belongs to one "bearer").
 SECRET_PATTERNS = {
     "aws-key": r"AKIA[0-9A-Z]{16}",
@@ -217,11 +221,13 @@ SECRET_PATTERNS = {
     "slack": r"xox[abprs]-[0-9A-Za-z-]{10,}",
     "github-token": r"gh[pousr]_[0-9A-Za-z]{30,}",
     "bearer": r"(?i)bearer[\s\x00-\x1f\x7f]+[\w.\-]{16,}",
+    "url-password": r"""://[^\s/?#"'`<>:]{0,256}:[^\s/?#"'`<>]{1,1024}@""",
 }
 _SECRET_RX = {name: re.compile(rx) for name, rx in SECRET_PATTERNS.items()}
 # a cheap test before a pattern runs: the literal it starts with (bearer: lower-cased)
 _SECRET_HINT = {"aws-key": "AKIA", "google-api-key": "AIza", "private-key": "-----BEGIN ", "jwt": ".eyJ",
-                "stripe-live": "k_live_", "slack": "xox", "github-token": "gh", "bearer": "bearer"}
+                "stripe-live": "k_live_", "slack": "xox", "github-token": "gh", "bearer": "bearer",
+                "url-password": "@"}
 _PEM_HEAD = re.compile(r"-----BEGIN (?:[A-Z ]{0,64}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
 _PEM_END = re.compile(r"-----END (?:[A-Z ]{0,64}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
 _KEY_MARK = re.compile(r"-----(?:BEGIN|END) (?:[A-Z ]{0,64}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
@@ -289,7 +295,31 @@ def _jwt_spans(text):
         pos = e3
 
 
+_URL_START = re.compile(r"[A-Za-z0-9+.\-]:\\{0,8}/\\{0,8}/")   # the slashes may be escaped, as in JSON
+_URL_AUTHORITY = re.compile(r"""[^\s\x00-\x1f\x7f/?#"'`<>]*(?:<secret:[a-z-]{1,20}>[^\s\x00-\x1f\x7f/?#"'`<>]*)*""")
+_URL_HOLE = re.compile(r"\$?\{{1,2}[\w.-]{1,64}\}{1,2}|%s|%\(\w{1,64}\)s|<secret:[a-z-]{1,20}>")
+
+
+def _url_spans(text):
+    """(start, end) of the password of every URL with userinfo. An authority ends before the next "/", so no two
+    overlap by more than the scan for the next start: linear."""
+    out, pos = [], 0
+    while True:
+        m = _URL_START.search(text, pos)
+        if m is None:
+            return out
+        pos = m.end()  # not the end of the authority: the next URL's scheme may stand in it (a://b:c@d;e://f:g@h)
+        at = text.rfind("@", pos, _URL_AUTHORITY.match(text, pos).end())
+        colon = text.find(":", pos, at) if at >= 0 else -1
+        while colon >= 0 and text.startswith("<secret", colon - 7):  # the ":" of a placeholder in the user's name
+            colon = text.find(":", colon + 1, at)
+        if colon >= 0 and colon + 1 < at and not _URL_HOLE.fullmatch(text, colon + 1, at):
+            out.append((colon + 1, at))
+
+
 def _spans(name, text):
+    if name == "url-password":
+        return _url_spans(text)
     if name == "private-key":
         return pem_spans(text)
     if name == "jwt":
@@ -299,8 +329,8 @@ def _spans(name, text):
 
 def scrub(text):
     """(text with every secret replaced by <secret:NAME>, the names found, one entry per match, in SECRET_PATTERNS
-    order). Patterns run one after another on the whole text: private-key and jwt by hand, the others window by
-    window; every one is linear."""
+    order). Patterns run one after another on the whole text: private-key, jwt and url-password by hand, the others
+    window by window; every one is linear."""
     if not isinstance(text, str):
         raise TypeError("scrub() takes text")
     found = []
@@ -387,7 +417,7 @@ class Prepared:
         k = bisect.bisect_right(self._block_starts, max(start, end - 1)) - 1
         return k >= 0 and self.blocks[k][1] > start
 
-    def _secret_spans(self):
+    def secret_spans(self):
         """Every secret span of the whole text, (start, end, name), sorted and not overlapping (computed once, the
         first time an excerpt needs them; every pattern is linear)."""
         if self._secrets is None:
@@ -410,6 +440,8 @@ class Prepared:
             self._secret_starts = [s for s, _, _ in merged]
         return self._secrets
 
+    _secret_spans = secret_spans  # the name before engine round A; goes when no lane uses it
+
     def at(self, offset):
         """The excerpt of the line holding offset, from that offset: the secret spans of the whole text are replaced
         by their placeholders, so an offset inside a secret (however long) gives the placeholder for the whole span."""
@@ -419,7 +451,7 @@ class Prepared:
         offset = min(offset, end)
         if self.in_block(start, max(end, start + 1)):
             return PLACEHOLDER
-        spans = self._secret_spans()
+        spans = self.secret_spans()
         k = bisect.bisect_right(self._secret_starts, offset) - 1
         if k >= 0 and spans[k][1] > offset:
             offset = spans[k][0]  # inside a secret: start at the secret, which becomes its placeholder
@@ -757,14 +789,16 @@ VCS_FOLDERS = (".git", ".hg", ".svn")
 VCS_NOTE = "version-control folders (.git, .hg, .svn) were not read"
 
 
-def walk(root, budget, skip=None, prune=(), note=None):
+def walk(root, budget, skip=None, prune=(), note=None, names=frozenset(), left_out=None):
     """The files of a folder as sorted relative paths with forward slashes (6.2): os.walk without following links;
     symlinked files and folders are skipped (symlink), and so is any folder whose real path differs from its path
     (Windows junctions, loops); a path whose real path leaves the folder is unsafe-path; anything that is not a regular
     file is unsupported. skip(rel, reason, note) is told about each. Folders named in prune (relative paths) are
     left out silently; version-control folders (VCS_FOLDERS) at any depth are never read, and note(VCS_NOTE) is
-    called once when one was left out. A name holding a control character is unsafe-path. Every file counts in budget.file(); when the file limit stops the walk, the files found so far
-    are yielded (sorted) and then Stop is raised."""
+    called once when one was left out. Any folder whose name is in names, at any depth, is not entered, so its files
+    count nowhere; left_out(rel) is told about each one. A name holding a control character is unsafe-path. Every file
+    counts in budget.file(); when the file limit stops the walk, the files found so far are yielded
+    (sorted) and then Stop is raised."""
     base = os.path.realpath(root)
     base_key = os.path.normcase(base)
     found, stop, vcs = [], None, []
@@ -787,6 +821,10 @@ def walk(root, budget, skip=None, prune=(), note=None):
                     continue
                 if d in VCS_FOLDERS:
                     vcs.append(rel)
+                    continue
+                if d in names:
+                    if left_out is not None:
+                        left_out(rel)
                     continue
                 if _CONTROL.search(d):
                     report(rel, "unsafe-path", "a folder name holds a control character")

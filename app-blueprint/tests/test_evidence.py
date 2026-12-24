@@ -1136,7 +1136,7 @@ class MachinePathRound3Test(TempProject):
         self.addCleanup(stack.close)
 
     def refused(self, text, root=None):
-        return self.cmd.machine_path(root or self.root, text)
+        return self.cmd.typed_path(root or self.root, text)
 
     def test_each_rule_refuses_and_routes_are_accepted(self):
         root, home, temp = self.root, self.home, self.temp
@@ -1154,45 +1154,13 @@ class MachinePathRound3Test(TempProject):
             self.assertFalse(self.refused(ok), ok)
         self.assertTrue(leaks(rows["drive"]) and leaks(rows["unc"]) and leaks(rows["login after home"]))  # control
 
-    def test_a_known_folder_counts_only_two_segments_below_the_root(self):
-        for short in ("/app", "/tmp", "/api", "/root"):
-            self.assertFalse(self.cmd._deep_enough(short), short)
-        for deep in (HOME_SEG + "/name", "/workspace/proj", str(self.root)):
-            self.assertTrue(self.cmd._deep_enough(deep), deep)
-        self.assertIn(str(self.root), self.cmd._known_folders(self.root))
-        self.assertTrue(self.cmd._known_folder_hit("see " + self.root.as_posix() + "/x.js", [str(self.root)]))
-        self.assertTrue(self.cmd._known_folder_hit("see " + self.root.as_posix(), [str(self.root)]))
-        self.assertFalse(self.cmd._known_folder_hit("see " + self.root.as_posix() + "-data/x", [str(self.root)]))
-        for before in ("https://h", "https://h.", "a_", "a-", "~", "https://h/", "src/"):  # part of a longer path or URL
-            self.assertFalse(self.cmd._known_folder_hit(before + "/work/proj/x", ["/work/proj"]), before)
-        for before in ("", " ", "(", '"', "=", "cwd:", "file://"):
-            self.assertTrue(self.cmd._known_folder_hit(before + "/work/proj/x", ["/work/proj"]), before)
-
-    def test_a_single_segment_root_refuses_only_paths_that_exist(self):
-        """Item 5: under root /app, /app/src/main.py exists and is refused; GET /app/login is accepted."""
-        with mock.patch.object(os.path, "lexists", lambda p: p in ("/app/src/main.py", "/app")):
-            self.assertTrue(self.cmd._existing_absolute("see /app/src/main.py, line 3"))
-            self.assertFalse(self.cmd._existing_absolute("GET /app/login renders the form"))
-            self.assertFalse(self.cmd._existing_absolute("the /app root"))  # one segment: never probed
-        calls = []
-        with mock.patch.object(os.path, "lexists", lambda p: calls.append(p) or False):
-            self.cmd._existing_absolute(" ".join(f"/a{i}/b" for i in range(80)))
-        self.assertEqual(len(calls), 50)
-
-    @unittest.skipIf(os.name == "nt", "a token starting with / that exists is a POSIX path")
-    def test_an_existing_absolute_path_is_refused_through_the_cli(self):
-        base = Path(tempfile.mkdtemp(prefix="bp-exists-", dir=self.tmp.parent))  # no space in its name: the text is
-        self.addCleanup(shutil.rmtree, base, True)                                 # split on whitespace
-        real = self.put("srv/data.txt", "x", base).as_posix()
-        if len(real.split()) != 1:
-            self.skipTest("the temp folder of this machine holds a space")
-        self.assertFalse(self.cmd._known_folder_hit(real, self.cmd._known_folders(self.root)))  # only item 5 applies
-        self.assertTrue(self.refused(f"reads {real} at start"))
-        self.assertFalse(self.refused(f"reads {real}.not-there at start"))
-        r = self.cli("evidence", "add", "--kind", "note.a", "--key", "k", "--claim", f"It reads {real}.", "--basis",
-                     "inferred", "--json", extra={})
-        self.assertEqual((r.returncode, json.loads(r.stdout)["error"]["code"]), (64, "usage"), r.stdout)
-        self.assertFalse((self.root / ".blueprint/studies").exists())
+    def test_typed_text_is_judged_without_a_look_at_the_disk(self):
+        boom = mock.Mock(side_effect=AssertionError("looked up"))
+        self.refused("warm the cache")
+        with mock.patch.object(os.path, "lexists", boom), mock.patch.object(os.path, "realpath", boom), \
+                mock.patch.object(os, "lstat", boom), mock.patch.object(os, "stat", boom):
+            for text in ("/etc/hosts", "//host/share/x", "/net/host/share", "file:////host/share/x"):
+                self.assertFalse(self.refused(f"see {text} now"), text)
 
     def test_key_and_by_are_checked_too(self):
         base = ["evidence", "add", "--kind", "note.a", "--basis", "inferred", "--json"]
@@ -1209,6 +1177,127 @@ class MachinePathRound3Test(TempProject):
         for i, ok in enumerate(ACCEPTED):
             r = self.cli(*base, "--key", f"k{i} {ok}"[:200], "--claim", ok, "--by", "lead", extra={}, **env)
             self.assertEqual(r.returncode, 0, f"{ok}: {r.stdout}{r.stderr}")
+
+
+class KnownFolderTest(TempProject):
+    """Engine round A, item 1: a text names a place on this machine when it holds a known folder; nothing about the
+    text is looked up."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.tmp / "homes" / "Some User"
+        self.temp = self.tmp / "osTemp" / "Local"
+        for d in (self.home, self.temp):
+            d.mkdir(parents=True)
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home),
+                                                         "TEMP": str(self.temp), "TMP": str(self.temp)}))
+        stack.enter_context(mock.patch.object(tempfile, "tempdir", str(self.temp)))
+        self.addCleanup(stack.close)
+
+    def names(self, text, *folders, root=None):
+        return evidence.machine_path(root or self.root, text, folders)
+
+    def test_the_same_bytes_give_the_same_answer_whether_or_not_the_file_exists(self):
+        place = self.tmp / "srv" / "dep.js"
+        texts = [place.as_posix(), f"import '{place.as_posix()}'", f"GET {place.parent.as_posix()}"]
+        before = [self.names(t) for t in texts]
+        place.parent.mkdir()
+        place.write_text("x", encoding="utf-8")
+        self.assertEqual(([self.names(t) for t in texts], before), ([False] * 3, [False] * 3))
+
+    def test_nothing_about_the_text_is_looked_up(self):
+        self.names("warm the cache")
+        boom = mock.Mock(side_effect=AssertionError("looked up"))
+        with mock.patch.object(os.path, "lexists", boom), mock.patch.object(os.path, "exists", boom), \
+                mock.patch.object(os.path, "realpath", boom), mock.patch.object(os, "lstat", boom), \
+                mock.patch.object(os, "stat", boom), mock.patch.object(evidence, "_short_name", boom):
+            for text in ("/etc/hosts", self.root.as_posix() + "/x.js", BS * 2 + "host" + BS + "share", "/net/host/x"):
+                self.names(text)
+
+    def test_places_outside_the_known_folders_stay(self):
+        for text in ("/etc/hosts", "GET /etc/hosts", "/usr/bin/env", "/dev/null", "/bin/sh", "GET /users/public",
+                     "/users/default", "/tmp/x", "/", "", "C:" + BS, "C:/", "https://h/api/users", "//cdn.example.com/x.js",
+                     HOME_SEG + "/someone-else/x", "D:" + BS + "other" + BS + "place", "~/x", "a/b", BS + "d+"):
+            self.assertFalse(self.names(text), text)
+
+    def test_every_known_folder_and_what_may_stand_around_it(self):
+        outside = self.tmp / "studied elsewhere"
+        for folder in (self.root, self.home, self.temp, outside):
+            p = folder.as_posix()
+            slashed = p if p.startswith("/") else "/" + p
+            for text in (p, p + "/", p + "/x.js", p + ".", p + ", and", f"'{p}'", f'"{p}/a b.js"', p + "?raw", p + "#a",
+                         p + ":3:4", "file://" + slashed + "/x", "/@fs" + slashed + "/x", "!!raw-loader!" + p + "/x",
+                         "npm:" + p, "see(" + p + ")", "cwd=" + p, "${" + p + "}", "`" + p + "${x}`", p.replace("/", BS),
+                         p.replace("/", BS * 2), p.replace("/", BS + "/"), p.replace("/", "//"), p.replace("/", "/./"),
+                         p.replace("/", "/.//./") + "/x", p + "/../other", "https://host" + slashed,
+                         f"{p}x then {p}"):
+                self.assertTrue(self.names(text, outside), text)
+            for text in (p + "x", p + "-old", p + "_2", p + ".bak", p + ".bak/x", p + "~1", p[:-1], p + "2/x"):
+                self.assertFalse(evidence.names_folder(text, evidence.folder_forms([folder])), text)
+        self.assertFalse(self.names(outside.as_posix() + "/x"))  # only a lane that names it makes it known
+
+    def test_two_segments_without_a_drive(self):
+        def forms(folder):
+            return evidence.folder_forms([folder])
+        if os.name == "nt":
+            self.assertTrue(evidence.names_folder("in C:" + BS + "proj" + BS + "x", forms("C:" + BS + "proj")))
+            self.assertTrue(evidence.names_folder("in c:/PROJ/x", forms("C:" + BS + "proj")))
+            self.assertFalse(evidence.names_folder("GET /proj/x", forms("C:" + BS + "proj")))
+            deep = forms("C:" + BS + "Users" + BS + "bob")
+            for text in ("/c" + USERS_SEG + "/bob", "/mnt/c" + USERS_SEG + "/bob/x", "file:///C:" + USERS_SEG + "/bob",
+                         "GET /users/BOB/x",
+                         BS * 2 + "?" + BS + "C:" + BS + "Users" + BS + "bob"):
+                self.assertTrue(evidence.names_folder(text, deep), text)
+            self.assertFalse(evidence.names_folder("/users/public", deep))
+            self.assertEqual(forms("C:" + BS), ())
+            for given, want in ((BS * 2 + "?" + BS + "C:" + BS + "Users" + BS + "bob", ("/users/bob",)),
+                                (BS * 2 + "?" + BS + "UNC" + BS + "host" + BS + "share" + BS + "p", ("/host/share/p",))):
+                with mock.patch.object(os.path, "realpath", lambda p: str(p)), \
+                        mock.patch.object(evidence, "_short_name", lambda p: None):
+                    self.assertEqual(forms(given), want)
+            share = forms(BS * 2 + "host" + BS + "share" + BS + "p")
+            self.assertTrue(evidence.names_folder("//host/share/p/x", share))
+        else:
+            for one in ("/", "/tmp", "/root", "/proj"):
+                self.assertEqual(forms(one), (), one)
+            self.assertFalse(evidence.names_folder(HOME_SEG + "/BOB/x", forms(HOME_SEG + "/bob")))
+            self.assertTrue(evidence.names_folder(HOME_SEG + "/bob/x", forms(HOME_SEG + "/bob")))
+        self.assertEqual(forms("not/absolute"), ())
+
+    @unittest.skipIf(os.name == "nt", "links need a right on Windows")
+    def test_a_folder_typed_through_a_linked_parent(self):
+        real = self.tmp / "real" / "app"
+        real.mkdir(parents=True)
+        os.symlink(self.tmp / "real", self.tmp / "link")
+        typed = self.tmp / "link" / "app"
+        for p in (typed, real):
+            self.assertTrue(self.names(f"import '{p.as_posix()}/x.js'", typed), p)
+
+    @unittest.skipUnless(os.name == "nt", "8.3 names are of Windows")
+    def test_the_short_and_the_long_name(self):
+        short = evidence._short_name(self.root)
+        if not short or short.lower() == str(self.root).lower():
+            self.skipTest("no 8.3 names on this volume")
+        long = os.path.realpath(self.root)
+        for given in (short, long):
+            for text in (short, long):
+                self.assertTrue(self.names("in " + text + BS + "x", root=given), (given, text))
+
+    def test_the_folders_are_resolved_once(self):
+        with mock.patch.object(evidence, "folder_forms", wraps=evidence.folder_forms) as build:
+            for i in range(50):
+                self.names(f"GET /x/{i}", self.tmp / "resolved-once")
+        self.assertEqual(build.call_count, 1)
+        other = self.tmp / "h2" / "x"
+        with mock.patch.dict(os.environ, {"HOME": str(other), "USERPROFILE": str(other)}):
+            self.assertTrue(self.names(other.as_posix()))  # another home is another list
+
+    def test_spellings_that_are_not_covered(self):
+        """Stated in the contract: percent-encoding and '..' are not undone."""
+        p = self.root.as_posix()
+        self.assertFalse(self.names(p.replace("/", "%2F")))
+        self.assertFalse(self.names(p.rsplit("/", 1)[0] + "/x/../" + self.root.name))
 
 
 class RecordFieldTypesTest(TempProject):
@@ -1594,39 +1683,6 @@ class LazyIdsTest(TempProject):
 
 class PathRound4Test(TempProject):
     """R4-m1, m2, m4 and m6."""
-
-    def test_item_5_after_brackets_equals_quotes_and_file_urls(self):
-        with mock.patch.object(os.path, "lexists", lambda p: p == "/srv/data.txt"):
-            for text in ("(/srv/data.txt)", "[/srv/data.txt]", "path=/srv/data.txt", "'/srv/data.txt'", '"/srv/data.txt"',
-                         "`/srv/data.txt`", "file:///srv/data.txt", "FILE:///srv/data.txt.", "see(/srv/data.txt), x"):
-                self.assertTrue(evidence._existing_absolute(text), text)
-            for text in ("(/srv/other)", "https://h/srv/data.txt", "https://h/?q=x", "a/srv/data.txt", "GET /srv/{id}"):
-                self.assertFalse(evidence._existing_absolute(text), text)
-
-    def test_item_5_never_reaches_another_host(self):
-        def boom(p):
-            raise AssertionError(f"looked up {p!r}")
-        tokens = ["/" + BS + "host" + BS + "share/x", "/" + BS + "host/share/x", "//host/share/x", "/a" + BS + "b/c",
-                  BS * 2 + "host/share/x", "file:////host/share/x", "file://host/share/x", "(//host/share/x)",
-                  "/net/host/share", "/Network/Servers/host/x", "/afs/cell/x", "/./net/host/x", "/a/../net/host/x",
-                  "/a/./../net/host/x", "/net/../etc/hosts", "/a/../net/../etc/hosts", "/../net/host/x"]
-        if os.name == "nt":
-            tokens += ["/??/UNC/host/share/x", "/?/a/b", "/a/b:c", "/a/*/b", "/a|b/c"]
-        with mock.patch.object(os.path, "lexists", boom), mock.patch.object(os, "lstat", boom), \
-                mock.patch.object(os, "stat", boom):
-            for token in tokens:
-                self.assertFalse(evidence._existing_absolute(token), token)
-                self.assertFalse(evidence._existing_absolute(f"see {token} now"), token)
-
-    def test_a_token_longer_than_any_path_is_not_looked_at(self):
-        """ntpath.normpath is quadratic in empty segments before Python 3.11: 5 MiB took 47 minutes in CI."""
-        def boom(*args):
-            raise AssertionError("a token longer than any path was handled as a path")
-        with mock.patch.object(os.path, "normpath", boom), mock.patch.object(os.path, "splitdrive", boom), \
-                mock.patch.object(os.path, "lexists", boom):
-            self.assertFalse(evidence._existing_absolute("/a/" * 2000))
-        with mock.patch.object(os.path, "lexists", lambda p: True):
-            self.assertTrue(evidence._existing_absolute("/a/" + "b" * 4000))
 
     def test_item_4_is_a_folder_of_this_user_not_a_route(self):
         for login in ("me", "admin", "bob"):
