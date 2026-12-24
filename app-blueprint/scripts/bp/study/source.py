@@ -1097,6 +1097,7 @@ class _File:
     def __init__(self, study, rel, name, text, replaced, digest):
         self.study, self.em, self.rel, self.name = study, study.em, rel, name
         self.text, self.digest, self.suffix = text, digest, _suffix(rel)
+        self.shown = self.em._shown_path(rel)   # as the records name it: a key that holds a path uses source.path (6.3)
         self.limits = [safety.UTF8_NOTE] if replaced else []
         family = "js" if self.suffix in JS_EXT else "c" if name.startswith("build.gradle") \
             else _FAMILY_OF.get(self.suffix)
@@ -1137,12 +1138,12 @@ class _File:
         em.text(rel, self.text)
         names = safety.scrub(self.text)[1]
         for name in sorted(set(names)):
-            self.emit("secret.embedded", f"{name}@{rel}", f"A credential-like string ({name}) is embedded in {rel}.",
-                      {"count": names.count(name)})
+            self.emit("secret.embedded", f"{name}@{self.shown}",
+                      f"A credential-like string ({name}) is embedded in {self.shown}.", {"count": names.count(name)})
         self.manifest()
         if rel in study.entries:
             via = study.entries.pop(rel)
-            self.emit("source.entry", rel, f"A package.json names {rel} as its {via}.", {"via": via})
+            self.emit("source.entry", self.shown, f"A package.json names {self.shown} as its {via}.", {"via": via})
         if not self.is_code:
             return
         if self.suffix in (".sql", ".prisma"):
@@ -1168,7 +1169,7 @@ class _File:
             elif name == "AndroidManifest.xml":
                 for activity in launchers(self.text):
                     if not study.local(activity, "activity names"):
-                        self.emit("source.entry", f"{self.rel}#{activity}",
+                        self.emit("source.entry", f"{self.shown}#{activity}",
                                   f"The Android app starts with the activity {activity}.", {"via": "android-launcher"})
         except safety.Skip as e:
             self.em.skip(self.rel, e.reason, f"{self.rel}: {e.note}")
@@ -1245,7 +1246,7 @@ class _File:
             models = self.study.tables.setdefault(name, [])
             if info.get("model") and info["model"] not in models:
                 models.append(info["model"])
-            self.emit("source.table", name, f"{self.rel} defines the {info['kind']} {name}.", {"access": None},
+            self.emit("source.table", name, f"{self.shown} defines the {info['kind']} {name}.", {"access": None},
                       line=line)
 
     def imports(self):
@@ -1267,7 +1268,8 @@ class _File:
             study.unresolved[rel] = missing
         if is_test(rel):
             study.tests.append(rel)
-            self.emit("source.test", rel, f"{rel} is a test file.", {"imports": sorted(resolved)})
+            self.emit("source.test", self.shown, f"{self.shown} is a test file.",
+                      {"imports": sorted(map(self.em._shown_path, resolved))})
         return [(start, end) for _, _, start, end in found]
 
     def route(self, method, path, at=None):
@@ -1275,7 +1277,7 @@ class _File:
         if self.study.local(path, "route paths"):
             return
         self.study.routes.setdefault(self.rel, set()).add(key)
-        self.emit("source.route", key, f"{self.rel} declares the route {key}.", {}, at=at)
+        self.emit("source.route", key, f"{self.shown} declares the route {key}.", {}, at=at)
 
     def route_facts(self):
         src, rel = self.src, self.rel
@@ -1296,7 +1298,7 @@ class _File:
         whole = self.name[:-len(self.suffix)]
         if kind == "app":
             if whole == "layout" and not folders:
-                self.emit("source.entry", self.rel, f"{self.rel} is the root layout of a Next.js app.",
+                self.emit("source.entry", self.shown, f"{self.shown} is the root layout of a Next.js app.",
                           {"via": "next-layout"})
             if whole not in ("page", "route") or any(f.startswith("_") for f in folders):
                 return
@@ -1320,7 +1322,7 @@ class _File:
             return
         at = next((at for at, _ in safety.finditer(rx, self.src.code) if not self.src.in_string(at)), None)
         if at is not None:
-            self.emit("source.entry", self.rel, f"{self.rel} {text}.", {"via": via}, at=at)
+            self.emit("source.entry", self.shown, f"{self.shown} {text}.", {"via": via}, at=at)
 
     def env(self):
         code = self.src.code
@@ -1328,7 +1330,7 @@ class _File:
             return
         found = sorted((at, m.group(1)) for rx in data_scan._ENV_USE for at, m in safety.finditer(rx, code))
         for at, name in found:
-            self.emit("source.env", name, f"{self.rel} reads the environment variable {name}.", {}, at=at)
+            self.emit("source.env", name, f"{self.shown} reads the environment variable {name}.", {}, at=at)
 
     def table_use(self, spans):
         """data.code_refs for every table a schema file defines. The module names of imports are blanked first: `from
@@ -1353,8 +1355,8 @@ class _File:
             if named or models:
                 access = data_scan.code_refs(code, [table] if named else [], models)
                 if access:
-                    self.emit("source.table", table, f"{self.rel} {access}s the table {table}." if access == "read"
-                              else f"{self.rel} writes the table {table}.", {"access": access})
+                    self.emit("source.table", table, f"{self.shown} {access}s the table {table}." if access == "read"
+                              else f"{self.shown} writes the table {table}.", {"access": access})
                 self.em.budget.check_time()
 
 

@@ -658,6 +658,14 @@ class ProjectRootTest(Base):
                 self.lane(target=self.root)
             self.assertEqual(self.graph["files"], ["<secret:aws-key>.txt", "<secret:aws-key>~2.txt"])
 
+    def test_keys_that_hold_a_path_use_the_stored_path(self):
+        names = [f"{FT.SECRETS['aws-key'][:-1]}{c}.js" for c in "AB"]
+        self.lane({f"tests/{n}": "" for n in names} | {"tests/z.js": "".join(f"import './{n}';" for n in names)})
+        shown = ["tests/<secret:aws-key>.js", "tests/<secret:aws-key>~2.js"]
+        self.assertEqual(self.keys("source.test"), shown + ["tests/z.js"])
+        self.assertEqual(self.one("source.test", "tests/z.js")["data"], {"imports": shown})
+        self.assertEqual(self.graph["imports"], {"tests/z.js": shown})
+
     def test_another_folder_never_asks_git(self):
         with mock.patch.object(source.core, "git_ls_files", side_effect=AssertionError):
             self.lane({"node_modules/a.js": ""})
