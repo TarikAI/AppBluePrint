@@ -1,0 +1,759 @@
+"""study.capture: tier B, an agent-recorded flow (`app-blueprint-capture/1`, contract 6.10) and its optional HAR.
+
+Both files were written elsewhere and every byte of them is foreign. Stored is structure only: step numbers, actions,
+element and screen labels, URL path templates, query names and the key names and types of bodies. Never a typed value
+(a claim says `<typed:N chars>`), a query or header value, a body value, a note, or the target's label and origin.
+
+Public: LANE, KINDS, FORMATS, detect(), run() (the engine's lane interface), command().
+
+Imports core, learn.redact and the shared study helpers (engine, safety, keys, jsscan); no other lane.
+"""
+import base64
+import json
+import os
+import re
+from pathlib import Path
+from urllib.parse import unquote, unquote_plus, urlsplit
+
+from bp import core
+from bp.core import BlueprintError
+from bp.learn import redact
+from bp.study import engine, jsscan, keys, safety
+
+LANE = "capture"
+FORMAT = "app-blueprint-capture/1"
+FORMATS = "an app-blueprint-capture/1 file (study capture --template prints one)"
+KINDS = {
+    "flow.step": "a step of a recorded flow",
+    "flow.screen": "a screen a recorded flow reaches",
+    "web.endpoint": "a request the app made, from a capture or its HAR",
+    "web.payload-shape": "the key names and types of a JSON request or response body",
+    "secret.embedded": "a credential-like string embedded in a file",
+}
+ACTIONS = ("navigate", "click", "type", "select", "submit", "wait", "observe")
+_VERBS = {"navigate": "navigates to", "click": "clicks", "submit": "submits", "wait": "waits for",
+          "observe": "observes"}
+
+LABEL_MAX = 1000          # a longer target or screen is not a label: not stored
+URL_MAX = 8192
+TYPED_MIN = 4             # a shorter typed value is not searched for in other texts
+TYPED_DISTINCT = 500      # more distinct typed values: labels are not stored (each would be searched in each)
+STEP_MAX = 10 ** 12
+NOT_REQUEST = "request not understood; skipped"
+NOT_SHAPE = "shape not understood; not shaped"
+NOT_JSON = "body not parseable as JSON; not shaped"
+TOO_DEEP = "body nested deeper than the parser allows; not shaped"
+NOT_BASE64 = "body not valid base64; not shaped"
+MANY_KEYS = "more than 50 keys in an object; the rest not read"
+STOPPED = "the reading stopped early; what was not yet read is missing from this study"
+_ASSIGNED = re.compile(r"(?<![A-Za-z0-9_.<-])([A-Za-z0-9_.-]{1,200})([ \t]{0,4}[=:][ \t]{0,4})(?!<)[^\s\"'&;,<>/]{1,2048}")
+# a key or a query name that is a path of a computer (a file listing may use them)
+_PATHLIKE = re.compile(r"\\|^[A-Za-z]:/|/(?:home|Users|root|var|tmp|private|mnt|opt|srv|Volumes)/")
+_SCHEMES = {"http": "http", "https": "https", "ws": "http", "wss": "https"}  # the same default ports
+_COUNTED = {
+    "steps": "{} steps were not understood and were skipped",
+    "repeat": "{} steps repeat the number of an earlier step",
+    "requests": "{} requests of the capture were not understood and were skipped",
+    "shapes": "{} request or response shapes were not understood",
+    "urls": "{} URLs could not be read safely and were left out",
+    "other": "{} HAR entries without an http or websocket URL were not recorded",
+    "secrets": "{} names or URLs held a credential-like string; they were left out or stored with the match replaced",
+    "values": "{} query parameters that are a value written as a name were not recorded",
+    "typed": "{} names held a value typed in the flow; it is stored as a placeholder",
+    "labels": "{} element or screen labels were too long to be labels and were not stored",
+    "many": "{} element or screen labels were not stored: the capture types too many different values to search for",
+    "bodies": "{} bodies of the HAR could not be shaped",
+    "encoded": "{} labels that look like encoded data were not stored",
+    "navigate": "{} navigate steps have no URL that can be stored",
+}
+
+TEMPLATE_PROCEDURE = (
+    "Record a flow of an app you may use, with your own browser tool, and write it as the JSON below.",
+    "1. Sign in only with the user's own test account, typed by the user.",
+    "2. Never record passwords, payment data or personal data. Write what was typed as \"<typed>\".",
+    "3. Never bypass a login, captcha, paywall or rate limit.",
+    "4. Stop at any step that would send, buy, post or delete.",
+    "5. One step per action: n (1, 2, ...), action (navigate, click, type, select, submit, wait, observe), url "
+    "(navigate), target (the element, e.g. button 'Sign in'), screen (the screen after the step).",
+    "6. requests: method, url, status, requestShape and responseShape (key names and the types string, number, "
+    "boolean, null; never values).",
+    "7. Then run: study capture <capture.json> [--har <file.har>] --authorization \"<what the user said>\"",
+)
+SKELETON = {
+    "format": FORMAT,
+    "target": {"label": "<app name>", "origin": "https://<host>"},
+    "recordedWith": "<browser tool>",
+    "steps": [
+        {"n": 1, "action": "navigate", "url": "https://<host>/<path>", "screen": "<screen name>"},
+        {"n": 2, "action": "click", "target": "button '<label>'", "screen": "<screen name>",
+         "requests": [{"method": "GET", "url": "https://<host>/<path>", "status": 200,
+                       "responseShape": {"<key>": "string"}}]},
+    ],
+}
+
+
+# ------------------------------------------------------------------------------------------------ JSON
+
+def _int(text):
+    return int(text) if len(text) <= 30 else 0.0  # a very long integer is slow to convert on Python 3.10
+
+
+def _float(text):
+    return float(text) if len(text) <= 100 else 0.0
+
+
+def _parse(text):
+    return json.loads(text, parse_int=_int, parse_float=_float)
+
+
+def _document(data):
+    """(document, text, replaced) of a capture file's bytes; bad-capture's reason as a ValueError."""
+    try:
+        text, replaced = safety.decode_text(data)
+    except safety.Skip:
+        raise ValueError("it is not a text file") from None
+    try:
+        doc = _parse(text)
+    except RecursionError:
+        raise ValueError("it is nested too deep") from None
+    except ValueError:
+        raise ValueError("it is not valid JSON") from None
+    if not isinstance(doc, dict) or doc.get("format") != FORMAT:
+        raise ValueError(f"it is not a JSON object with \"format\": \"{FORMAT}\"")
+    if not isinstance(doc.get("steps"), list):
+        raise ValueError("it has no \"steps\" list")
+    return doc, text, replaced
+
+
+# ------------------------------------------------------------------------------------------------ what is stored
+
+def hide_assigned(text):
+    """text with the value of a bare `password=...` or `token: ...` replaced; jsscan.mask covers the quoted ones."""
+    def keep(found):
+        probe = found.group(1) + '="x"'
+        return found.group(0) if jsscan.mask(probe) == probe else found.group(1) + found.group(2) + "<redacted>"
+
+    return _ASSIGNED.sub(keep, text)
+
+
+def _low(text):
+    """Lower case without moving any offset (a character whose lower case is longer stays)."""
+    if text.isascii():
+        return text.lower()
+    return "".join(c.lower() if len(c.lower()) == 1 else c for c in text)
+
+
+def _typed_text(value):
+    """What was typed, as text, or None when it has no length to speak of."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return repr(value)
+    return None
+
+
+def _marker(value):
+    text = _typed_text(value)
+    return "<typed>" if text is None else f"<typed:{len(text)} chars>"
+
+
+def _is_id(name):
+    """The web lane's rule for a JSON key that is an identifier, from the shared path templating: all digits, a UUID,
+    16 or more hex characters, or 20 or more base64url characters with a digit; or a name holding an e-mail address."""
+    if jsscan.hide_emails(name) != name:
+        return True
+    if not name.isascii() or any(c in "/?#" for c in name):
+        return False
+    return keys.path_template("/" + name, concrete=True) == "/{id}" and (
+        any(c.isdigit() for c in name) or all(c in "abcdefABCDEF" for c in name))
+
+
+def _looks_encoded(text):
+    """A long run of the base64 alphabet with upper case, lower case and digits: key material, never a label."""
+    return (len(text) >= 40 and all(c.isascii() and (c.isalnum() or c in "+/=") for c in text)
+            and any(c.isdigit() for c in text) and any(c.isupper() for c in text) and any(c.islower() for c in text))
+
+
+class _Flow:
+    """What one capture study keeps: the typed values (to take out of every other text), counts for the notes, the
+    aggregated requests."""
+
+    def __init__(self, em):
+        self.em = em
+        self.counts = dict.fromkeys(_COUNTED, 0)
+        self.values = []
+        self.many = False
+
+    def learn(self, steps):
+        seen = set()
+        for i, step in enumerate(steps):
+            if not i % 256:
+                self.em.budget.check_time()
+            if not isinstance(step, dict):
+                continue
+            text = _typed_text(step.get("value"))
+            if text is None or not TYPED_MIN <= len(text) <= LABEL_MAX:
+                continue
+            seen.add(_low(text))
+            if len(seen) > TYPED_DISTINCT:
+                self.many = True
+                break
+        self.values = sorted(seen, key=lambda v: (-len(v), v))
+
+    def holds_typed(self, text):
+        low = _low(text)
+        return any(v in low for v in self.values)
+
+    def untype(self, text):
+        """text with every typed value in it replaced by <typed:N chars>."""
+        low = _low(text)
+        spans = []
+        for v in self.values:  # longest first
+            at = low.find(v)
+            while at >= 0:
+                if all(at >= e or at + len(v) <= s for s, e in spans):
+                    spans.append((at, at + len(v)))
+                at = low.find(v, at + len(v))
+        if not spans:
+            return text
+        self.counts["typed"] += 1
+        parts, pos = [], 0
+        for start, end in sorted(spans):
+            parts += [text[pos:start], f"<typed:{end - start} chars>"]
+            pos = end
+        return "".join(parts) + text[pos:]
+
+    def label(self, value):
+        """A target or screen as stored, or None. Secrets are found on the whole text before anything is changed."""
+        if not isinstance(value, str) or not value.strip():
+            return None
+        if len(value) > LABEL_MAX:
+            self.counts["labels"] += 1
+            return None
+        if self.many:
+            self.counts["many"] += 1
+            return None
+        text = safety.clean_text(value)
+        if safety.scrub(text)[1]:
+            self.counts["secrets"] += 1
+        text = safety.scrub(jsscan.mask(text))[0]  # mask() covers whole a secret it touches
+        if _looks_encoded(text.strip()):
+            self.counts["encoded"] += 1
+            return None
+        return safety.one_line(redact(hide_assigned(self.untype(text)))) or None
+
+    def url(self, url):
+        """(host, path template, query names) of an http or websocket URL; None when it is not one; "" when it is one
+        that cannot be read safely. The web lane's rules (6.5), through the shared helpers."""
+        if not isinstance(url, str):
+            return None
+        if len(url) > URL_MAX:
+            self.counts["urls"] += 1
+            return ""
+        text = safety.clean_text(url)
+        if safety.scrub(text)[1]:  # on the whole URL, before it is split
+            self.counts["secrets"] += 1
+            text = safety.scrub(text)[0]
+        scheme, sep, rest = text.partition("://")
+        if not sep or scheme.lower() not in _SCHEMES:
+            return None
+        quoted = f'"{_SCHEMES[scheme.lower()]}://{rest}"'
+        found = list(jsscan.endpoint_literals(quoted))
+        host = ""
+        if len(found) == 1 and found[0][:2] == (0, len(quoted)):
+            literal = found[0][2]
+            try:
+                parts = urlsplit(literal)
+                parts.port  # noqa: B018 - a port that is not a number: the URL is not what it looks like
+                host, path = keys.url_host(literal), parts.path or "/"
+                query = urlsplit(text).query
+            except ValueError:
+                host = ""
+        if not host or len(host) > 255 or not all(c.isalnum() or c in ".-_:[]" for c in host):
+            self.counts["urls"] += 1
+            return ""
+        segments = []
+        for seg in path.split("/"):
+            if self.values and seg and (self.holds_typed(seg) or self.holds_typed(unquote(seg))):
+                self.counts["typed"] += 1
+                seg = "{id}"
+            plain = unquote(seg)
+            if plain == "@fs" or (len(plain) == 2 and plain[1] in ":|" and plain[0].isalpha()):
+                segments += [seg, "{rest*}"]  # a development server naming a file of its computer
+                break
+            held = jsscan.mask(seg) != seg or hide_assigned(seg) != seg  # password=... written as a segment
+            segments.append("{id}" if held else seg)
+        return host, keys.path_template("/".join(segments), concrete=True), self.query_names(query)
+
+    def query_name(self, name):
+        """A query parameter's decoded name as stored, or None (counted)."""
+        if len(name) > 100:
+            self.counts["values"] += 1
+            return None
+        if safety.scrub(name)[1] or "<secret:" in name or hide_assigned(name) != name:
+            self.counts["secrets"] += 1
+            return None
+        plain = name.replace("%3D", "=").replace("%3d", "=").rstrip("=")
+        parts = plain.replace("/", ".").split(".")
+        if jsscan.hide_emails(plain) != plain or _PATHLIKE.search(name) or any(
+                _is_id(p.rstrip("=")) and not (len(parts) > 1 and p.isdigit() and len(p) <= 4) for p in parts):
+            self.counts["values"] += 1
+            return None
+        if self.holds_typed(name):
+            self.counts["typed"] += 1
+            return None
+        return name
+
+    def query_names(self, query):
+        out = set()
+        for i, part in enumerate(query.split("&")):
+            if not i % 1024:
+                self.em.budget.check_time()
+            name, eq, _ = part.partition("=")
+            if not eq:
+                if part:
+                    self.counts["values"] += 1
+                continue
+            name = self.query_name(unquote_plus(name)) if name else None
+            if name:
+                out.add(name)
+        return out
+
+    def shape(self, value):
+        """(shape, limitations) of a parsed body or a declared shape: json_shape, then the key names as the web lane
+        keeps them: an id-like key is {id}; a key holding a secret is left out."""
+        shape, cut = keys.json_shape_info(value)
+        lims = [safety.deeper_note(4)] if cut else []
+        many = [False]
+
+        def clean(raw, out):
+            self.em.budget.check_time()
+            if isinstance(out, dict):
+                if len(raw) > 50:
+                    many[0] = True
+                done = {}
+                for key, sub in out.items():
+                    if safety.scrub(key)[1] or hide_assigned(key) != key:
+                        self.counts["secrets"] += 1
+                        continue
+                    name = key
+                    if len(name) > 100 or _is_id(name) or _PATHLIKE.search(name):
+                        name = "{id}"
+                    elif self.holds_typed(name):
+                        self.counts["typed"] += 1
+                        name = "{id}"
+                    sub = clean(raw.get(key), sub)
+                    done[name] = _merge(done[name], sub) if name in done else sub
+                return done
+            if isinstance(out, list) and out:
+                return [clean(raw[0], out[0])]
+            return out
+
+        shape = clean(value, shape)
+        return shape, lims + ([MANY_KEYS] if many[0] else [])
+
+    def note(self):
+        for name, text in _COUNTED.items():
+            if self.counts[name]:
+                self.em.note(text.format(self.counts[name]), force=True)
+
+
+def _merge(a, b):
+    """Two shapes that now share the key {id}: the keys of both objects; else the first."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        out = dict(a)
+        for k, v in b.items():
+            out[k] = _merge(out[k], v) if k in out else v
+        return out
+    if isinstance(a, list) and isinstance(b, list):
+        return [_merge(a[0], b[0])] if a and b else a or b
+    return a
+
+
+class _Requests:
+    """web.endpoint and web.payload-shape aggregated over one file (6.5)."""
+
+    def __init__(self):
+        self.endpoints, self.shapes = {}, {}
+
+    def add(self, method, target, status):
+        host, path, query = target
+        key = f"{keys.route_key(method, '/').split(' ', 1)[0]} {host}{path}"
+        e = self.endpoints.setdefault(key, {"statuses": set(), "request": set(), "response": set(), "count": 0,
+                                            "query": set(), "limitations": {}})
+        e["count"] += 1
+        if type(status) is int and 0 <= status <= 999:
+            e["statuses"].add(status)
+        e["query"].update(query)
+        return key
+
+    def shaped(self, key, side, shape, limitations, status):
+        ok = type(status) is int and 200 <= status < 300
+        old = self.shapes.get((key, side))
+        if old is None or (ok and not old[2]):  # the first successful body, else the first
+            self.shapes[(key, side)] = (shape, limitations, ok)
+
+    def emit(self, em, digest, coverage, extra):
+        for key in sorted(self.endpoints):
+            e = self.endpoints[key]
+            lims = list(e["limitations"]) + extra
+            em.emit("web.endpoint", key, f"The app requests {key}.", path=".", digest=digest,
+                    data={"statuses": sorted(e["statuses"]), "requestTypes": sorted(e["request"]),
+                          "responseTypes": sorted(e["response"]), "count": e["count"],
+                          "queryParams": sorted(e["query"])},
+                    limitations=lims, coverage="partial" if lims else coverage)
+        for key, side in sorted(self.shapes):
+            shape, lims, _ = self.shapes[(key, side)]
+            lims = lims + extra
+            em.emit("web.payload-shape", f"{key} {side}", f"The {side} body of {key} has this shape.", path=".",
+                    digest=digest, data={"shape": shape}, limitations=lims,
+                    coverage="partial" if lims else coverage)
+
+
+def _method(value):
+    return isinstance(value, str) and 0 < len(value) <= 20 and value.isascii() and value.isalpha()
+
+
+def _secrets(em, text, pieces, digest, where):
+    """secret.embedded for a file (6.2): the matches of its text, or of the texts decoded from it when more."""
+    found = safety.scrub(text)[1]
+    inside = []
+    try:
+        for piece in pieces:
+            em.budget.check_time()
+            inside += safety.scrub(piece)[1]
+    finally:  # what was found is stored even when the time runs out here
+        for name in sorted(set(found) | set(inside)):
+            em.emit("secret.embedded", f"{name}@.", f"A credential-like string ({name}) is embedded in {where}.",
+                    path=".", digest=digest, data={"count": max(found.count(name), inside.count(name))})
+
+
+def _strings(value, budget):
+    """Every string of a parsed document, keys included (escapes hide a secret from the file's text)."""
+    stack, n = [value], 0
+    while stack:
+        v = stack.pop()
+        n += 1
+        if not n % 4096:
+            budget.check_time()
+        if isinstance(v, str):
+            yield v
+        elif isinstance(v, dict):
+            stack.extend(v)
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+
+
+# ------------------------------------------------------------------------------------------------ the lane
+
+def detect(path):
+    """A file: command() has already read and checked it (bad-capture)."""
+    return path.is_file()
+
+
+def run(target, em, opts):
+    data = target.read(".", em.budget.limits["captureBytes"])
+    try:
+        doc, text, replaced = _document(data)
+    except ValueError:
+        em.skip(".", "malformed", "the capture file changed while it was studied")
+        return
+    digest = target.digest_of(".", data)
+    _secrets(em, text, _strings(doc, em.budget), digest, ".")
+    flow = _Flow(em)
+    requests = _Requests()
+    finished = False
+    try:
+        try:
+            flow.learn(doc["steps"])
+            _steps(em, flow, doc["steps"], requests, digest, replaced)
+            finished = True
+        finally:  # a Stop goes on to the engine; what was gathered is kept, marked
+            requests.emit(em, digest, "partial" if replaced or not finished else "complete",
+                          ([safety.UTF8_NOTE] if replaced else []) + ([] if finished else [STOPPED]))
+        if opts.get("har"):
+            _har(em, flow, opts["har"])
+    finally:
+        flow.note()
+
+
+def _understood(step):
+    return (isinstance(step, dict) and type(step.get("n")) is int and 0 <= step["n"] <= STEP_MAX
+            and isinstance(step.get("action"), str) and step["action"] in ACTIONS)
+
+
+def _steps(em, flow, steps, requests, digest, replaced):
+    good = []
+    for i, step in enumerate(steps):
+        if not i % 256:
+            em.budget.check_time()
+        if _understood(step):
+            good.append(i)
+        else:
+            flow.counts["steps"] += 1
+            em.skip(f"steps[{i}]", "malformed")
+    numbers = set()
+    base = [safety.UTF8_NOTE] if replaced else []
+    for at, i in enumerate(good):
+        em.budget.check_time()
+        step = steps[i]
+        n, action = step["n"], step["action"]
+        if n in numbers:
+            flow.counts["repeat"] += 1
+        numbers.add(n)
+        lims = list(base)
+        lims += _step_requests(em, flow, step.get("requests"), requests)
+        screen = flow.label(step.get("screen"))
+        value = _marker(step["value"]) if step.get("value") is not None else None
+        if action == "navigate":
+            where = flow.url(step.get("url"))
+            what = where[0] + where[1] if where else ""
+            if not where:
+                flow.counts["navigate"] += 1
+                lims.append("url not understood; not stored")
+        else:
+            what = flow.label(step.get("target")) or ""
+        key = f"{n} {action} {what}".rstrip()
+        if action == "type":
+            claim = f"types {value or '<typed>'}" + (f" into {what}" if what else "")
+        elif action == "select":
+            claim = f"selects {value or 'an option'}" + (f" in {what}" if what else "")
+        else:
+            claim = f"{_VERBS[action]} {what}" if what else action + "s"
+            if value:
+                claim += f" with {value}"
+        following = steps[good[at + 1]]["n"] if at + 1 < len(good) else None
+        em.emit("flow.step", key, f"Step {n} of the recorded flow {claim}.", path=".", digest=digest,
+                data={"screen": screen, "next": following}, limitations=lims,
+                coverage="partial" if lims else "complete")
+        if screen:
+            em.emit("flow.screen", screen, f"The flow reaches the screen {screen}.", path=".", digest=digest,
+                    data={}, limitations=base, coverage="partial" if base else "complete")
+
+
+def _step_requests(em, flow, items, requests):
+    """The requests of one step; the limitations they add to its flow.step (reading rule 4)."""
+    if items is None:
+        return []
+    lims = {}
+    if not isinstance(items, list):
+        flow.counts["requests"] += 1
+        return [NOT_REQUEST]
+    for i, item in enumerate(items):
+        if not i % 64:
+            em.budget.check_time()
+        if not (isinstance(item, dict) and _method(item.get("method")) and isinstance(item.get("url"), str)):
+            flow.counts["requests"] += 1
+            lims[NOT_REQUEST] = None
+            continue
+        target = flow.url(item["url"])
+        if not target:
+            flow.counts["requests"] += 1
+            lims[NOT_REQUEST] = None
+            continue
+        status = item.get("status")
+        key = requests.add(item["method"], target, status)
+        for side, value in (("request", item.get("requestShape")), ("response", item.get("responseShape"))):
+            if value is None:
+                continue
+            if not isinstance(value, (dict, list)):
+                flow.counts["shapes"] += 1
+                lims[NOT_SHAPE] = None
+                continue
+            shape, cut = flow.shape(value)
+            requests.shaped(key, side, shape, cut, status)
+    return list(lims)
+
+
+# ------------------------------------------------------------------------------------------------ the HAR
+
+def _mime(value):
+    """A mime type without its parameters, lower-cased; None for anything that is not one."""
+    if not isinstance(value, str):
+        return None
+    mime = value.split(";", 1)[0].strip().lower()
+    main, slash, sub = mime.partition("/")
+    if not (slash and main and sub) or len(mime) > 100 or not mime.isascii() \
+            or not all(c.isalnum() or c in "+-._" for c in main + sub):
+        return None
+    return mime
+
+
+def _obj(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _body(flow, container, encoded, pieces):
+    """(shape, limitations) of a JSON body (reading rule 4); shape None when there is none."""
+    text = container.get("text")
+    if not isinstance(text, str) or not text:
+        return None, []
+    if encoded:
+        try:
+            text = base64.b64decode(text, validate=True).decode("utf-8", errors="replace")
+        except ValueError:  # binascii.Error included
+            return None, [NOT_BASE64]
+    pieces.append(text)
+    try:
+        value = _parse(text.lstrip("\ufeff"))
+    except RecursionError:
+        return None, [TOO_DEEP]
+    except ValueError:
+        return None, [NOT_JSON]
+    return flow.shape(value)
+
+
+def _har(em, flow, path):
+    """web.endpoint and web.payload-shape of the --har file: path ".", digest null (6.10). The file is not the
+    target; its path is never stored."""
+    try:
+        data = safety.read_file(path, em.budget.limits["textBytes"], em.budget)
+        text, replaced = safety.decode_text(data)
+    except safety.Skip as e:
+        em.skip(".", "error" if e.reason == safety.MISSING else e.reason)
+        em.note(f"the HAR file was not read ({e.reason})", force=True)
+        return
+    pieces = []
+    requests = _Requests()
+    finished = False
+    try:
+        try:
+            doc = _parse(text)
+        except RecursionError:
+            em.skip(".", "depth", "the HAR file is nested too deep and was not read")
+            finished = True
+            return
+        except ValueError:
+            doc = None
+        log = _obj(doc).get("log")
+        entries = _obj(log).get("entries")
+        if not isinstance(entries, list):
+            em.skip(".", "malformed", "the HAR file has no log.entries list and was not read")
+            finished = True
+            return
+        for i, entry in enumerate(entries):
+            em.budget.check_time()
+            _har_entry(em, flow, i, entry, requests, pieces)
+        finished = True
+    finally:
+        try:
+            _secrets(em, text, pieces, None, "the HAR file")
+        finally:
+            lims = ([safety.UTF8_NOTE] if replaced else []) + ([] if finished else [STOPPED])
+            requests.emit(em, None, "partial" if lims else "complete", lims)
+
+
+def _har_entry(em, flow, i, entry, requests, pieces):
+    request, response = _obj(entry).get("request"), _obj(entry).get("response")
+    if not (isinstance(request, dict) and isinstance(response, dict) and _method(request.get("method"))
+            and isinstance(request.get("url"), str)):
+        em.skip(f"log.entries[{i}]", "malformed")
+        em.note("HAR entries that are not a request and a response were skipped")
+        return
+    target = flow.url(request["url"])
+    if target is None:
+        flow.counts["other"] += 1
+    if not target:
+        return
+    bare = {unquote_plus(p) for p in urlsplit(safety.clean_text(request["url"])).query.split("&") if p and "=" not in p}
+    listed = request.get("queryString")
+    names = set()
+    for q in listed if isinstance(listed, list) else []:
+        name = _obj(q).get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        if not isinstance(_obj(q).get("value"), str) or name in bare:
+            flow.counts["values"] += 1
+            continue
+        name = flow.query_name(name)
+        if name:
+            names.add(name)
+    status = response.get("status")
+    key = requests.add(request["method"], (target[0], target[1], names), status)
+    post, content = _obj(request.get("postData")), _obj(response.get("content"))
+    for side, container, encoded in (("request", post, False),
+                                     ("response", content, content.get("encoding") == "base64")):
+        mime = _mime(container.get("mimeType"))
+        if mime is None:
+            continue
+        requests.endpoints[key][side].add(mime)
+        if mime != "application/json" and not mime.endswith("+json"):
+            continue
+        shape, lims = _body(flow, container, encoded, pieces)
+        if shape is None:
+            for x in lims:
+                flow.counts["bodies"] += 1
+                requests.endpoints[key]["limitations"][x] = None
+            continue
+        requests.shaped(key, side, shape, lims, status)
+
+
+# ------------------------------------------------------------------------------------------------ the command
+
+def _bad_capture(root, why):
+    return BlueprintError("bad-capture", f"not a capture file: {why}; nothing was stored",
+                          next=core.run_hint(root, "study capture --template", "commands/study"))
+
+
+def _check(root, path):
+    """bad-capture unless the file at path is a capture (6.10). Nothing there and a link are the engine's to say."""
+    if not os.path.lexists(path) or safety.is_link(path):
+        return
+    if not Path(path).is_file():
+        raise _bad_capture(root, "it is not a file")
+    try:
+        data = safety.read_file(path, safety.LIMITS["captureBytes"], safety.Budget())
+    except safety.Skip as e:
+        why = "it is over 5 MiB" if e.reason == "too-large" else f"it cannot be read ({e.reason})"
+        raise _bad_capture(root, why) from None
+    try:
+        _document(data)
+    except ValueError as e:
+        raise _bad_capture(root, str(e)) from None
+
+
+def _check_har(path):
+    if not os.path.lexists(path):
+        raise BlueprintError("target-not-found", "nothing exists at the --har path given",
+                             next=f"{core.AGAIN} with the path of a HAR file that exists")
+    if safety.is_link(path) or not Path(path).is_file():
+        raise BlueprintError("target-unsupported", "--har takes a regular file; links are never followed",
+                             next=f"{core.AGAIN} with the HAR file itself")
+
+
+def command(sub, args, root):
+    """`study capture` (7.2)."""
+    if args.template:
+        lines = list(TEMPLATE_PROCEDURE) + ["", json.dumps(SKELETON, indent=2)]
+        core.emit(args, args.cmd, {"procedure": list(TEMPLATE_PROCEDURE), "skeleton": SKELETON}, lines)
+        return 0
+    if args.path is None:
+        raise BlueprintError("usage", "give the capture file, or --template for the procedure", code=64,
+                             next=core.run_hint(root, "study capture --template", "commands/study"))
+    _check(root, args.path)
+    if args.har is not None:
+        _check_har(args.har)
+    study = engine.run_study(root, "capture", args.path, study_id=args.id, authorization=args.authorization,
+                             own=args.own, lanes=[_LANE], opts={"har": args.har})
+    cov, counts = study["coverage"], study["counts"]
+    skipped = sum(cov["skipped"].values())
+    line = (f"Studied {study['target']['name']} (capture): {counts['evidence']} evidence records, {skipped} skipped, "
+            f"{counts['secrets']} secrets redacted.")
+    if cov["truncated"]:
+        line += f" Stopped by the {cov['stoppedBy']}: what was read before is kept."
+    lines = [line + " Next: " + core.run_hint(root, f"study synth {study['id']}", "commands/study")]
+    if not study["target"]["own"]:
+        lines.append("Not committed: remove .gitignore in the study folder to share it.")
+    core.emit(args, args.cmd, {"study": study}, lines)
+    return 0
+
+
+class _Lane:
+    """This module as the engine takes it (it holds LANE, KINDS, detect and run)."""
+    LANE, KINDS, FORMATS = LANE, KINDS, FORMATS
+    detect = staticmethod(detect)
+    run = staticmethod(run)
+
+
+_LANE = _Lane()

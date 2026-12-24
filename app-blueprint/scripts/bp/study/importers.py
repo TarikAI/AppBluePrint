@@ -1,0 +1,973 @@
+"""study.importers: tier C, `study import --from rea|jadx|apktool` (contract 5.8, 6.10).
+
+A rea bundle and a JADX or apktool output folder were made by another tool, possibly on another computer: every byte is
+foreign. Nothing is run, loaded or fetched, `local_path` is never read, code is never stored, and every text taken into
+a record loses secrets, e-mail addresses, the user part and query values of URLs and absolute paths of computers first.
+
+Public: LANES ({--from value: lane object}), command().
+
+Imports core and the shared study helpers (engine, safety, keys, jsscan); no other lane.
+"""
+import hashlib
+import json
+import os
+import re
+import xml.etree.ElementTree
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from bp import core, evidence
+from bp.core import BlueprintError, canonical_json
+from bp.study import engine, jsscan, keys, safety
+
+NOTE = "imported from rea; not re-checked by app-blueprint"
+BAD_LINK = "link not understood; dropped"
+DOCTYPE = "DOCTYPE or ENTITY refused"
+BY_TOOL = {"jadx": "decompiled by JADX", "apktool": "decoded by apktool"}
+SDK_PREFIXES = ("com/google/firebase", "com/facebook", "io/sentry", "com/stripe", "okhttp3", "retrofit2",
+                "com/onesignal", "io/branch")
+STOPPED = "the reading stopped early; what was not yet read is missing from this study"
+
+STRING_MAX = 65536        # a longer string of a bundle is not stored (cleaning it would cost its length again)
+PIECE = 4 * 1024 * 1024   # a longer text is searched for secrets in pieces, the time looked at between them
+ROOM = 3200               # characters of a rea result kept, so data stays under 4,096 bytes
+DEPTH_MAX = 40
+LINKS_MAX = 100           # links kept per record
+DROPPED_MAX = 20          # dropped links named per record
+LIMITATIONS_MAX = 20
+VALUE_MAX = 512           # an attribute of a manifest; a longer one is not stored
+LINK_PRODUCT = 500        # scheme x host x path combinations of one intent filter
+LINK_TOTAL = 5000         # and of one manifest
+
+# a path of a computer: a drive, a UNC or device path, a rooted folder of users or of the system
+_FOREIGN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]|\\\\[A-Za-z0-9_.?$-]{1,255}\\"
+                      r"|(?<![\w.])(?:/[A-Za-z]|/mnt/[a-z]|/cygdrive/[a-z])?/(?:home|Users|root|var|tmp|private|mnt"
+                      r"|opt|srv|Volumes)/")
+_PATH_END = re.compile(r"[\"'`<>|\r\n]")
+_HEX64 = re.compile(r"[0-9A-Fa-f]{64}")
+_PACKAGE = re.compile(r"package[ \t]{1,16}([A-Za-z_$][\w$]{0,100}(?:\.[A-Za-z_$][\w$]{0,100}){0,30})")
+_CLASS = re.compile(r"\.class[ \t]{1,16}(?:[a-z-]{1,20}[ \t]{1,16}){0,8}L([^;\s\"]{1,512});")
+_CONST = re.compile(r"const-string(?:/jumbo)?[ \t]{1,16}[vp][0-9]{1,5}[ \t]{0,16},[ \t]{0,16}")
+_STRING_TAG = re.compile(r"<string(?=[\s/>])")
+_ASSIGNED = re.compile(r"(?<![A-Za-z0-9_.<-])([A-Za-z0-9_.-]{1,200})([ \t]{0,4}[=:][ \t]{0,4})(?!<)[^\s\"'&;,<>/]{1,2048}")
+_YML = re.compile(r"(minSdkVersion|targetSdkVersion|versionCode|versionName):([^\r\n]{0,200})")
+
+
+# ------------------------------------------------------------------------------------------------ text
+
+def hide_paths(text):
+    """text with every absolute path of a computer replaced by <path>, up to the end of its line or quote (a user name
+    may hold spaces)."""
+    parts, pos = [], 0
+    while True:
+        m = _FOREIGN.search(text, pos)
+        if m is None:
+            return "".join(parts) + text[pos:] if parts else text
+        end = _PATH_END.search(text, m.end())
+        stop = end.start() if end else len(text)
+        parts += [text[pos:m.start()], "<path>"]
+        pos = stop
+
+
+def hide_assigned(text):
+    """text with the value of a bare `password=...` or `token: ...` replaced; jsscan.mask covers the quoted ones."""
+    def keep(found):
+        probe = found.group(1) + '="x"'
+        return found.group(0) if jsscan.mask(probe) == probe else found.group(1) + found.group(2) + "<redacted>"
+
+    return _ASSIGNED.sub(keep, text)
+
+
+def _url(text):
+    """A string that is one http or websocket URL: without user part, query and fragment, id-like segments {id}; the
+    web lane's rules through the shared helpers. None when it is not one."""
+    scheme, sep, rest = text.partition("://")
+    if not sep or scheme.lower() not in ("http", "https", "ws", "wss") or any(c.isspace() for c in text):
+        return None
+    plain = "http" if scheme.lower() in ("http", "ws") else "https"
+    quoted = f'"{plain}://{rest}"'
+    found = list(jsscan.endpoint_literals(quoted))
+    if len(found) != 1 or found[0][:2] != (0, len(quoted)):
+        return "<url not stored>"
+    try:
+        parts = urlsplit(found[0][2])
+        parts.port  # noqa: B018 - a port that is not a number: the URL is not what it looks like
+        host = keys.url_host(found[0][2])
+    except ValueError:
+        return "<url not stored>"
+    if not host or not all(c.isalnum() or c in ".-_:[]" for c in host):
+        return "<url not stored>"
+    return f"{scheme.lower()}://{host}" + hide_paths(keys.path_template(parts.path or "/", concrete=True))
+
+
+def _looks_encoded(text):
+    """A long run of the base64 alphabet with upper case, lower case and digits: key material, not a name."""
+    return (len(text) >= 40 and all(c.isascii() and (c.isalnum() or c in "+/=") for c in text)
+            and any(c.isdigit() for c in text) and any(c.isupper() for c in text) and any(c.islower() for c in text))
+
+
+def clean(value):
+    """A foreign string as stored. Secrets are found on the whole string before anything is changed or cut."""
+    if len(value) > STRING_MAX:
+        return "<long text not stored>"
+    text = safety.clean_text(value)
+    if _looks_encoded(text.strip()):
+        return "<encoded text not stored>"
+    url = _url(safety.scrub(text)[0])  # a URL alone loses its user part and query by being taken apart
+    if url is None:
+        url = hide_paths(safety.scrub(jsscan.mask(text))[0])  # mask() covers whole a secret
+    return hide_assigned(url)
+
+
+def _label(value, most=300):
+    """A short foreign field (a name, a status, an id): cleaned, one line, cut; None when it is not text or blank."""
+    if not isinstance(value, str):
+        return None
+    return safety.one_line(clean(value))[:most] or None
+
+
+def _credential_key(key):
+    """True when a value under this key is a credential by the shared mask's names (password, token, ...)."""
+    probe = key + '="x"'
+    return jsscan.mask(probe) != probe
+
+
+class _Result:
+    """A cut, cleaned copy of a rea normalized_result: only as much as data can hold, in the order of the trim
+    (object keys sorted, list items in order)."""
+
+    def __init__(self, budget, room=ROOM):
+        self.budget, self.room = budget, room
+        self.cut = False
+        self.dropped = 0      # keys that held a secret
+        self.key_open = False  # inside a private-key block that runs over several strings
+        self.seen = 0
+
+    def opens_key(self, value):
+        """Note a private-key block that begins in this string and does not end in it."""
+        spans = safety.pem_spans(value) if "-----BEGIN " in value else []
+        if spans and "-----END " not in value[spans[-1][0]:]:
+            self.key_open = True
+
+    def text(self, value):
+        if len(value) > STRING_MAX:
+            self.cut = True
+            self.budget.check_time()
+            return "<long text not stored>"
+        if self.key_open:
+            if "-----END " in value:
+                self.key_open = False
+            return safety.PLACEHOLDER
+        self.opens_key(value)
+        out = clean(value)
+        if len(out) > max(self.room, 0):
+            self.cut = True
+            out = safety.final(out[:max(self.room, 0)])
+        return out
+
+    def walk(self, v, depth=0):
+        self.seen += 1
+        if not self.seen % 64:
+            self.budget.check_time()
+        if isinstance(v, str):
+            out = self.text(v)
+            self.room -= len(out) + 3
+            return out
+        if isinstance(v, (dict, list)):
+            if depth >= DEPTH_MAX:
+                self.cut = True
+                return "..."
+            self.room -= 2
+            if isinstance(v, list):
+                out = []
+                for item in v:
+                    if self.room <= 0:
+                        self.cut = True
+                        break
+                    out.append(self.walk(item, depth + 1))
+                return out
+            out = {}
+            for i, key in enumerate(sorted(v)):
+                if not i % 64:
+                    self.budget.check_time()
+                if self.room <= 0:
+                    self.cut = True
+                    break
+                if len(key) > 200:
+                    self.cut = True
+                    continue
+                if self.key_open or safety.scrub(safety.clean_text(key))[1]:
+                    self.opens_key(key)
+                    self.dropped += 1
+                    continue
+                name = clean(key)
+                self.room -= len(name) + 4
+                if name in out:
+                    self.dropped += 1
+                    continue
+                if _credential_key(name) and isinstance(v[key], (str, int, float)) and not isinstance(v[key], bool):
+                    out[name] = "<redacted>"
+                    self.room -= 12
+                    continue
+                out[name] = self.walk(v[key], depth + 1)
+            return out
+        self.room -= 8
+        return v
+
+
+def _compact(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+# ------------------------------------------------------------------------------------------------ files
+
+def _int(text):
+    return int(text) if len(text) <= 30 else 0.0  # a very long integer is slow to convert on Python 3.10
+
+
+def _float(text):
+    return float(text) if len(text) <= 100 else 0.0
+
+
+def _found(em, text):
+    """The names of the secrets of a text, one per match. A large text is taken in pieces, each ending at a quote or a
+    comma (no pattern holds one) where there is one near."""
+    names, start = [], 0
+    while True:
+        em.budget.check_time()
+        end = start + PIECE
+        if end < len(text):
+            cuts = [i for i in (text.find('"', end, end + 65536), text.find(",", end, end + 65536)) if i >= 0]
+            end = min(cuts, default=end)
+        names += safety.scrub(text[start:end])[1]
+        if end >= len(text):
+            return names
+        start = end
+
+
+def _secrets(em, rel, text, digest, pieces=()):
+    """One secret.embedded per pattern of a file (6.2), before anything else is made of the file."""
+    found, inside = [], []
+    try:
+        found = _found(em, text)
+        for piece in pieces:
+            inside += _found(em, piece)
+    finally:  # what was found is stored even when the time runs out here
+        for name in sorted(set(found) | set(inside)):
+            em.emit("secret.embedded", f"{name}@{rel}", f"A credential-like string ({name}) is embedded in {rel}.",
+                    path=rel, digest=digest, data={"count": max(found.count(name), inside.count(name))})
+
+
+class _Lane:
+    def __init__(self, name, kinds, formats):
+        self.LANE, self.KINDS, self.FORMATS = name, kinds, formats
+        self.BY = f"import:{name}"
+
+
+# ------------------------------------------------------------------------------------------------ rea
+
+def _bundle(data):
+    """(document, text, replaced) of a rea bundle's bytes, or None when they are not one."""
+    try:
+        text, replaced = safety.decode_text(data)
+        doc = json.loads(text, parse_int=_int, parse_float=_float)
+    except (safety.Skip, ValueError, RecursionError):
+        return None
+    if not (isinstance(doc, dict) and isinstance(doc.get("records"), list) and type(doc.get("evidence_format")) is int):
+        return None
+    return doc, text, replaced
+
+
+def _strings(value, budget):
+    stack, n = [value], 0
+    while stack:
+        v = stack.pop()
+        n += 1
+        if not n % 4096:
+            budget.check_time()
+        if isinstance(v, str):
+            yield v
+        elif isinstance(v, dict):
+            stack.extend(v)
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+
+
+def _bare(name):
+    """True for a name emit takes as artifact (6.3 G3); a path is refused, never cut to its last part."""
+    return (0 < len(name) <= 255 and name not in (".", "..") and "/" not in name and "\\" not in name
+            and not re.match(r"[A-Za-z]:", name) and bool(name.strip()))
+
+
+def _relative(path):
+    """A location's path as source.path, or None when it does not name a member inside the artifact."""
+    p = path.replace("\\", "/")
+    if not p.strip() or len(p) > 1024 or p.startswith("/") or re.match(r"[A-Za-z]:", p) or "://" in p:
+        return None
+    if any(ord(c) < 32 or ord(c) == 127 for c in p) or ".." in p.split("/"):
+        return None
+    if safety.scrub(safety.clean_text(p))[1] or jsscan.hide_emails(p) != p or hide_assigned(p) != p:
+        return None
+    return safety.clean_text(p)
+
+
+class _Rea(_Lane):
+    def __init__(self):
+        super().__init__("rea", {"rea.<operation>": "a record of a rea evidence bundle",
+                                 "rea.unknown": "an open question of a rea bundle",
+                                 "secret.embedded": "a credential-like string embedded in a file"},
+                         "a rea evidence bundle: a JSON object with \"records\" and \"evidence_format\", at most "
+                         "64 MiB")
+        self._cache = None  # (sha256 of the bytes, what _bundle gave): detect and run parse the file once
+
+    def _read(self, data):
+        key = hashlib.sha256(data).digest()
+        if self._cache is None or self._cache[0] != key:
+            self._cache = (key, _bundle(data))
+        return self._cache[1]
+
+    def detect(self, path):
+        try:
+            data = safety.read_file(path, safety.LIMITS["reaBundleBytes"], safety.Budget())
+        except (safety.Skip, safety.Stop, OSError):
+            return False
+        return self._read(data) is not None
+
+    def run(self, target, em, opts):
+        try:
+            data = target.read(".", em.budget.limits["reaBundleBytes"])
+            found = self._read(data)
+        finally:
+            self._cache = None
+        if found is None:
+            em.skip(".", "malformed", "the bundle changed while it was studied")
+            return
+        doc, text, replaced = found
+        digest = target.digest_of(".", data)
+        _secrets(em, ".", text, digest, _strings(doc, em.budget))
+        if doc["evidence_format"] not in (1, 2):
+            em.note(f"unrecognised evidence_format {doc['evidence_format']}", force=True)
+        counts = {"records": 0, "unknowns": 0, "keys": 0, "links": 0, "names": 0}
+        try:
+            self._records(em, doc["records"], [safety.UTF8_NOTE] if replaced else [], counts)
+            self._unknowns(em, doc.get("unknowns"), digest, [safety.UTF8_NOTE] if replaced else [], counts)
+        finally:
+            for name, text_ in (("records", "{} records of the bundle were not understood and were skipped"),
+                                ("unknowns", "{} unknowns of the bundle were not understood and were skipped"),
+                                ("names", "{} records were skipped: their operation is not a name that can be stored"),
+                                ("keys", "{} keys of results held a credential-like string or repeated another and "
+                                         "were not recorded"),
+                                ("links", "{} records had more links than are kept")):
+                if counts[name]:
+                    em.note(text_.format(counts[name]), force=True)
+
+    def _record(self, em, record, counts):
+        """The emit arguments of one record, without links; None when it is not understood."""
+        if not isinstance(record, dict):
+            return None
+        operation, subject = record.get("operation"), record.get("subject")
+        if not (isinstance(operation, str) and operation.strip() and isinstance(subject, dict)):
+            return None
+        name = subject.get("name")
+        if not (isinstance(name, str) and _bare(name)):
+            return None
+        if len(operation) > 80 or safety.scrub(safety.clean_text(operation))[1] or "/" in operation \
+                or "\\" in operation or jsscan.hide_emails(operation) != operation or jsscan.mask(operation) != operation or hide_assigned(operation) != operation:
+            counts["names"] += 1
+            return False
+        operation = safety.one_line(safety.clean_text(operation))
+        name = hide_assigned(jsscan.hide_emails(safety.scrub(jsscan.mask(safety.clean_text(name)))[0]))
+        identity = subject.get("identity")
+        sha = identity.get("sha256") if isinstance(identity, dict) else None
+        digest = "sha256:" + sha.lower() if isinstance(sha, str) and _HEX64.fullmatch(sha) else None
+
+        lims = []
+        path = offset = address = rendered = None
+        locations = record.get("locations")
+        for i, location in enumerate(locations if isinstance(locations, list) else []):
+            if not i % 1024:
+                em.budget.check_time()
+            if not isinstance(location, dict):
+                continue
+            kind = location.get("kind")
+            shown = None
+            if kind == "artifact-path" and isinstance(location.get("path"), str):
+                shown = _relative(location["path"])
+                if shown is None:
+                    if "a location path was not a path inside the artifact; not stored" not in lims:
+                        lims.append("a location path was not a path inside the artifact; not stored")
+                elif path is None:
+                    path = shown
+            elif kind == "file-offset" and type(location.get("offset")) is int and location["offset"] >= 0:
+                shown = str(location["offset"])
+                offset = location["offset"] if offset is None else offset
+            elif kind == "address":
+                value = location.get("address")
+                shown = str(value) if type(value) is int else _label(value, 80)
+                address = shown if address is None else address
+            if i == 0:
+                rendered = shown
+
+        confidence = record.get("confidence")
+        basis = confidence if confidence in ("observed", "derived", "inferred") else "inferred"
+        provider = record.get("provider")
+        provider = provider if isinstance(provider, dict) else {}
+        meta = {"id": _label(record.get("evidence_id"), 80), "operation": operation,
+                "authority": _label(record.get("authority"), 80),
+                "provider": " ".join(x for x in (_label(provider.get("name"), 80),
+                                                 _label(provider.get("version"), 40)) if x) or None}
+        room = ROOM
+        while True:
+            result = _Result(em.budget, room)
+            body = {"rea": meta, "result": result.walk(record.get("normalized_result"))}
+            if address is not None:
+                body["address"] = address
+            if len(canonical_json(body)) <= evidence.DATA_MAX:
+                break
+            if room <= 64:
+                body["result"], result.cut = None, True
+                break
+            room //= 2
+        counts["keys"] += result.dropped
+
+        listed = record.get("limitations")
+        kept, block = [], _Result(em.budget)  # a key block may run over several limitations
+        for i, x in enumerate(listed if isinstance(listed, list) else []):
+            if len(kept) >= LIMITATIONS_MAX:
+                kept.append(f"{len(listed) - i} more rea limitations not kept")
+                break
+            x = safety.one_line(block.text(x))[:300] if isinstance(x, str) else None
+            if x:
+                kept.append(x)
+        claim = f"rea {operation} on {name}: {_compact(body['result'])}"
+        return {"kind": "rea." + core.slug(operation), "key": f"{operation}:{rendered or name}", "claim": claim[:1000],
+                "basis": basis, "artifact": name, "path": path, "offset": offset, "digest": digest, "data": body,
+                "limitations": kept + [NOTE] + lims + ([evidence.DATA_TRIMMED] if result.cut else [])}
+
+    def _records(self, em, records, extra, counts):
+        ids = {}  # rea id -> our id: the first pass keeps only these
+        for i, record in enumerate(records):
+            em.budget.check_time()
+            args = self._record(em, record, dict.fromkeys(counts, 0))
+            if not args or not isinstance(record.get("evidence_id"), str):
+                continue
+            source = {"artifact": args["artifact"], "path": args["path"], "line": None, "offset": args["offset"],
+                      "digest": args["digest"], "excerpt": None}
+            try:
+                made = evidence.make_record("S-rea", args["kind"], args["key"], args["claim"], args["basis"], source,
+                                            by=self.BY)
+            except (ValueError, TypeError):
+                continue
+            ids.setdefault(record["evidence_id"], made["id"])
+        for i, record in enumerate(records):
+            em.budget.check_time()
+            args = self._record(em, record, counts)
+            if not args:
+                if args is None:
+                    counts["records"] += 1
+                em.skip(f"records[{i}]", "malformed")
+                continue
+            links, dropped = self._links(em, record.get("evidence_links"), ids, counts)
+            em.emit(args["kind"], args["key"], args["claim"], path=args["path"], digest=args["digest"],
+                    basis=args["basis"], offset=args["offset"], artifact=args["artifact"], data=args["data"],
+                    limitations=args["limitations"] + dropped + extra, coverage="unknown", links=links)
+
+    def _links(self, em, listed, ids, counts):
+        """(our ids, limitations) of a record's evidence_links (the second pass)."""
+        if listed is None:
+            return [], []
+        if not isinstance(listed, list):
+            return [], [BAD_LINK]
+        links, dropped, more = {}, {}, 0
+        for i, entry in enumerate(listed):
+            if not i % 1024:
+                em.budget.check_time()
+            if isinstance(entry, dict):
+                entry = entry.get("evidence_id")
+            if not isinstance(entry, str):
+                text = BAD_LINK
+            elif entry in ids:
+                if len(links) < LINKS_MAX or ids[entry] in links:
+                    links[ids[entry]] = None
+                else:
+                    more += 1
+                continue
+            elif len(dropped) < DROPPED_MAX:
+                text = f"link {_label(entry, 80) or '(blank)'} not in this bundle; dropped"
+            else:
+                text = "more links not in this bundle; dropped"
+            dropped[text] = None
+        if more:
+            counts["links"] += 1
+            dropped[f"more than {LINKS_MAX} links; the rest dropped"] = None
+        return list(links), list(dropped)
+
+    def _unknowns(self, em, unknowns, digest, extra, counts):
+        if unknowns is None:
+            return
+        if not isinstance(unknowns, list):
+            counts["unknowns"] += 1
+            em.skip("unknowns", "malformed")
+            return
+        for i, unknown in enumerate(unknowns):
+            em.budget.check_time()
+            item = unknown if isinstance(unknown, dict) else {}
+            key, question = _label(item.get("unknown_id"), 200), _label(item.get("question"), 1000)
+            if not key or not question:
+                counts["unknowns"] += 1
+                em.skip(f"unknowns[{i}]", "malformed")
+                continue
+            em.emit("rea.unknown", key, question, path=".", digest=digest, basis="inferred",
+                    data={"severity": _label(item.get("severity"), 40), "status": _label(item.get("status"), 40)},
+                    limitations=[NOTE] + extra, coverage="unknown")
+
+
+# ------------------------------------------------------------------------------------------------ Android folders
+
+def _listing(path):
+    """{name: path} of a folder's entries that are not links."""
+    try:
+        with os.scandir(path) as entries:
+            return {e.name: e.path for e in entries if not safety.is_link(e.path)}
+    except OSError:
+        return {}
+
+
+def _folder(path):
+    return path is not None and os.path.isdir(path)
+
+
+def _file(path):
+    return path is not None and os.path.isfile(path)
+
+
+def _modules(path):
+    """The module folders of an export-gradle layout: <module>/src/main/AndroidManifest.xml."""
+    out = []
+    for name, sub in sorted(_listing(path).items()):
+        main = _listing(_listing(sub).get("src", "")).get("main")
+        if main and _file(_listing(main).get("AndroidManifest.xml")):
+            out.append(name)
+    return out
+
+
+class _Android(_Lane):
+    """The parts JADX and apktool output share: a text manifest, code scanned for endpoint literals and packages."""
+
+    def __init__(self, name, formats):
+        super().__init__(name, dict({k: k.split(".")[1] for k in (
+            "mobile.package", "mobile.permission", "mobile.screen", "mobile.service", "mobile.deeplink",
+            "mobile.setting", "mobile.endpoint", "mobile.sdk")},
+            **{"secret.embedded": "a credential-like string embedded in a file"}), formats)
+
+    def run(self, target, em, opts):
+        state = {"packages": {}, "binary": 0, "too-large": 0, "other": 0, "literals": 0, "partial": False,
+                 "strings": None}
+        finished = False
+        try:
+            self.scan(target, em, state)
+            finished = True
+        finally:
+            for reason in ("binary", "too-large", "other"):
+                if state[reason]:
+                    em.note(f"{state[reason]} files were not read ({'unreadable' if reason == 'other' else reason})",
+                            force=True)
+            if state["literals"]:
+                em.note(f"{state['literals']} literals or names held a credential-like string and were not recorded",
+                        force=True)
+            if state["strings"] is not None:
+                em.note(f"res/values/strings.xml holds {state['strings']} strings (counted only; no text stored)")
+            if not finished:
+                em.note(STOPPED, force=True)
+            self.sdks(em, state, finished)
+
+    def sdks(self, em, state, finished):
+        partial = not finished or state["partial"] or bool(state["binary"] or state["too-large"] or state["other"])
+        for prefix in sorted(state["packages"]):
+            em.emit("mobile.sdk", prefix, f"The app holds classes of the package {prefix}.", path=None, digest=None,
+                    data={"classes": state["packages"][prefix]}, limitations=(BY_TOOL[self.LANE],),
+                    coverage="partial" if partial else "complete")
+
+    def read(self, target, em, rel, state):
+        """(text, digest, replaced) of one text file, its secrets reported; None when it was skipped."""
+        em.budget.check_time()
+        try:
+            data = target.read(rel, em.budget.limits["textBytes"])
+            text, replaced = safety.decode_text(data)
+        except safety.Skip as e:
+            state[e.reason if e.reason in ("binary", "too-large") else "other"] += 1
+            em.skip(rel, e.reason, e.note)
+            return None
+        digest = target.digest_of(rel, data)
+        _secrets(em, rel, text, digest)
+        return text, digest, replaced
+
+    def count_package(self, state, package):
+        for prefix in SDK_PREFIXES:
+            if package == prefix or package.startswith(prefix + "/"):
+                state["packages"][prefix] = state["packages"].get(prefix, 0) + 1
+
+    def endpoints(self, em, rel, text, digest, replaced, state, wanted=None):
+        """mobile.endpoint of the quoted literals of a source file, the first of each in the file."""
+        spans = None
+        found = {}
+        for i, (start, end, value) in enumerate(jsscan.endpoint_literals(text)):
+            if not i % 256:
+                em.budget.check_time()
+            if text[start] != '"' or (wanted is not None and not wanted(text, start)):
+                continue
+            if spans is None:
+                prepared = safety.Prepared(text)
+                spans = (getattr(prepared, "secret_spans", None) or prepared._secret_spans)()
+                ends = [e for _, e, _ in spans]
+            k = _first_after(ends, start)
+            if k < len(spans) and spans[k][0] < end:
+                state["literals"] += 1
+                continue
+            if jsscan.mask(value) != value or hide_assigned(value) != value:
+                state["literals"] += 1
+                continue
+            if value not in found:
+                found[value] = (start, end)
+        if not found:
+            return
+        em.text(rel, jsscan.excerpt_copy(text, list(found.values())))
+        lines = _line_index(text)
+        lims = (BY_TOOL[self.LANE],) + ((safety.UTF8_NOTE,) if replaced else ())
+        for value, (start, _) in found.items():
+            em.budget.check_time()
+            em.emit("mobile.endpoint", value, f"The code holds the endpoint {value}.", path=rel, digest=digest,
+                    line=_line_of(lines, start), col=start, data={"from": "source"}, limitations=lims,
+                    coverage="partial" if replaced else "complete")
+
+    def manifest(self, target, em, rel, state, fill=None):
+        found = self.read(target, em, rel, state)
+        if found is None:
+            return
+        text, digest, replaced = found
+        head = text.lstrip("\ufeff").lstrip()
+        if not head:
+            em.skip(rel, "malformed", "an empty AndroidManifest.xml")
+            return
+        if not head.startswith(("<?xml", "<manifest")):
+            em.skip(rel, "unsupported", "an AndroidManifest.xml that is not text XML")
+            return
+        if "<!DOCTYPE" in text or "<!ENTITY" in text:
+            em.skip(rel, "malformed", DOCTYPE)
+            return
+        try:
+            root = xml.etree.ElementTree.fromstring(text.encode("utf-8"))
+        except safety.PARSE_ERRORS + (LookupError,):
+            em.skip(rel, "malformed", "an AndroidManifest.xml that does not parse")
+            return
+        lims = [BY_TOOL[self.LANE]] + ([safety.UTF8_NOTE] if replaced else [])
+        _facts(em, root, rel, digest, self.BY, lims, replaced, fill or {})
+
+
+def _line_index(text):
+    breaks, i = [], text.find("\n")
+    while i >= 0:
+        breaks.append(i)
+        i = text.find("\n", i + 1)
+    return breaks
+
+
+def _line_of(breaks, offset):
+    return _first_after(breaks, offset - 1) + 1
+
+
+def _first_after(ordered, value):
+    """The index of the first item of a sorted list that is greater than value."""
+    low, high = 0, len(ordered)
+    while low < high:
+        mid = (low + high) // 2
+        if ordered[mid] <= value:
+            low = mid + 1
+        else:
+            high = mid
+    return low
+
+
+# the elements engine.manifest_facts reads, by parent
+_CHILDREN = {"manifest": ("uses-sdk", "uses-permission", "application"),
+             "application": ("activity", "activity-alias", "service", "receiver", "provider"),
+             "activity": ("intent-filter",), "activity-alias": ("intent-filter",), "service": ("intent-filter",),
+             "receiver": ("intent-filter",), "provider": ("intent-filter",),
+             "intent-filter": ("action", "category", "data")}
+_ATTRS = ("package", "versionName", "versionCode", "minSdkVersion", "targetSdkVersion", "name", "exported",
+          "autoVerify", "scheme", "host", "path", "pathPrefix", "pathPattern") + engine.SETTINGS
+
+
+def _local(name):
+    return name.split("}", 1)[-1]
+
+
+class _Marked:
+    """The emitter as manifest_facts sees it when the text was damaged or values were left out: partial records."""
+
+    def __init__(self, em, coverage):
+        self.em, self.coverage = em, coverage
+
+    def emit(self, *args, **kwargs):
+        return self.em.emit(*args, coverage=self.coverage, **kwargs)
+
+
+def _value(name, value, left):
+    """An attribute value as manifest_facts may take it; None when it is left out (counted)."""
+    if len(value) > VALUE_MAX:
+        left["long"] += 1
+        return None
+    if safety.scrub(safety.clean_text(value))[1]:
+        left["secret"] += 1
+        return None
+    route = name in ("path", "pathPrefix", "pathPattern")
+    if name == "host":
+        value = value.rsplit("@", 1)[-1]
+    if route:
+        value = jsscan.path_of(value.split("#", 1)[0].split("?", 1)[0])
+    value = jsscan.hide_emails(safety.clean_text(value), "{id}")
+    if jsscan.mask(value) != value or hide_assigned(value) != value:  # password=..., a query value, the user part of a URL
+        left["secret"] += 1
+        return None
+    # a deep link's /home/... is a route of the app; anywhere else it is a path of the computer
+    return value if route and value.startswith("/") else hide_paths(value)
+
+
+def _node(element, em, left):
+    """(name, attrs, children) of an element with only what manifest_facts reads (manifest, application, component,
+    intent filter, data: no deeper)."""
+    name = _local(element.tag)
+    attrs = {}
+    for key, value in element.attrib.items():
+        key = _local(key)
+        if key in _ATTRS:
+            value = _value(key, value, left)
+            if value is not None:
+                attrs[key] = value
+    children = []
+    for i, child in enumerate(element):
+        if not i % 512:
+            em.budget.check_time()
+        if isinstance(child.tag, str) and _local(child.tag) in _CHILDREN.get(name, ()):
+            children.append(_node(child, em, left))
+    return name, attrs, children
+
+
+def _bounded_links(node, total, left):
+    """The data elements of an intent filter cut so scheme x host x path stays small: the engine writes one key for
+    each combination."""
+    name, attrs, children = node
+    schemes = hosts = paths = 0
+    kept = []
+    for child in children:
+        if child[0] != "data":
+            kept.append(child)
+            continue
+        a = child[1]
+        s = schemes + bool(a.get("scheme"))
+        h = hosts + bool(a.get("host"))
+        p = paths + sum(bool(a.get(k)) for k in ("path", "pathPrefix", "pathPattern"))
+        size = s * max(h, 1) * max(p, 1)
+        if size > LINK_PRODUCT or total[0] + size > LINK_TOTAL:
+            left["links"] += 1
+            break
+        schemes, hosts, paths = s, h, p
+        kept.append(child)
+    total[0] += schemes * max(hosts, 1) * max(paths, 1)
+    return name, attrs, kept
+
+
+def _flatten(node, depth, out):
+    out.append((depth, node[0], node[1]))
+    for child in node[2]:
+        _flatten(child, depth + 1, out)
+
+
+def _facts(em, root, rel, digest, by, lims, replaced, fill):
+    """engine.manifest_facts over a parsed manifest, in pieces so the time limit is looked at between them."""
+    if _local(root.tag) != "manifest":
+        em.skip(rel, "unsupported", "an XML file that is not an Android manifest")
+        return
+    left = {"long": 0, "secret": 0, "links": 0}
+    _, attrs, children = _node(root, em, left)
+    for key in ("versionName", "versionCode"):
+        if key in fill and attrs.get(key) is None:
+            attrs[key] = fill[key]
+    sdk = next((c[1] for c in children if c[0] == "uses-sdk"), {})
+    for key in ("minSdkVersion", "targetSdkVersion"):
+        if key in fill and sdk.get(key) is None:
+            sdk[key] = fill[key]
+    total = [0]
+    chunks = []
+    permissions = [c for c in children if c[0] == "uses-permission"]
+    for i in range(0, len(permissions), 100):
+        chunks.append(permissions[i:i + 100])
+    for app in (c for c in children if c[0] == "application"):
+        components = []
+        for comp in app[2]:
+            components.append((comp[0], comp[1], [_bounded_links(f, total, left) for f in comp[2]]))
+        for i in range(0, max(len(components), 1), 50):
+            chunks.append([("application", app[1], components[i:i + 50])])
+    lims, cut = list(lims), bool(left["long"] or left["secret"] or left["links"])
+    if cut:
+        lims.append("some values of the manifest were not read")
+        em.note("some values of a manifest were not read: too long, holding a credential-like string, or too many "
+                "link combinations", force=True)
+    out = _Marked(em, "partial" if replaced or cut else "complete")
+    for chunk in chunks or [[]]:
+        em.budget.check_time()
+        elements = []
+        _flatten(("manifest", attrs, [("uses-sdk", sdk, [])] + chunk), 0, elements)
+        engine.manifest_facts(elements, out, path=rel, digest=digest, by=by, limitations=lims)
+
+
+class _Jadx(_Android):
+    def __init__(self):
+        super().__init__("jadx", "a JADX output folder (resources/AndroidManifest.xml or sources/, or the "
+                                 "--export-gradle layout <module>/src/main/AndroidManifest.xml)")
+
+    def detect(self, path):
+        if not path.is_dir():
+            return False
+        top = _listing(path)
+        resources = _listing(top.get("resources", ""))
+        return _folder(top.get("sources")) or _file(resources.get("AndroidManifest.xml")) or bool(_modules(path))
+
+    def scan(self, target, em, state):
+        top = _listing(target.path)
+        manifest = _file(_listing(top.get("resources", "")).get("AndroidManifest.xml"))
+        sources = _folder(top.get("sources"))
+        modules = _modules(target.path)
+        manifests, roots = [], []
+        if manifest or sources or not modules:
+            if manifest:
+                manifests.append("resources/AndroidManifest.xml")
+            else:
+                em.missing("resources/AndroidManifest.xml")
+            if sources:
+                roots.append("sources/")
+            else:
+                em.missing("sources/")
+        for name in modules:
+            manifests.append(f"{name}/src/main/AndroidManifest.xml")
+            roots += [f"{name}/src/main/java/", f"{name}/src/main/kotlin/"]
+            main = _listing(_listing(_listing(top[name]).get("src", "")).get("main", ""))
+            if not (_folder(main.get("java")) or _folder(main.get("kotlin"))):
+                em.missing(f"{name}/src/main/java/")
+        roots = tuple(roots)
+        done = set()
+        for rel in target.files():
+            if rel in manifests:
+                done.add(rel)
+                self.manifest(target, em, rel, state)
+            elif roots and rel.startswith(roots) and rel.endswith((".java", ".kt")):
+                self.source(target, em, rel, state)
+
+    def source(self, target, em, rel, state):
+        found = self.read(target, em, rel, state)
+        if found is None:
+            return
+        text, digest, replaced = found
+        state["partial"] = state["partial"] or replaced
+        for i, (at, m) in enumerate(safety.finditer(_PACKAGE, text)):
+            if not i % 256:
+                em.budget.check_time()
+            if not text[text.rfind("\n", 0, at) + 1:at].strip("\ufeff \t"):  # a declaration, not a mention
+                self.count_package(state, m.group(1).replace(".", "/"))
+                break
+        self.endpoints(em, rel, text, digest, replaced, state)
+
+
+def _const_string(text, start):
+    """True when the literal at start is the operand of a const-string instruction."""
+    line = text[max(text.rfind("\n", 0, start) + 1, start - 80):start].lstrip(" \t")
+    return _CONST.fullmatch(line) is not None
+
+
+class _Apktool(_Android):
+    def __init__(self):
+        super().__init__("apktool", "an apktool output folder (apktool.yml)")
+
+    def detect(self, path):
+        return path.is_dir() and _file(_listing(path).get("apktool.yml"))
+
+    def yml(self, target, em, state):
+        """The four values apktool keeps in apktool.yml, by line (no YAML parser)."""
+        found = self.read(target, em, "apktool.yml", state)
+        values = {}
+        if found is None:
+            return values
+        for i, line in enumerate(found[0].split("\n")):
+            if not i % 1024:
+                em.budget.check_time()
+            m = _YML.match(line.strip(" \t\r"))
+            if m:
+                value = m.group(2).strip().strip("'\"").strip()
+                if value and value != "null":
+                    value = _value(m.group(1), value, {"long": 0, "secret": 0})
+                    if value is not None:
+                        values.setdefault(m.group(1), value)
+        return values
+
+    def scan(self, target, em, state):
+        top = _listing(target.path)
+        manifest = _file(top.get("AndroidManifest.xml"))
+        strings = _listing(_listing(top.get("res", "")).get("values", "")).get("strings.xml")
+        smali = [n for n, p in top.items() if (n == "smali" or n.startswith("smali_")) and _folder(p)]
+        if not manifest:
+            em.missing("AndroidManifest.xml")
+        if not smali:
+            em.missing("smali/")
+        if not _file(strings):
+            em.missing("res/values/strings.xml")
+        fill = self.yml(target, em, state)
+        for rel in target.files():
+            if rel == "AndroidManifest.xml":
+                self.manifest(target, em, rel, state, fill)
+            elif rel == "res/values/strings.xml":
+                found = self.read(target, em, rel, state)
+                if found is not None:
+                    state["strings"] = sum(1 for _ in safety.finditer(_STRING_TAG, found[0]))
+            elif rel.endswith(".smali") and rel.startswith("smali") and rel.split("/", 1)[0] in smali:
+                self.smali(target, em, rel, state)
+
+    def smali(self, target, em, rel, state):
+        found = self.read(target, em, rel, state)
+        if found is None:
+            return
+        text, digest, replaced = found
+        state["partial"] = state["partial"] or replaced
+        for i, (at, m) in enumerate(safety.finditer(_CLASS, text)):
+            if not i % 256:
+                em.budget.check_time()
+            if not text[text.rfind("\n", 0, at) + 1:at].strip("\ufeff \t"):
+                self.count_package(state, m.group(1).rsplit("/", 1)[0])
+                break
+        self.endpoints(em, rel, text, digest, replaced, state, wanted=_const_string)
+
+
+LANES = {"rea": _Rea(), "jadx": _Jadx(), "apktool": _Apktool()}
+
+
+# ------------------------------------------------------------------------------------------------ the command
+
+def command(sub, args, root):
+    """`study import` (7.2)."""
+    lane = LANES.get(args.source)
+    if lane is None:
+        raise BlueprintError("usage", "--from must be rea, jadx or apktool", code=64,
+                             next=f"{core.AGAIN} with --from rea, jadx or apktool")
+    study = engine.run_study(root, "import", Path(args.path), study_id=args.id, authorization=args.authorization,
+                             own=args.own, lanes=[lane])
+    cov, counts = study["coverage"], study["counts"]
+    skipped = sum(cov["skipped"].values())
+    line = (f"Imported {study['target']['name']} ({lane.LANE}): {counts['evidence']} evidence records, "
+            f"{skipped} skipped, {counts['secrets']} secrets redacted.")
+    if cov["truncated"]:
+        line += f" Stopped by the {cov['stoppedBy']}: what was read before is kept."
+    lines = [line + " Next: " + core.run_hint(root, f"study synth {study['id']}", "commands/study")]
+    if not study["target"]["own"]:
+        lines.append("Not committed: remove .gitignore in the study folder to share it.")
+    core.emit(args, args.cmd, {"study": study}, lines)
+    return 0

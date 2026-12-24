@@ -1,0 +1,1234 @@
+"""W2-T: tier B capture (study/capture.py) and the tier C importers (study/importers.py), contract 5.8 and 6.10.
+
+Positive cases come from fixtures_text (built by another workstream from the same contract); the rest are hostile
+inputs built here. Every secret-looking value is built from pieces."""
+import argparse
+import ast
+import base64
+import contextlib
+import io
+import json
+import re
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import support as S
+
+import fixtures_text as FT
+from bp import evidence
+from bp.core import BlueprintError
+from bp.study import capture, engine, importers, jsscan, safety, web
+from test_study_core import leaks, machine_strings, worst_cases
+
+SOURCES = [S.PACKAGE / "study" / "capture.py", S.PACKAGE / "study" / "importers.py"]
+NOTE = FT.REA_NOTE
+SHA = FT.REA_SHA
+
+# one value of every pattern of safety.SECRET_PATTERNS, built from pieces
+PEM_BODY = ["MIIEplantedKeyBodyLine00" + "A" * 24 + "9z", "Zm9vPlantedKeyTail1"]
+HIDDEN = {
+    "aws-key": "AKIA" + "PLANTEDKEY012345",
+    "google-api-key": "AIza" + "SyPlanted-Google_key0123456789abcde",
+    "private-key": "-----BEGIN RSA " + "PRIVATE KEY-----\n" + "\n".join(PEM_BODY) + "\n-----END RSA " + "PRIVATE KEY-----",
+    "jwt": "eyJ" + "PlantedHeader0123" + ".eyJ" + "PlantedBody01234" + "." + "PlantedSignature0123",
+    "stripe-live": "sk_" + "live_PlantedStripe0123456",
+    "slack": "xox" + "b-123456789012-PlantedSlackToken",
+    "github-token": "ghp" + "_PlantedGithubToken0123456789abcd",
+    "bearer": "Bear" + "er planted.bearer-token_0123456789",
+}
+EMAIL = "planted.person" + "@" + "mail.example.test"
+PASSWORD = "Planted-" + "Passw0rd-zq81"
+QUERY = "planted" + "queryvalue" + "77"
+HOME = "/home/planted" + "user/build/Acme.apk"
+WINHOME = "C:" + "\\Users\\Planted Person\\out\\x"
+
+
+def pieces(value):
+    """The parts of a secret a splitter could leave: the runs between '-', '.', '_' and white space."""
+    return [p for p in re.split(r"[-.\s_]+", value) if len(p) >= 8 and p.lower() not in ("private",)]
+
+
+def forbidden():
+    out = [EMAIL, PASSWORD, QUERY, "planteduser", "Planted Person"] + PEM_BODY
+    for name, value in HIDDEN.items():
+        if name != "private-key":
+            out.append(value)
+            out += [p for p in pieces(value) if "lanted" in p or p.isdigit()]
+    return out
+
+
+def found_in(text, values=None):
+    """What of the forbidden values is in text, raw, JSON-escaped, lower-cased or with '-' and '.' changed."""
+    values = forbidden() if values is None else values
+    low = text.lower()
+    slugged = re.sub(r"[^a-z0-9]+", "-", low)
+    out = []
+    for v in values:
+        forms = (v, json.dumps(v)[1:-1], v.lower())
+        slug = re.sub(r"[^a-z0-9]+", "-", v.lower()).strip("-")
+        if any(f in text or f in low for f in forms) or (len(slug) >= 12 and slug in slugged):
+            out.append(v)
+    return out
+
+
+class Project(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="bp t é "))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = self.tmp / "proj"
+        (self.root / ".blueprint").mkdir(parents=True)
+        (self.root / ".blueprint" / "blueprint.json").write_text(
+            json.dumps({"version": 2, "app": {"name": "T"}, "files": []}), encoding="utf-8")
+        self.n = 0
+
+    def put(self, rel, data):
+        p = self.tmp / "in" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(data, (dict, list)):
+            data = json.dumps(data)
+        p.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+        return p
+
+    def study(self, lane, target, sid=None, **kw):
+        self.n += 1
+        sid = sid or f"S-t{self.n}"
+        if isinstance(lane, str):
+            kind, lane = "import", importers.LANES[lane]
+        else:
+            kind, lane = "capture", capture._LANE
+        record = engine.run_study(self.root, kind, target, study_id=sid, own=True, lanes=[lane], **kw)
+        return record, evidence.load(self.root, record["id"])
+
+    def cap(self, steps, har=None, **top):
+        doc = dict({"format": "app-blueprint-capture/1", "steps": steps}, **top)
+        opts = {}
+        if har is not None:
+            opts["har"] = str(self.put(f"{self.n}/x.har", har))
+        return self.study(None, self.put(f"{self.n}/c.json", doc), opts=opts)
+
+    def rea(self, records, unknowns=None, fmt=2):
+        doc = {"evidence_format": fmt, "records": records}
+        if unknowns is not None:
+            doc["unknowns"] = unknowns
+        return self.study("rea", self.put(f"{self.n}/b.json", doc))
+
+    def tree(self, lane, files):
+        root = self.tmp / "in" / f"d{self.n}"
+        root.mkdir(parents=True, exist_ok=True)
+        for rel, data in files.items():
+            self.put(f"d{self.n}/{rel}", data)
+        return self.study(lane, root)
+
+    def stored(self):
+        return "\n".join(p.read_text(encoding="utf-8") for p in sorted((self.root / ".blueprint" / "studies").rglob("*"))
+                         if p.is_file())
+
+
+def by_kind(records):
+    out = {}
+    for r in records:
+        out.setdefault(r["kind"], {})[r["key"]] = r
+    return out
+
+
+def rec(n, result=None, links=(), **over):
+    r = {"evidence_id": f"ev-{n}", "operation": "list_strings", "subject": {"name": "Acme.apk"},
+         "confidence": "observed", "normalized_result": result,
+         "evidence_links": links if links is None or isinstance(links, str) else list(links),
+         "locations": [{"kind": "file-offset", "offset": n}]}
+    r.update(over)
+    return r
+
+
+def request(url, method="GET", **over):
+    return dict({"method": method, "url": url, "status": 200}, **over)
+
+
+def step(n, action="click", **over):
+    return dict({"n": n, "action": action}, **over)
+
+
+# ------------------------------------------------------------------------------------------------ fixtures
+
+class CaptureFixtureTest(Project):
+    def test_the_capture_fixture_gives_exactly_its_facts(self):
+        path, facts = FT.make_capture(self.tmp / "in" / "c.json")
+        study, records = self.study(None, path)
+        got = by_kind(records)
+        self.assertEqual({k: {key: r["data"] for key, r in v.items()} for k, v in got.items()}, facts["kinds"])
+        for r in records:
+            self.assertEqual((r["source"]["path"], r["source"]["digest"], r["by"].split("@")[0], r["basis"],
+                              r["coverage"]), (".", study["target"]["digest"], "tool:capture", "observed", "complete"))
+        self.assertEqual((study["kind"], study["lanes"], study["coverage"]["notes"]), ("capture", ["capture"], []))
+        claims = " ".join(r["claim"] for r in records)
+        for n, marker in facts["replaced"].items():
+            claim = [r["claim"] for r in got["flow.step"].values() if r["key"].startswith(n + " ")][0]
+            self.assertIn(marker, claim)
+        for value in facts["never_stored"]:
+            self.assertNotIn(value, self.stored())
+        self.assertNotIn("Lands on the dashboard", claims + self.stored())
+        self.assertNotIn("Acme web app", self.stored())
+
+    def test_every_variant(self):
+        for variant in FT.VARIANTS["capture"]:
+            with self.subTest(variant=variant):
+                path, facts = FT.make_variant(self.tmp / "in" / variant / "c.json", "capture", variant)
+                expect = facts["expect"]
+                if "error" in expect:
+                    args = argparse.Namespace(template=False, path=str(path), har=None, id=None, authorization=None,
+                                              own=True, json=False, cmd="study capture")
+                    with self.assertRaises(BlueprintError) as ctx:
+                        capture.command("capture", args, self.root)
+                    self.assertEqual((ctx.exception.error, ctx.exception.code), ("bad-capture", 1))
+                    continue
+                study, records = self.study(None, path)
+                got = by_kind(records)
+                for kind, keys in facts["kinds"].items():
+                    for key, data in keys.items():
+                        self.assertEqual(got[kind][key]["data"], data, f"{kind} {key}")
+                for reason in study["coverage"]["skipped"]:
+                    self.assertIn(reason, expect.get("skip", ["malformed"]))
+                if facts.get("coverage") == "partial":
+                    self.assertTrue(records)
+                    for r in records:
+                        self.assertEqual((r["coverage"], safety.UTF8_NOTE in r["limitations"]), ("partial", True),
+                                         r["kind"])
+
+    def test_bad_capture_shapes(self):
+        for body in (b"", b"[1]", b'{"format": "app-blueprint-capture/1"}', b'{"format": "x", "steps": []}',
+                     b"\x00" * 100, b"[" * 100000, b'{"a": 1' + b"0" * 6000):
+            with self.subTest(body=body[:30]):
+                with self.assertRaises(ValueError):
+                    capture._document(body)
+
+    def test_malformed_steps_are_skips_and_next_passes_over_them(self):
+        study, records = self.cap([step(1, "observe"), "x", step("2"), step(True), step(-1), step(10 ** 13),
+                                   step(3, "teleport"), {"n": 4}, step(5, ["click"]), step(6, "wait"),
+                                   step(6, "wait", target="again")])
+        got = by_kind(records)["flow.step"]
+        self.assertEqual({k: r["data"]["next"] for k, r in got.items()},
+                         {"1 observe": 6, "6 wait": 6, "6 wait again": None})
+        self.assertEqual(study["coverage"]["skipped"], {"malformed": 8})
+        self.assertIn("8 steps were not understood and were skipped", study["coverage"]["notes"])
+        self.assertIn("1 steps repeat the number of an earlier step", study["coverage"]["notes"])
+
+    def test_claims_of_each_action(self):
+        _, records = self.cap([step(1, "type", value="hello-there", target="a"), step(2, "select", value=12345),
+                               step(3, "submit", target="form"), step(4, "wait"), step(5, "observe", target="t"),
+                               step(6, "type", value={"a": 1}), step(7, "click", value=""),
+                               step(8, "navigate", url="about:blank")])
+        claims = {r["key"].split()[0]: r["claim"] for r in records if r["kind"] == "flow.step"}
+        self.assertEqual(claims["1"], "Step 1 of the recorded flow types <typed:11 chars> into a.")
+        self.assertEqual(claims["2"], "Step 2 of the recorded flow selects <typed:5 chars>.")
+        self.assertEqual(claims["3"], "Step 3 of the recorded flow submits form.")
+        self.assertEqual(claims["4"], "Step 4 of the recorded flow waits.")
+        self.assertEqual(claims["5"], "Step 5 of the recorded flow observes t.")
+        self.assertEqual(claims["6"], "Step 6 of the recorded flow types <typed>.")
+        self.assertEqual(claims["7"], "Step 7 of the recorded flow clicks with <typed:0 chars>.")
+        last = [r for r in records if r["key"] == "8 navigate"][0]
+        self.assertEqual((last["coverage"], last["limitations"]), ("partial", ["url not understood; not stored"]))
+
+    def test_typed_values_are_taken_out_of_every_other_text(self):
+        steps = [step(1, "type", target="field 'Name'", value="Zed-Quillfeather"),
+                 step(2, "type", target="pin", value=904817),
+                 step(3, "click", target="row ZED-QUILLFEATHER", screen="Hi Zed-Quillfeather 904817",
+                      requests=[request("https://a.test/u/zed-quillfeather/x/Zed%2DQuillfeather?zed-quillfeather=1&q=1",
+                                        requestShape={"Zed-Quillfeather": "string"})])]
+        study, records = self.cap(steps)
+        self.assertEqual(found_in(self.stored(), ["Zed-Quillfeather", "zed%2dquill", "904817"]), [])
+        got = by_kind(records)
+        self.assertEqual(list(got["flow.screen"]), ["Hi <typed:16 chars> <typed:6 chars>"])
+        self.assertIn("3 click row <typed:16 chars>", got["flow.step"])
+        self.assertEqual(list(got["web.endpoint"]), ["GET a.test/u/{id}/x/{id}"])
+        self.assertEqual(got["web.endpoint"]["GET a.test/u/{id}/x/{id}"]["data"]["queryParams"], ["q"])
+        self.assertEqual(got["web.payload-shape"]["GET a.test/u/{id}/x/{id} request"]["data"]["shape"],
+                         {"{id}": "string"})
+        self.assertTrue(any("typed in the flow" in n for n in study["coverage"]["notes"]))
+
+    def test_short_typed_values_are_left_and_too_many_drop_the_labels(self):
+        _, records = self.cap([step(1, "type", value="ab"), step(2, "click", target="tab")])
+        self.assertIn("2 click tab", by_kind(records)["flow.step"])
+        steps = [step(i, "type", value=f"value-{i:05d}") for i in range(501)] + [step(999, "click", target="Save",
+                                                                                       screen="Home")]
+        study, records = self.cap(steps)
+        self.assertIn("999 click", by_kind(records)["flow.step"])
+        self.assertNotIn("flow.screen", by_kind(records))
+        self.assertTrue(any("too many different values" in n for n in study["coverage"]["notes"]))
+
+    def test_labels_that_are_too_long_or_encoded_are_not_stored(self):
+        blob = "QWxhZGRpbjpvcGVuIHNlc2FtZQ9" * 3
+        study, records = self.cap([step(1, "click", target="x" * 1001), step(2, "click", target=blob),
+                                   step(3, "click", target="x" * 900, screen=7)])
+        got = by_kind(records)["flow.step"]
+        self.assertEqual(sorted(k for k in got if len(k) < 20), ["1 click", "2 click"])
+        self.assertEqual(sum(len(k) == 200 for k in got), 1)
+        self.assertNotIn(blob[:30], self.stored())
+        notes = " | ".join(study["coverage"]["notes"])
+        self.assertIn("too long to be labels", notes)
+        self.assertIn("encoded data", notes)
+
+    def test_urls(self):
+        urls = ["https://user:" + PASSWORD + "@a.test:443/x", "HTTP://a.test:80/y;sid=" + QUERY,
+                "wss://a.test:443/socket?token=" + QUERY, "https://a.test:8443/items/123/" + "f" * 20,
+                "https://a.test/u/" + EMAIL, "https://[::1]:8080/z", "http://a.test/@fs/home/x/app.js",
+                "http://a.test/c:/secret/y"]
+        _, records = self.cap([step(1, requests=[request(u) for u in urls])])
+        self.assertEqual(sorted(by_kind(records)["web.endpoint"]), sorted([
+            "GET a.test/x", "GET a.test/y", "GET a.test/socket", "GET a.test:8443/items/{id}/{id}",
+            "GET a.test/u/{id}", "GET [::1]:8080/z", "GET a.test/@fs/{rest*}", "GET a.test/c:/{rest*}"]))
+        self.assertEqual(found_in(self.stored()), [])
+
+    def test_requests_not_understood(self):
+        bad = [1, {}, {"method": "GET"}, {"method": "G T", "url": "https://a.test/"}, request("ftp://a.test/x"),
+               request("/relative"), request("https://a.test:bad/x"), request("https://us er/x"),
+               request("https://a.test/" + "p" * 9000), request("https://a^b.test/")]
+        for item in bad:
+            with self.subTest(item=str(item)[:40]):
+                study, records = self.cap([step(1, requests=[item, request("https://ok.test/")])])
+                got = by_kind(records)
+                flow = got["flow.step"]["1 click"]
+                self.assertEqual((flow["limitations"], flow["coverage"]), ([capture.NOT_REQUEST], "partial"))
+                self.assertEqual(list(got["web.endpoint"]), ["GET ok.test/"])
+                self.assertIn("1 requests of the capture were not understood and were skipped",
+                              study["coverage"]["notes"])
+        _, records = self.cap([step(1, requests={"a": 1})])
+        self.assertEqual(by_kind(records)["flow.step"]["1 click"]["limitations"], [capture.NOT_REQUEST])
+
+    def test_shapes(self):
+        deep = {"a": {"b": {"c": {"d": 1}}}}
+        many = {f"k{i:02d}": "string" for i in range(60)}
+        ids = {"12345": {"x": 1}, "99999": {"y": 1}, EMAIL: {"z": 1}, "n": [{"3fa85f64-5717-4562": 1}],
+               "abcdefabcdefabcd": 1, "shippingAddressLineOne": 1, "a/1": 1, HIDDEN["aws-key"]: 1}
+        study, records = self.cap([step(1, requests=[
+            request("https://a.test/s1", requestShape=deep, responseShape=many),
+            request("https://a.test/s2", requestShape=ids, responseShape="string"),
+            request("https://a.test/s3", responseShape={"old": "string"}, status=500),
+            request("https://a.test/s3", responseShape={"new": "string"}),
+            request("https://a.test/s3", responseShape={"later": "string"}),
+            request("https://a.test/s4", responseShape=[deep, {"z": 1}])])])
+        shapes = {k: r for k, r in by_kind(records)["web.payload-shape"].items()}
+        first = shapes["GET a.test/s1 request"]
+        self.assertEqual((first["data"]["shape"], first["coverage"]),
+                         ({"a": {"b": {"c": {"d": "..."}}}}, "partial"))
+        self.assertIn(safety.deeper_note(4), first["limitations"])
+        self.assertIn(capture.MANY_KEYS, shapes["GET a.test/s1 response"]["limitations"])
+        self.assertEqual(shapes["GET a.test/s2 request"]["data"]["shape"],
+                         {"{id}": {"x": "number", "y": "number", "z": "number"}, "n": [{"3fa85f64-5717-4562": "number"}],
+                          "shippingAddressLineOne": "number", "a/1": "number"})
+        self.assertEqual(shapes["GET a.test/s3 response"]["data"]["shape"], {"new": "string"})
+        self.assertIn("GET a.test/s4 response", shapes)
+        flow = by_kind(records)["flow.step"]["1 click"]
+        self.assertEqual(flow["limitations"], [capture.NOT_SHAPE])
+        self.assertIn("1 request or response shapes were not understood", study["coverage"]["notes"])
+        self.assertEqual(found_in(self.stored()), [])
+
+    def test_the_key_rule_is_the_web_lanes(self):
+        for key in ["1", "12345", "a1b2c3d4", "abcdefabcdefabcd", "0123456789abcdef", "abcdefghijklmnopqrstuvwx",
+                    "abcdefghijklmnopqrstuv1x", "shippingAddressLine1", "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+                    "name", "é1", EMAIL, "a.b", "-" * 20]:
+            self.assertEqual(capture._is_id(key), web._is_id_key(key), key)
+
+    def test_query_names_follow_the_web_lane(self):
+        names = ["q", "page.1", "page.123456", "a=", "x%3D", "12345", "a1b2c3d4e5f6a7b8", EMAIL, "n" * 101, "v.12345"]
+        flow = capture._Flow(mock.Mock())
+        for name in names:
+            expected = not (len(name) > 100 or web._is_value(name))
+            self.assertEqual(flow.query_name(name) is not None, expected, name)
+        self.assertEqual(flow.query_names("a&&b=1&=2&c%20d=3&" + HIDDEN["bearer"].replace(" ", "+") + "=1"),
+                         {"b", "c d"})
+
+    def test_har(self):
+        har = {"log": {"entries": [
+            {"request": {"method": "POST", "url": "https://h.test/api/one?q=" + QUERY + "&bare",
+                         "queryString": [{"name": "q", "value": QUERY}, {"name": "bare", "value": ""},
+                                         {"name": "tok"}, {"name": EMAIL, "value": "1"}, 5],
+                         "headers": [{"name": "Authorization", "value": HIDDEN["bearer"]}],
+                         "postData": {"mimeType": "application/json; x=y", "text": json.dumps({"user": EMAIL})}},
+             "response": {"status": 201, "content": {"mimeType": "application/vnd+json", "encoding": "base64",
+                                                     "text": base64.b64encode(json.dumps(
+                                                         {"k": HIDDEN["aws-key"]}).encode()).decode()}}},
+            {"request": {"method": "GET", "url": "https://h.test/bad"},
+             "response": {"status": 200, "content": {"mimeType": "application/json", "text": "{nope"}}},
+            {"request": {"method": "GET", "url": "https://h.test/b64"},
+             "response": {"status": 200, "content": {"mimeType": "application/json", "text": "!!", "encoding": "base64"}}},
+            {"request": {"method": "GET", "url": "https://h.test/deep"},
+             "response": {"status": 200, "content": {"mimeType": "application/json", "text": "[" * 100000}}},
+            {"request": {"method": "GET", "url": "https://h.test/html"},
+             "response": {"status": 200, "content": {"mimeType": "text/html", "text": "{}"}}},
+            {"request": {"method": "GET", "url": "data:text/plain,x"}, "response": {}},
+            {"request": {"method": "GET", "url": "https://bad host/"}, "response": {}},
+            7, {"request": {}, "response": {}}]}}
+        study, records = self.cap([step(1, requests=[request("https://h.test/api/one", "POST")])], har=har)
+        got = by_kind(records)
+        mine = [r for r in records if r["kind"] == "web.endpoint" and r["key"] == "POST h.test/api/one"]
+        self.assertEqual(sorted((r["source"]["digest"] is None, r["data"]["count"]) for r in mine),
+                         [(False, 1), (True, 1)])
+        from_har = [r for r in mine if r["source"]["digest"] is None][0]
+        self.assertEqual(from_har["data"], {"statuses": [201], "requestTypes": ["application/json"],
+                                            "responseTypes": ["application/vnd+json"], "count": 1,
+                                            "queryParams": ["q"]})
+        self.assertEqual((from_har["source"]["path"], from_har["coverage"]), (".", "complete"))
+        ends = {r["key"]: r for r in records if r["kind"] == "web.endpoint"}
+        for name, text in (("bad", capture.NOT_JSON), ("b64", capture.NOT_BASE64), ("deep", capture.TOO_DEEP)):
+            self.assertEqual((ends[f"GET h.test/{name}"]["limitations"], ends[f"GET h.test/{name}"]["coverage"]),
+                             ([text], "partial"))
+        self.assertEqual(ends["GET h.test/html"]["limitations"], [])
+        self.assertEqual({k: r["data"]["shape"] for k, r in got["web.payload-shape"].items()},
+                         {"POST h.test/api/one request": {"user": "string"},
+                          "POST h.test/api/one response": {"k": "string"}})
+        self.assertEqual(got["secret.embedded"]["aws-key@."]["data"], {"count": 1})
+        self.assertIn("bearer@.", got["secret.embedded"])
+        self.assertEqual(got["secret.embedded"]["aws-key@."]["source"]["digest"], None)
+        notes = " | ".join(study["coverage"]["notes"])
+        for text in ("1 HAR entries without", "1 URLs could not be read", "3 bodies of the HAR",
+                     "HAR entries that are not a request"):
+            self.assertIn(text, notes)
+        self.assertEqual(study["coverage"]["skipped"], {"malformed": 2})
+        self.assertEqual(found_in(self.stored()), [])
+        self.assertNotIn("x.har", self.stored())
+
+    def test_a_har_that_cannot_be_read(self):
+        for body, reason, word in ((b"\x00\x01", "binary", "not read"), (b"{", "malformed", "log.entries"),
+                                   (b"[" * 100000, "depth", "nested too deep"),
+                                   (b" " * (safety.LIMITS["textBytes"] + 1), "too-large", "not read")):
+            with self.subTest(reason=reason):
+                study, records = self.cap([step(1, "observe")], har=body)
+                self.assertEqual(study["coverage"]["skipped"], {reason: 1})
+                self.assertTrue(any(word in n for n in study["coverage"]["notes"]), study["coverage"]["notes"])
+                self.assertEqual([r["kind"] for r in records], ["flow.step"])
+
+    def test_secrets_of_the_capture_file_are_reported_even_when_escaped(self):
+        raw = json.dumps({"format": "app-blueprint-capture/1", "steps": [{"n": 1, "action": "wait",
+                                                                          "note": "@@"}]})
+        escaped = "".join("\\u%04x" % ord(c) for c in HIDDEN["github-token"])
+        _, records = self.study(None, self.put("c.json", raw.replace("@@", escaped)))
+        self.assertIn("github-token@.", by_kind(records)["secret.embedded"])
+
+    def test_a_stop_keeps_what_was_read_and_marks_it(self):
+        real, calls = capture._step_requests, []
+
+        def stopping(*args):
+            calls.append(1)
+            if len(calls) > 5:
+                raise safety.Stop("time-limit")
+            return real(*args)
+
+        steps = [step(i, "observe", requests=[request(f"https://a.test/{i}x")]) for i in range(20)]
+        with mock.patch.object(capture, "_step_requests", stopping):
+            study, records = self.cap(steps)
+        self.assertEqual(study["coverage"]["stoppedBy"], "time-limit")
+        ends = [r for r in records if r["kind"] == "web.endpoint"]
+        self.assertEqual(len(ends), 5)
+        for r in ends:
+            self.assertEqual((r["coverage"], r["limitations"]), ("partial", [capture.STOPPED]))
+
+    def test_secrets_found_before_a_stop_are_stored(self):
+        ticks = iter(range(10 ** 6))
+        steps = [step(i, "wait", note="x") for i in range(100)]
+        steps[0]["note"] = HIDDEN["aws-key"]
+        study, records = self.study(None, self.put("c.json", {"format": "app-blueprint-capture/1", "steps": steps}),
+                                    time_limit=50, clock=lambda: next(ticks))
+        self.assertEqual(study["coverage"]["stoppedBy"], "time-limit")
+        self.assertIn("aws-key@.", by_kind(records)["secret.embedded"])
+
+
+class ReaFixtureTest(Project):
+    def check(self, variant):
+        path, facts = FT.make_rea_bundle(self.tmp / "in" / variant / "b.json", variant)
+        study, records = self.study("rea", path)
+        got = {f"{r['kind']}:{r['key']}": r for r in records}
+        ids = {r["id"]: f"{r['kind']}:{r['key']}" for r in records}
+        for kind, keys in facts["kinds"].items():
+            for key, data in keys.items():
+                r = got[f"{kind}:{key}"]
+                if data:
+                    self.assertEqual(r["data"], data)
+        self.assertEqual(len(records), sum(len(v) for v in facts["kinds"].values()))
+        for want in facts.get("records", []):
+            r = got[f"{want['kind']}:{want['key']}"]
+            self.assertEqual(r["basis"], want["basis"])
+            for k, v in want.get("source", {}).items():
+                self.assertEqual(r["source"][k], v, f"{want['key']} {k}")
+            self.assertEqual((r["coverage"], r["by"]), ("unknown", "import:rea"))
+            if "limitations" in want:
+                self.assertEqual(r["limitations"], want["limitations"])
+            for x in want.get("limitations_include", []):
+                self.assertIn(x, r["limitations"])
+            if "links" in want:
+                self.assertEqual([ids[x] for x in r["links"]], want["links"])
+            if "data_address" in want:
+                self.assertEqual(r["data"]["address"], want["data_address"])
+            if "data_max_bytes" in want:
+                self.assertLessEqual(len(json.dumps(r["data"], separators=(",", ":"))), want["data_max_bytes"])
+                self.assertIn("result", r["data"])
+            if "claim_max_chars" in want:
+                self.assertLessEqual(len(r["claim"]), want["claim_max_chars"])
+        for value in facts.get("never_stored", []):
+            self.assertNotIn(value, self.stored())
+        return study, got, facts
+
+    def test_normal(self):
+        study, got, _ = self.check("normal")
+        r = got["rea.inspect-artifact:inspect_artifact:AndroidManifest.xml"]
+        self.assertEqual(r["data"], {"rea": {"id": "ev-0001", "operation": "inspect_artifact", "authority": "static",
+                                             "provider": "rea-fixture 0.0.0"},
+                                     "result": {"format": "apk", "entries": 42}})
+        self.assertEqual(r["claim"], 'rea inspect_artifact on Acme.apk: {"entries":42,"format":"apk"}')
+        unknown = got["rea.unknown:u-1"]
+        self.assertEqual((unknown["claim"], unknown["basis"], unknown["source"]["digest"]),
+                         ("What does the native library do?", "inferred", study["target"]["digest"]))
+        self.assertEqual((study["kind"], study["lanes"], study["coverage"]["notes"]), ("import", ["rea"], []))
+        for r in got.values():
+            self.assertEqual(evidence.freshness(self.root, study, r, target=self.tmp / "in/normal/b.json"), "fresh")
+
+    def test_tolerant(self):
+        study, _, facts = self.check("tolerant")
+        self.assertEqual(study["coverage"]["skipped"], {"malformed": 3})
+        self.assertIn(facts["note"], study["coverage"]["notes"])
+        self.assertIn("3 records of the bundle were not understood and were skipped", study["coverage"]["notes"])
+
+    def test_empty_and_variants(self):
+        for variant in FT.VARIANTS["rea_bundle"]:
+            if variant == "too_large":
+                continue  # covered by test_a_bundle_over_the_cap
+            with self.subTest(variant=variant):
+                path, facts = FT.make_variant(self.tmp / "in" / variant / "b.json", "rea_bundle", variant)
+                if "error" in facts.get("expect", {}):
+                    with self.assertRaises(BlueprintError) as ctx:
+                        self.study("rea", path)
+                    self.assertEqual(ctx.exception.error, "target-unsupported")
+                    self.assertIn("evidence_format", ctx.exception.message)
+                    continue
+                study, records = self.study("rea", path)
+                got = by_kind(records)
+                for kind, keys in facts.get("kinds", {}).items():
+                    for key in keys:
+                        self.assertIn(key, got[kind])
+                if facts.get("coverage") == "partial":
+                    for r in records:
+                        self.assertIn(safety.UTF8_NOTE, r["limitations"])
+
+    def test_a_bundle_over_the_cap(self):
+        path = self.put("b.json", {"evidence_format": 2, "records": []})
+        with mock.patch.dict(safety.LIMITS, {"reaBundleBytes": 10}):
+            self.assertFalse(importers.LANES["rea"].detect(path))
+        self.assertTrue(importers.LANES["rea"].detect(path))
+        for body in ('{"evidence_format": "2", "records": []}', '{"evidence_format": 2, "records": {}}',
+                     '{"evidence_format": true, "records": []}', "[]", '{"records": []}'):
+            self.assertFalse(importers.LANES["rea"].detect(self.put("b.json", body)), body)
+
+
+class ReaBehaviourTest(Project):
+    def test_links(self):
+        records = [rec(1, links=["ev-2"]), rec(2, links=["ev-1", "ev-2", "ev-404", {"evidence_id": "ev-1"},
+                                                         {"x": 1}, 3, "ev-bad"]),
+                   rec(3, operation=None, evidence_id="ev-bad"),
+                   rec(4, links="ev-1"), rec(5, links=None), rec(6, evidence_id="ev-1"),
+                   rec(7, links=[f"ev-{i}" for i in range(1000, 1200)])]
+        study, got = self.rea(records)
+        got = {r["key"]: r for r in got}
+        ids = {r["id"]: k for k, r in got.items()}
+        self.assertEqual([ids[x] for x in got["list_strings:1"]["links"]], ["list_strings:2"])
+        two = got["list_strings:2"]
+        self.assertEqual([ids[x] for x in two["links"]], ["list_strings:1", "list_strings:2"])
+        self.assertEqual(two["limitations"], [NOTE, "link ev-404 not in this bundle; dropped",
+                                              "link not understood; dropped", "link ev-bad not in this bundle; dropped"])
+        self.assertEqual(got["list_strings:4"]["limitations"], [NOTE, "link not understood; dropped"])
+        self.assertEqual(got["list_strings:5"]["limitations"], [NOTE])
+        seven = got["list_strings:7"]["limitations"]
+        self.assertEqual(len(seven), 22)
+        self.assertEqual(seven[-1], "more links not in this bundle; dropped")
+
+    def test_links_past_the_cap(self):
+        records = [rec(i) for i in range(1, 110)] + [rec(500, links=[f"ev-{i}" for i in range(1, 110)])]
+        study, got = self.rea(records)
+        got = {r["key"]: r for r in got}
+        self.assertEqual(len(got["list_strings:500"]["links"]), 100)
+        self.assertIn("more than 100 links; the rest dropped", got["list_strings:500"]["limitations"])
+        self.assertIn("1 records had more links than are kept", study["coverage"]["notes"])
+
+    def test_link_ids_match_for_every_kind_of_source(self):
+        records = [rec(1, locations=[{"kind": "artifact-path", "path": "a/b.txt"}]),
+                   rec(2, locations=[], subject={"name": HIDDEN["aws-key"]}),
+                   rec(3, locations=[{"kind": "artifact-path", "path": f"k/{HIDDEN['aws-key']}"}]),
+                   rec(4, links=["ev-1", "ev-2", "ev-3"])]
+        _, got = self.rea(records)
+        four = [r for r in got if r["key"] == "list_strings:4"][0]
+        self.assertEqual(sorted(four["links"]), sorted(r["id"] for r in got if r is not four
+                                                       and r["kind"] == "rea.list-strings"))
+        self.assertEqual(found_in(self.stored()), [])
+
+    def test_locations(self):
+        sha = {"name": "Acme.apk", "identity": {"sha256": SHA.upper()}}
+        records = [rec(1, subject=sha, locations=["x", {"kind": "symbol"}, {"kind": "artifact-path", "path": "a\\b.c"},
+                                                  {"kind": "file-offset", "offset": 7},
+                                                  {"kind": "address", "address": 4660}]),
+                   rec(2, 2, locations=[{"kind": "artifact-path", "path": HOME}]),
+                   rec(3, 3, locations=[{"kind": "artifact-path", "path": WINHOME}]),
+                   rec(4, 4, locations=[{"kind": "artifact-path", "path": "../up"}]),
+                   rec(5, 5, locations=[{"kind": "file-offset", "offset": -1}, {"kind": "file-offset", "offset": True}]),
+                   rec(6, 6, locations="x", subject={"name": "Acme.apk", "identity": {"sha256": "zz"}})]
+        _, got = self.rea(records)
+        self.assertEqual(len(got), 6)
+        first = [r for r in got if r["data"].get("address") == "4660"][0]
+        self.assertEqual((first["source"]["path"], first["source"]["offset"], first["source"]["digest"]),
+                         ("a/b.c", 7, "sha256:" + SHA))
+        for r in got:
+            if r is not first:
+                self.assertEqual((r["source"]["path"], r["source"]["offset"], r["source"]["digest"]),
+                                 (None, None, None))
+        refused = [r for r in got
+                   if "a location path was not a path inside the artifact; not stored" in r["limitations"]]
+        self.assertEqual(len(refused), 3)
+        self.assertEqual(found_in(self.stored().replace(SHA, "")), [])
+
+    def test_records_that_are_refused(self):
+        bad = [rec(1, subject={"name": HOME}), rec(2, subject={"name": "a\\b"}), rec(3, subject={}),
+               rec(4, operation="  "), rec(5, subject={"name": ".."}), rec(6, subject={"name": "C:x"}),
+               rec(7, operation="x" * 81), rec(8, operation="run " + HIDDEN["aws-key"]),
+               rec(9, operation="open/" + "planteduser"), rec(10, operation=EMAIL)]
+        study, got = self.rea(bad)
+        self.assertEqual([r for r in got if r["kind"] != "secret.embedded"], [])
+        self.assertEqual(study["coverage"]["skipped"], {"malformed": 10})
+        notes = " | ".join(study["coverage"]["notes"])
+        self.assertIn("6 records of the bundle", notes)
+        self.assertIn("4 records were skipped: their operation", notes)
+        self.assertEqual(found_in(self.stored()), [])
+
+    def test_unknowns(self):
+        items = [{"unknown_id": "u-1", "question": "Why " + HIDDEN["slack"] + " " + EMAIL + "?", "severity": 3},
+                 {"unknown_id": "u-2"}, {"question": "x"}, "x"]
+        study, got = self.rea([], items)
+        kinds = by_kind(got)
+        self.assertEqual(list(kinds["rea.unknown"]), ["u-1"])
+        self.assertEqual(kinds["rea.unknown"]["u-1"]["data"], {"severity": None, "status": None})
+        self.assertEqual(study["coverage"]["skipped"], {"malformed": 3})
+        self.assertEqual(found_in(self.stored()), [])
+        study, _ = self.rea([], {"a": 1})
+        self.assertIn("1 unknowns of the bundle were not understood and were skipped", study["coverage"]["notes"])
+
+    def test_the_result_is_cleaned_and_cut(self):
+        result = {"url": "https://bob:" + PASSWORD + "@h.test/u/123456/x?key=" + QUERY, "home": HOME,
+                  "win": "opened " + WINHOME + "\nnext", "mail": EMAIL, "password": PASSWORD, "apiToken": 12345,
+                  "tokens": ["a"], HIDDEN["jwt"]: 1, "n" * 201: 1, "ws": "ws://h.test:80/s;sid=" + QUERY,
+                  "bad": "https://ho st/", "worse": "https://a^b/x", "route": "see /api/v1/x",
+                  "pem": ["-----BEGIN RSA " + "PRIVATE KEY-----"] + PEM_BODY + ["-----END RSA " + "PRIVATE KEY-----",
+                                                                               "after"],
+                  "blob": "QWxhZGRpbjpvcGVuIHNlc2FtZQ9" * 3, "f": 1.5, "t": True, "z": None, "session": True}
+        _, got = self.rea([rec(1, result)])
+        data = [r for r in got if r["kind"] == "rea.list-strings"][0]["data"]["result"]
+        self.assertEqual(data["url"], "https://h.test/u/{id}/x")
+        self.assertEqual(data["home"], "<path>")
+        self.assertEqual(data["win"], "opened <path>\nnext")
+        self.assertEqual((data["password"], data["apiToken"], data["session"]), ("<redacted>", "<redacted>", True))
+        self.assertEqual((data["ws"], data["bad"], data["worse"]),
+                         ("ws://h.test/s", "https://ho st/", "<url not stored>"))
+        self.assertEqual(data["route"], "see /api/v1/x")
+        self.assertEqual(data["pem"], [safety.PLACEHOLDER] * 4 + ["after"])
+        self.assertEqual(data["blob"], "<encoded text not stored>")
+        self.assertEqual((data["f"], data["t"], data["z"]), (1.5, True, None))
+        self.assertEqual(found_in(self.stored()), [])
+
+    def test_key_material_over_keys_and_limitations(self):
+        head = "-----BEGIN RSA " + "PRIVATE KEY-----"
+        lines = [head] + PEM_BODY
+        _, got = self.rea([rec(1, {"a": head, "b": {k: 1 for k in PEM_BODY}}),
+                           rec(2, {head: 1, "z" + PEM_BODY[1]: PEM_BODY[1]}), rec(3, None, limitations=lines + [4, ""])])
+        self.assertEqual(found_in(self.stored()), [])
+        three = [r for r in got if r["key"] == "list_strings:3"][0]
+        self.assertEqual(three["limitations"], [safety.PLACEHOLDER, NOTE])
+
+    def test_huge_and_hostile_results_stay_small(self):
+        deep = 1
+        for _ in range(200):
+            deep = [deep]
+        big = {"k%06d" % i: ["x" * 90] * 4 for i in range(3000)}
+        records = [rec(1, big), rec(2, deep), rec(3, "y" * 70000), rec(4, ["z" * 3000] * 2000),
+                   rec(5, {"a" * 199 + str(i): 1 for i in range(100)}, limitations=["l%d" % i for i in range(30)]),
+                   rec(6, "q " * 5000, provider={"name": "n" * 500, "version": 3}, authority="a" * 500,
+                       evidence_id="e" * 500)]
+        _, got = self.rea(records)
+        got = {r["key"]: r for r in got}
+        for r in got.values():
+            self.assertIn("result", r["data"])
+            self.assertIn("data trimmed", r["limitations"])
+            self.assertLessEqual(len(json.dumps(r["data"], separators=(",", ":"), ensure_ascii=False)), 4096)
+        self.assertEqual(got["list_strings:3"]["data"]["result"], "<long text not stored>")
+        self.assertIn("10 more rea limitations not kept", got["list_strings:5"]["limitations"])
+        self.assertEqual(len(got["list_strings:6"]["data"]["rea"]["authority"]), 80)
+
+    def test_a_million_links_and_cycles_stay_quick(self):
+        records = [rec(1, links=["ev-2"] * 200000 + [{"evidence_id": "ev-1"}] * 200000), rec(2, links=["ev-1"])]
+        started = time.monotonic()
+        _, got = self.rea(records)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(sorted(len(r["links"]) for r in got), [1, 2])
+
+    def test_a_large_text_is_searched_in_pieces(self):
+        em = engine.Emitter("S-x", "a", safety.Budget(), "import:rea")
+        text = ('"' + HIDDEN["aws-key"] + '",') * 50
+        with mock.patch.object(importers, "PIECE", 100):
+            self.assertEqual(importers._found(em, text), ["aws-key"] * 50)
+        with mock.patch.object(importers, "PIECE", 64):
+            self.assertEqual(importers._found(em, "-----BEGIN RSA " + "PRIVATE KEY-----" + "A," * 100),
+                             ["private-key"])
+
+
+# ------------------------------------------------------------------------------------------------ JADX and apktool
+
+class AndroidFixtureTest(Project):
+    def check(self, lane, maker, variant):
+        root, facts = maker(self.tmp / "in" / variant / "out", variant)
+        study, records = self.study(lane, root)
+        got = by_kind(records)
+        self.assertEqual({k: {key: r["data"] for key, r in v.items()} for k, v in got.items() if k != "secret.embedded"},
+                         {k: v for k, v in facts["kinds"].items() if k != "secret.embedded"})
+        self.assertEqual(sorted(got.get("secret.embedded", {})), sorted(facts["kinds"].get("secret.embedded", {})))
+        for literal, where in facts.get("locations", {}).items():
+            source = got["mobile.endpoint"][literal]["source"]
+            self.assertEqual((source["path"], source["line"]), (where["path"], where["line"]))
+        cov = study["coverage"]
+        self.assertEqual(cov["missing"], facts.get("missing", []))
+        self.assertEqual(sum(cov["skipped"].values()), len(facts.get("skips", {})))
+        for reason in facts.get("skips", {}).values():
+            self.assertIn(reason, cov["skipped"])
+        for note in facts.get("notes", []):
+            self.assertIn(note, cov["notes"])
+        for value in facts.get("never_stored", []):
+            self.assertNotIn(value, self.stored())
+        for r in records:
+            self.assertEqual((r["by"], r["basis"]), (f"import:{lane}", "observed"))
+            if r["kind"] != "secret.embedded":
+                self.assertEqual(r["limitations"], [importers.BY_TOOL[lane]], r["kind"])
+        return study, got
+
+    def test_jadx(self):
+        for variant in ("normal", "gradle", "empty", "no_manifest", "no_sources", "doctype", "bad_manifest",
+                        "binary_manifest", "unsupported_manifest"):
+            with self.subTest(variant=variant):
+                self.check("jadx", FT.make_jadx_dir, variant)
+
+    def test_apktool(self):
+        for variant in ("normal", "empty", "no_manifest", "binary_manifest", "no_smali", "doctype", "bad_yml",
+                        "unquoted", "unsupported_manifest"):
+            with self.subTest(variant=variant):
+                study, _ = self.check("apktool", FT.make_apktool_dir, variant)
+                if variant == "normal":
+                    self.assertIn("res/values/strings.xml holds 3 strings (counted only; no text stored)",
+                                  study["coverage"]["notes"])
+
+    def test_the_wrong_importer_for_a_folder(self):
+        jadx, _ = FT.make_jadx_dir(self.tmp / "in" / "j")
+        apktool, _ = FT.make_apktool_dir(self.tmp / "in" / "a")
+        file = self.put("f.txt", "x")
+        for lane, target in (("apktool", jadx), ("jadx", apktool), ("jadx", file), ("apktool", file),
+                             ("jadx", self.tmp / "proj")):
+            with self.subTest(lane=lane, target=target.name):
+                with self.assertRaises(BlueprintError) as ctx:
+                    self.study(lane, target)
+                self.assertEqual(ctx.exception.error, "target-unsupported")
+                self.assertIn("apktool.yml" if lane == "apktool" else "sources/", ctx.exception.message)
+
+
+MANIFEST = '<?xml version="1.0"?>\n<manifest xmlns:android="http://schemas.android.com/apk/res/android" %s>%s</manifest>'
+
+
+def manifest(body, attrs='package="com.x"'):
+    return MANIFEST % (attrs, body)
+
+
+def intent(data, extra=""):
+    return ('<intent-filter><action android:name="android.intent.action.VIEW"/>'
+            '<category android:name="android.intent.category.BROWSABLE"/>%s%s</intent-filter>' % (data, extra))
+
+
+class AndroidBehaviourTest(Project):
+    def jadx(self, files):
+        study, records = self.tree("jadx", files)
+        return study, by_kind(records)
+
+    def test_endpoint_literals(self):
+        code = "\n".join([
+            'a = "https://u:' + PASSWORD + '@h.test/a?k=' + QUERY + '#f";', "b = 'https://h.test/single';",
+            'c = "/api/x;sid=' + QUERY + '"; d = "/api/x";', 'e = "http://h.test/u/' + EMAIL + '";',
+            'f = "https://h.test/' + HIDDEN["aws-key"] + '";', 'g = "not /api/y here";', 'h = "/apiary";'])
+        study, got = self.jadx({"sources/A.java": code})
+        self.assertEqual(sorted(got["mobile.endpoint"]),
+                         ["/api/x", "http://h.test/u/{id}", "https://h.test/a"])
+        self.assertIn("1 literals or names held a credential-like string and were not recorded",
+                      study["coverage"]["notes"])
+        self.assertEqual(found_in(self.stored()), [])
+
+    def test_a_literal_inside_a_key_block_is_dropped(self):
+        code = "// -----BEGIN RSA " + "PRIVATE KEY-----\n" + 'x = "/api/' + PEM_BODY[1] + '";\n'
+        _, got = self.jadx({"sources/A.java": code})
+        self.assertNotIn("mobile.endpoint", got)
+        self.assertEqual(found_in(self.stored()), [])
+
+    def test_packages(self):
+        files = {"sources/a.java": "/* package com.stripe.x; */\npackage com.stripe.android.net;\npackage io.sentry;\n",
+                 "sources/b.kt": "package com.stripe\n", "sources/c.java": "package com.stripeless;\n",
+                 "sources/d.java": "package retrofit2;\n", "sources/e.txt": "package okhttp3;",
+                 "resources/e.java": "package okhttp3;"}
+        _, got = self.jadx(files)
+        self.assertEqual({k: r["data"]["classes"] for k, r in got["mobile.sdk"].items()},
+                         {"com/stripe": 2, "retrofit2": 1})
+        self.assertEqual(got["mobile.sdk"]["com/stripe"]["coverage"], "complete")
+
+    def test_unread_sources_make_partial_records_and_a_note(self):
+        files = {"sources/a.java": "package io.sentry;\n", "sources/b.java": b"\x00\x00",
+                 "sources/c.java": "x" * (safety.LIMITS["textBytes"] + 1),
+                 "sources/d.java": b'package io.sentry;\n// \xff\ny = "/api/z";\n'}
+        study, got = self.jadx(files)
+        self.assertEqual(study["coverage"]["skipped"], {"binary": 1, "too-large": 1})
+        self.assertIn("1 files were not read (binary)", study["coverage"]["notes"])
+        self.assertIn("1 files were not read (too-large)", study["coverage"]["notes"])
+        self.assertEqual(got["mobile.sdk"]["io/sentry"]["coverage"], "partial")
+        z = got["mobile.endpoint"]["/api/z"]
+        self.assertEqual((z["coverage"], safety.UTF8_NOTE in z["limitations"]), ("partial", True))
+
+    def test_damaged_manifests(self):
+        for body, reason in ((b"", "malformed"), (b"<manifest>", "malformed"), (b"\x00" * 8, "binary"),
+                             (b'<?xml version="1.0" encoding="nope"?><manifest/>', "malformed"),
+                             (b'<!ENTITY a "b"><manifest/>', "unsupported"),
+                             (b'<manifest><!-- <!ENTITY x --></manifest>', "malformed")):
+            with self.subTest(body=body):
+                study, got = self.jadx({"resources/AndroidManifest.xml": body})
+                self.assertEqual(study["coverage"]["skipped"], {reason: 1})
+                self.assertEqual(got, {})
+                self.assertNotIn("resources/AndroidManifest.xml", study["coverage"]["missing"])
+        study, got = self.jadx({"resources/AndroidManifest.xml": "<?xml version='1.0'?><other/>"})
+        self.assertEqual(study["coverage"]["skipped"], {"unsupported": 1})
+        deep = manifest("<a>" * 5000 + "</a>" * 5000)
+        study, got = self.jadx({"resources/AndroidManifest.xml": "\n  " + deep[deep.index("<manifest"):]})
+        self.assertEqual(list(got["mobile.package"]), ["com.x"])
+
+    def test_manifest_values_are_cleaned(self):
+        body = ('<uses-permission android:name="%s"/><uses-permission android:name="p.%s"/>'
+                '<uses-permission android:name="%s"/>' % (EMAIL, HIDDEN["aws-key"], "n" * 600)
+                + '<application android:networkSecurityConfig="%s"><activity android:name=".A">%s</activity>'
+                  '</application>' % (HOME, intent('<data android:scheme="https" android:host="u:%s@h.test" '
+                                                   'android:pathPrefix="/home/feed?k=%s"/>' % (PASSWORD, QUERY))))
+        study, got = self.jadx({"resources/AndroidManifest.xml": manifest(body, 'package="com.x" android:versionName="%s"'
+                                                                          % HOME)})
+        self.assertEqual(list(got["mobile.permission"]), ["{id}"])
+        self.assertEqual(list(got["mobile.deeplink"]), ["https://h.test/home/feed"])
+        self.assertEqual(got["mobile.package"]["com.x"]["data"]["versionName"], "<path>")
+        self.assertEqual(got["mobile.setting"]["networkSecurityConfig"]["data"], {"value": "<path>"})
+        self.assertEqual(got["mobile.package"]["com.x"]["coverage"], "partial")
+        self.assertIn("some values of the manifest were not read", got["mobile.package"]["com.x"]["limitations"])
+        self.assertTrue(any("some values of a manifest" in n for n in study["coverage"]["notes"]))
+        self.assertEqual(found_in(self.stored()), [])
+
+    def test_link_combinations_are_bounded(self):
+        data = "".join('<data android:scheme="s%d" android:host="h%d" android:path="/p%d"/>' % (i, i, i)
+                       for i in range(1000))
+        many = "".join('<activity android:name=".A%d">%s</activity>' % (i, intent(data[:data.index("/>", 900) + 2]))
+                       for i in range(60))
+        for body in ('<application><activity android:name=".A">%s</activity></application>' % intent(data),
+                     "<application>%s</application>" % many):
+            started = time.monotonic()
+            study, got = self.jadx({"resources/AndroidManifest.xml": manifest(body)})
+            self.assertLess(time.monotonic() - started, 30)
+            self.assertLessEqual(len(got["mobile.deeplink"]), importers.LINK_TOTAL)
+            self.assertIn("mobile.screen", got)
+            self.assertEqual(got["mobile.package"]["com.x"]["coverage"], "partial")
+        study, got = self.jadx({"resources/AndroidManifest.xml": manifest(
+            '<application><activity android:name=".A">%s</activity></application>'
+            % intent('<data android:scheme="s" android:host="h"/><data android:path="/p"/>'))})
+        self.assertEqual(list(got["mobile.deeplink"]), ["s://h/p"])
+
+    def test_many_components_are_all_read(self):
+        body = ("".join('<uses-permission android:name="p%d"/>' % i for i in range(250))
+                + "<application>%s</application>" % "".join('<service android:name=".S%d"/>' % i for i in range(130)))
+        _, got = self.jadx({"resources/AndroidManifest.xml": manifest(body)})
+        self.assertEqual((len(got["mobile.permission"]), len(got["mobile.service"]), len(got["mobile.package"])),
+                         (250, 130, 1))
+
+    def test_yml_fills_only_what_the_manifest_lacks(self):
+        yml = "  minSdkVersion: '21'\n  targetSdkVersion: 30\n  versionCode: '7'\n  versionName: " + HIDDEN["aws-key"] \
+              + "\n  versionName: '2.0'\n"
+        files = {"apktool.yml": yml,
+                 "AndroidManifest.xml": manifest('<uses-sdk android:targetSdkVersion="34"/>')}
+        _, records = self.tree("apktool", files)
+        self.assertEqual(by_kind(records)["mobile.package"]["com.x"]["data"],
+                         {"versionName": "2.0", "versionCode": 7, "minSdk": 21, "targetSdk": 34})
+        self.assertIn("secret.embedded", by_kind(records))
+        self.assertEqual(found_in(self.stored()), [])
+
+    def test_smali(self):
+        smali = "\n".join(['.class public final Lio/sentry/android/A;', '# .class Lcom/stripe/B;',
+                           '    const-string/jumbo p1, "/api/j"', '    const-string v0,"/api/k"',
+                           '    invoke-static {v0}, "/api/no"', '    const-string v0, "a" # "/api/no2"'])
+        files = {"apktool.yml": "x", "smali_classes3/A.smali": smali, "other/B.smali": '.class Lokhttp3/C;'}
+        _, records = self.tree("apktool", files)
+        got = by_kind(records)
+        self.assertEqual(sorted(got["mobile.endpoint"]), ["/api/j", "/api/k"])
+        self.assertEqual({k: r["data"]["classes"] for k, r in got["mobile.sdk"].items()}, {"io/sentry": 1})
+
+    def test_a_stop_keeps_the_histogram_and_says_so(self):
+        files = {f"sources/a{i:03d}.java": "package io.sentry;\n" for i in range(60)}
+        root = self.tmp / "in" / "stop"
+        for rel, text in files.items():
+            self.put("stop/" + rel, text)
+        ticks = iter(range(10 ** 6))
+        study, records = self.study("jadx", root, time_limit=150, clock=lambda: next(ticks))
+        self.assertEqual(study["coverage"]["stoppedBy"], "time-limit")
+        sdk = by_kind(records)["mobile.sdk"]["io/sentry"]
+        self.assertTrue(0 < sdk["data"]["classes"] < 60)
+        self.assertEqual(sdk["coverage"], "partial")
+        self.assertIn(importers.STOPPED, study["coverage"]["notes"])
+
+
+# ------------------------------------------------------------------------------------------------ leaks
+
+def hostile_values():
+    """Every pattern, alone and between other words and separators, plus the other things never stored."""
+    out = []
+    for value in HIDDEN.values():
+        out += [value, "x " + value + " y", "a-" + value, "p." + value, "/api/" + value, "?" + value + "=1",
+                "https://h.test/" + value + "?" + value + "=" + value]
+    out += [EMAIL, HOME, WINHOME, "password=" + PASSWORD, "https://u:" + PASSWORD + "@h.test/x?q=" + QUERY,
+            "https://h.test/p?mail=" + EMAIL]
+    return out
+
+
+def in_url(v):
+    """A value as written into a URL or a deep link's path: a folder of a computer is a route there, so it stays out."""
+    return "x" if v in (HOME, WINHOME) else v
+
+
+class LeakTest(Project):
+    def assertClean(self):
+        text = self.stored()
+        self.assertEqual(found_in(text), [])
+        self.assertEqual(leaks(text, machine_strings(self.tmp)), [])
+
+    def test_the_search_finds_what_it_should(self):
+        for value in forbidden():
+            self.assertTrue(found_in("x " + value + " y"), value)
+            self.assertTrue(found_in(json.dumps({"a": value})), value)
+        self.assertEqual(found_in("GET a.test/api/items"), [])
+        self.assertTrue(leaks(json.dumps(str(self.tmp)), machine_strings(self.tmp)))
+
+    def test_capture(self):
+        values = hostile_values()
+        steps = []
+        for i, v in enumerate(values):
+            steps += [step(3 * i, "type", target=v, screen=v, value=PASSWORD, note=v),
+                      step(3 * i + 1, "navigate", url=v if "://" in v else "https://h.test/" + in_url(v), screen=v),
+                      step(3 * i + 2, "click", target=v, requests=[
+                          request("https://h.test/a/" + in_url(v).replace("\n", " "), requestShape={v: v, "a": {v: [v]}},
+                                  responseShape=[{v: v}]),
+                          request("https://h.test/q?" + v + "=" + v), request(in_url(v)), {"method": v, "url": v}, v])]
+        har = {"log": {"entries": [{"request": {"method": "GET", "url": "https://h.test/h/" + in_url(v),
+                                                "queryString": [{"name": v, "value": v}],
+                                                "headers": [{"name": "Cookie", "value": v}],
+                                                "postData": {"mimeType": v, "text": v}},
+                                    "response": {"status": 200, "content": {"mimeType": "application/json",
+                                                                            "text": json.dumps({v: v})}}}
+                                   for v in values]}}
+        study, records = self.cap(steps, har=har, target={"label": values[0], "origin": values[1]},
+                                  recordedWith=values[2], note=values[3])
+        self.assertGreater(len(records), 20)
+        self.assertClean()
+
+    def test_rea(self):
+        values = hostile_values()
+        records = []
+        for i, v in enumerate(values):
+            records.append(rec(3 * i, {v: v, "deep": [v, {"k": v}]}, links=[v, {"evidence_id": v}],
+                               limitations=[v], authority=v, confidence=v, evidence_id=v,
+                               provider={"name": v, "version": v},
+                               locations=[{"kind": "artifact-path", "path": v}, {"kind": "address", "address": v}]))
+            records.append(rec(3 * i + 1, v, operation=v))
+            records.append(rec(3 * i + 2, None, subject={"name": v, "identity": {"sha256": v}, "local_path": v},
+                               locations=[{"kind": "address", "address": v}]))
+        unknowns = [{"unknown_id": v, "question": v, "severity": v, "status": v} for v in values]
+        study, got = self.rea(records, unknowns)
+        self.assertGreater(len(got), 20)
+        self.assertClean()
+
+    def test_jadx_and_apktool(self):
+        values = hostile_values()
+        attr = lambda v: v.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace("\n", "&#10;")
+        for i, v in enumerate(values):
+            a = attr(v)
+            body = ('<uses-permission android:name="%s"/><application android:debuggable="%s" android:allowBackup="%s">'
+                    '<activity android:name="%s" android:exported="%s">%s</activity></application>'
+                    % (a, a, a, a, a, intent('<data android:scheme="%s" android:host="%s" android:path="%s"/>'
+                                             % (a, a, attr(in_url(v))))))
+            xml = manifest(body, 'package="%s" android:versionCode="%s" android:versionName="%s"' % (a, a, a))
+            code = ('package com.stripe.%s;\nString a = "/api/%s";\nString b = "https://h.test/%s";\n// %s\n'
+                    % (v, in_url(v), in_url(v), v))
+            self.n += 1
+            self.tree("jadx", {"resources/AndroidManifest.xml": xml, "sources/A.java": code})
+            smali = '.class public Lcom/stripe/%s;\n    const-string v0, "/api/%s"\n' % (v, in_url(v))
+            yml = "  versionName: %s\n  minSdkVersion: %s\n" % (v.replace("\n", " "), v.replace("\n", " "))
+            self.n += 1
+            self.tree("apktool", {"apktool.yml": yml, "AndroidManifest.xml": manifest(""),
+                                  "smali/A.smali": smali, "res/values/strings.xml": "<resources><string name='a'>"
+                                  + attr(v) + "</string></resources>"})
+        self.assertClean()
+
+
+# ------------------------------------------------------------------------------------------------ generated sweeps
+
+JSON_VALUES = [None, True, 0, 1.5, "s", [], {}, [[{"a": [1]}]], {"a": {"b": [None]}}, -1, 10 ** 30]
+
+
+def keys_read():
+    """The literal keys the two modules read from parsed documents."""
+    out = set()
+    for path in SOURCES:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            key = None
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get" \
+                    and node.args:
+                key = node.args[0]
+            elif isinstance(node, ast.Subscript):
+                key = node.slice
+            elif isinstance(node, ast.Compare) and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+                key = node.left
+            if isinstance(key, ast.Constant) and isinstance(key.value, str) and key.value.isidentifier():
+                out.add(key.value)
+    return out
+
+
+def damaged(value):
+    """Copies of a document with each JSON type at every place of it, one place at a time."""
+    yield from JSON_VALUES
+    if isinstance(value, dict):
+        for k, v in value.items():
+            for bad in damaged(v):
+                yield dict(value, **{k: bad})
+    elif isinstance(value, list):
+        for i, v in enumerate(value):
+            for bad in damaged(v):
+                yield value[:i] + [bad] + value[i + 1:]
+
+
+CAPTURE_FULL = {"format": "app-blueprint-capture/1", "target": {"label": "a", "origin": "b"}, "recordedWith": "x",
+                "steps": [{"n": 1, "action": "navigate", "url": "https://a.test/x", "screen": "S"},
+                          {"n": 2, "action": "type", "target": "t", "value": "vvvvv", "note": "n",
+                           "requests": [{"method": "GET", "url": "https://a.test/y?q=1", "status": 200,
+                                         "requestShape": {"a": "string"}, "responseShape": [{"b": "string"}]}]}]}
+HAR_FULL = {"log": {"entries": [{"startedDateTime": "x", "request": {
+    "method": "GET", "url": "https://a.test/y?q=1", "queryString": [{"name": "q", "value": "1"}], "headers": [],
+    "postData": {"mimeType": "application/json", "text": "{}"}},
+    "response": {"status": 200, "content": {"mimeType": "application/json", "text": "e30=", "encoding": "base64"}}}]}}
+REA_FULL = {"evidence_format": 2, "records": [
+    {"evidence_id": "a", "operation": "o", "subject": {"name": "n", "identity": {"sha256": SHA}},
+     "authority": "s", "provider": {"name": "p", "version": "1"}, "confidence": "observed",
+     "normalized_result": {"a": [1]}, "limitations": ["l"], "evidence_links": [{"evidence_id": "a"}],
+     "locations": [{"kind": "artifact-path", "path": "p"}, {"kind": "file-offset", "offset": 1},
+                   {"kind": "address", "address": "0x1"}]}],
+    "unknowns": [{"unknown_id": "u", "question": "q", "severity": "high", "status": "open"}]}
+
+
+class SweepTest(Project):
+    def names(self, value):
+        if isinstance(value, dict):
+            return set(value).union(*[self.names(v) for v in value.values()])
+        if isinstance(value, list):
+            return set().union(*[self.names(v) for v in value]) if value else set()
+        return set()
+
+    def test_the_documents_hold_every_key_the_modules_read(self):
+        named = self.names(CAPTURE_FULL) | self.names(HAR_FULL) | self.names(REA_FULL)
+        # read from the engine's own study record, not from a foreign file
+        mine = {"skipped", "truncated", "stoppedBy", "own", "name", "id", "evidence", "secrets"}
+        # the modules' own tables: counts, state, folder names, limits
+        mine |= {"urls", "java", "kotlin", "literals", "repeat", "shapes", "query", "packages", "resources", "key",
+                 "textBytes", "captureBytes", "reaBundleBytes",
+                 "sources", "count", "typed", "basis", "long", "encoded", "coverage", "secret", "navigate", "keys", "har",
+                 "data", "names", "artifact", "links", "binary", "values", "other", "labels", "claim", "res", "main", "partial",
+                 "statuses", "src", "strings", "counts", "scheme", "bodies", "result", "host", "many", "digest"}
+        self.assertEqual(keys_read() - named - mine, set())
+
+    def run_lane(self, lane, doc, opts=None):
+        """One lane over a document, without the store: no exception may leave it."""
+        path = self.put("d.json", json.dumps(doc))
+        budget = safety.Budget()
+        target = engine.Target(path, budget, root=self.root)
+        em = engine.Emitter("S-x", "d.json", budget, "import:rea")
+        em.target, em.lane = target, lane.LANE
+        lane.run(target, em, opts or {})
+        records, coverage = em.finish()
+        return records
+
+    def test_capture(self):
+        for doc in damaged(CAPTURE_FULL):
+            if not (isinstance(doc, dict) and doc.get("format") == CAPTURE_FULL["format"]
+                    and isinstance(doc.get("steps"), list)):
+                with self.assertRaises(ValueError):
+                    capture._document(json.dumps(doc).encode())
+                continue
+            self.run_lane(capture._LANE, doc)
+
+    def test_har(self):
+        har = str(self.tmp / "in" / "x.har")
+        for doc in damaged(HAR_FULL):
+            self.put("x.har", json.dumps(doc))
+            self.run_lane(capture._LANE, CAPTURE_FULL, {"har": har})
+
+    def test_rea(self):
+        count = 0
+        for doc in damaged(REA_FULL):
+            path = self.put("d.json", json.dumps(doc))
+            if not importers.LANES["rea"].detect(path):
+                continue
+            count += 1
+            self.run_lane(importers.LANES["rea"], doc)
+        self.assertGreater(count, 100)
+
+
+REGEX_CASES = {  # pattern -> (prefix, filler, terminator)
+    importers._ASSIGNED.pattern: [("a", "a", "!"), ("a=", "a", "/"), ("password", " ", "!"), ("a", "=", "a")],
+    capture._ASSIGNED.pattern: [("a", "a", "!")],
+    capture._PATHLIKE.pattern: [("/home", "/", "x")],
+    importers._FOREIGN.pattern: [("C:", "a", "\\"), ("\\\\", "a", "!"), ("/mnt/a/", "a", "!"), ("/home", "/", "x")],
+    importers._PATH_END.pattern: [("a", "a", '"')],
+    importers._HEX64.pattern: [("0", "0", "!")],
+    importers._PACKAGE.pattern: [("package ", "a.", "!"), ("package", " ", "!"), ("package a", ".a", ".")],
+    importers._CLASS.pattern: [(".class ", "a ", "!"), (".class L", "a", "!"), (".class", " ", "L;")],
+    importers._CONST.pattern: [("const-string ", " ", "v"), ("const-string v", "1", "!")],
+    importers._STRING_TAG.pattern: [("<string", "<string", " ")],
+    importers._YML.pattern: [("minSdkVersion:", "a", "\n"), ("versionName", "n", ":")],
+}
+INLINE = {r"[A-Za-z]:"}  # one character and a colon
+
+
+def literal_patterns(path):
+    out = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "re":
+            first = node.args[0]
+            while isinstance(first, ast.BinOp):
+                first = None
+                break
+            out.add(first.value if isinstance(first, ast.Constant) else None)
+    return out
+
+
+class LinearTest(unittest.TestCase):
+    def test_every_regex_is_in_the_table(self):
+        found = set()
+        for path in SOURCES:
+            found |= literal_patterns(path)
+        compiled = {v.pattern for m in (capture, importers) for v in vars(m).values() if isinstance(v, re.Pattern)}
+        self.assertEqual((compiled | {p for p in found if p}) - set(REGEX_CASES) - INLINE, set())
+
+    def test_worst_cases(self):
+        for pattern, cases in REGEX_CASES.items():
+            rx = re.compile(pattern)
+            for prefix, filler, term in cases:
+                for i, text in enumerate(worst_cases(prefix, filler, term)):
+                    started = time.monotonic()
+                    for _ in safety.finditer(rx, text):
+                        pass
+                    self.assertLess(time.monotonic() - started, 10, f"{pattern!r} {prefix!r} {i}")
+
+    def test_the_text_cleaners_are_linear(self):
+        for unit in ("C:\\", "/home/", '"/api/', "password= ", "a@", "://a@"):
+            text = (unit * (safety.LIMITS["textBytes"] // len(unit)))
+            started = time.monotonic()
+            importers.hide_paths(text)
+            for _ in range(20):
+                importers.clean(text[:importers.STRING_MAX])
+            self.assertLess(time.monotonic() - started, 60, unit)
+
+
+# ------------------------------------------------------------------------------------------------ determinism, CLI
+
+class DeterminismTest(Project):
+    def test_two_runs_give_the_same_bytes(self):
+        inputs = [(None, FT.make_capture(self.tmp / "in" / "c.json")[0]),
+                  ("rea", FT.make_rea_bundle(self.tmp / "in" / "b.json", "tolerant")[0]),
+                  ("jadx", FT.make_jadx_dir(self.tmp / "in" / "j")[0]),
+                  ("apktool", FT.make_apktool_dir(self.tmp / "in" / "a")[0])]
+        for i, (lane, path) in enumerate(inputs):
+            texts = []
+            for run in (1, 2):
+                self.study(lane, path, sid=f"S-d{i}{run}")
+                text = (self.root / ".blueprint/studies" / f"S-d{i}{run}" / "evidence.jsonl").read_bytes()
+                texts.append(text.replace(f"S-d{i}{run}".encode(), b"S-d"))
+            self.assertEqual(texts[0], texts[1])
+
+
+class CommandTest(Project):
+    def cli(self, *args, cwd=None, code=0):
+        r = S.run_script(S.LAUNCHER, ["study", *args], cwd or self.root)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r
+
+    def test_template_needs_no_project(self):
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        out = self.cli("capture", "--template", cwd=empty).stdout
+        for text in ("app-blueprint-capture/1", "test account", "never values", "captcha", "send, buy, post or delete"):
+            self.assertIn(text, out)
+        data = json.loads(self.cli("capture", "--template", "--json", cwd=empty).stdout)
+        self.assertEqual((data["command"], data["data"]["skeleton"]["format"]),
+                         ("study capture", "app-blueprint-capture/1"))
+        self.assertEqual(list(empty.iterdir()), [])
+        skeleton = self.put("s.json", data["data"]["skeleton"])
+        _, records = self.study(None, skeleton)
+        self.assertEqual(len(by_kind(records)["flow.step"]), 2)
+
+    def test_capture(self):
+        path, _ = FT.make_capture(self.tmp / "in" / "c.json")
+        har = self.put("x.har", HAR_FULL)
+        out = self.cli("capture", path, "--har", har, "--authorization", "my own test account on my app").stdout
+        self.assertIn("Studied c.json (capture):", out)
+        self.assertIn("study synth S-c", out)
+        self.assertIn("Not committed", out)
+        self.assertEqual(leaks(self.stored(), machine_strings(self.tmp)), [])
+        out = self.cli("capture", path, "--own", "--id", "S-two", "--json").stdout
+        data = json.loads(out)
+        self.assertEqual(data["data"]["study"]["id"], "S-two")
+        out = self.cli("capture", path, "--own", "--id", "S-three").stdout
+        self.assertNotIn("Not committed", out)
+
+    def test_capture_errors(self):
+        good, _ = FT.make_capture(self.tmp / "in" / "c.json")
+        bad = self.put("bad.json", "{}")
+        big = self.put("big.json", b" " * (safety.LIMITS["captureBytes"] + 1))
+        cases = [([bad, "--own"], "bad-capture", 1), ([big, "--own"], "bad-capture", 1),
+                 ([self.tmp / "in", "--own"], "bad-capture", 1),
+                 ([self.tmp / "none.json", "--own"], "target-not-found", 1),
+                 ([good], "not-authorized", 3), ([good, "--own", "--har", self.tmp / "none.har"], "target-not-found", 1),
+                 ([good, "--own", "--har", self.tmp / "in"], "target-unsupported", 1), (["--own"], "usage", 64)]
+        for args, error, code in cases:
+            with self.subTest(error=error, args=[str(a)[-8:] for a in args]):
+                r = self.cli("capture", *args, "--json", code=code)
+                body = json.loads(r.stdout)
+                self.assertEqual(body["error"]["code"], error, body)
+        self.assertIn("over 5 MiB", self.cli("capture", big, "--own", code=1).stderr)
+        self.assertFalse((self.root / ".blueprint" / "studies").exists())
+
+    def test_import(self):
+        jadx, _ = FT.make_jadx_dir(self.tmp / "in" / "out")
+        out = self.cli("import", jadx, "--from", "jadx", "--own").stdout
+        self.assertIn("Imported out (jadx):", out)
+        self.assertIn("1 secrets redacted", out)
+        self.assertNotIn("Not committed", out)
+        bundle, _ = FT.make_rea_bundle(self.tmp / "in" / "b.json")
+        r = self.cli("import", bundle, "--from", "rea", "--authorization", "the vendor licence allows it", "--json")
+        self.assertEqual(json.loads(r.stdout)["data"]["study"]["lanes"], ["rea"])
+        r = self.cli("import", jadx, "--from", "apktool", "--own", "--id", "S-x", "--json", code=1)
+        self.assertEqual(json.loads(r.stdout)["error"]["code"], "target-unsupported")
+        self.cli("import", bundle, "--from", "rea", code=3)
+        self.assertEqual(leaks(self.stored(), machine_strings(self.tmp)), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
