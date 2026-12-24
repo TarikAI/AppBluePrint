@@ -781,7 +781,12 @@ def roster_sections(ctx):
         if f["draft"]:
             continue
         who = independent_ids(plan, index.get(f["id"], {}), f["items"], roster, ctx.get("state"))
-        body.append(f"| {_cell(f['id'])} | {_cell(', '.join(who)) if who else '(nobody: add an evaluator to the roster)'} |")
+        state = ctx.get("state") if isinstance(ctx.get("state"), dict) else {}
+        records = state.get("files") if isinstance(state.get("files"), dict) else {}
+        broken = next((i["path"] for i in f["items"] if worked_damage(records.get(i["path"]))), None)
+        none = (f"(nobody: repair .blueprint/state.json, the record of {broken} is damaged)" if broken
+                else "(nobody: add an evaluator to the roster)")
+        body.append(f"| {_cell(f['id'])} | {_cell(', '.join(who)) if who else _cell(none)} |")
     sec.append(("Who may accept what", "\n".join(body)))
     return sec
 

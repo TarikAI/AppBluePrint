@@ -28,6 +28,7 @@ python -m unittest discover -s maintainers/tests
 python -m unittest discover -s app-blueprint/tests -p "<test file>.py" -k <test name> -v
 python maintainers/learn.py scan-private --staged
 python app-blueprint/scripts/blueprint.py <command> ...
+python -m unittest discover -s app-blueprint/tests -p "test_package.py" -k test_version_lines_match
 ```
 
 ## Steps
@@ -59,6 +60,7 @@ python app-blueprint/scripts/blueprint.py <command> ...
      ```
 
 5. **Fix the minimum.** Change only what the test and the evidence need.
+   - Before you change guidance text, check whether a validator rule (a new validation code) can catch the problem, and prefer the rule: the tool then stops the mistake instead of asking the agent to remember it. A new code has its own regex in its module's `CODES`, an example in `CODE_EXAMPLES`, a template test, and a mutation entry in `maintainers/mutations.json` (when that file exists; if it does not yet, say so in your return).
    - Standard library only, Python 3.10+. No features newer than 3.10: no `except*`, `tomllib`, `typing.Self` or `type X = ...` syntax.
    - Works on Windows and POSIX: `pathlib`, no hardcoded `/` joins, `encoding="utf-8"` on every text read and write.
    - blueprint.py makes no network calls and sends nothing anywhere. Never add telemetry.
@@ -75,7 +77,7 @@ python app-blueprint/scripts/blueprint.py <command> ...
 
    If a test also fails on `origin/main`, do not fix it here; report it.
 
-7. **Bump the version.** In `app-blueprint/scripts/blueprint.py`, raise `TOOL_VERSION` from the value on `origin/main`: patch (`1.1.0` → `1.1.1`) for bug fixes and guidance or preset corrections; minor (`1.1.0` → `1.2.0`) for features (kind `feature`, or a new command, flag or preset). If you changed `blueprint.py`, anything in `app-blueprint/assets/` or `references/example-blueprint.json`, regenerate the example so its copy of the tool and its views match:
+7. **Bump the version.** `TOOL_VERSION` has two lines that must be equal: `app-blueprint/scripts/bp/version.py` and the mirror line in `app-blueprint/scripts/blueprint.py`. Raise both from the value on `origin/main`: patch (`1.1.0` → `1.1.1`) for bug fixes and guidance or preset corrections; minor (`1.1.0` → `1.2.0`) for features (kind `feature`, or a new command, flag or preset). `test_version_lines_match` must pass. If you changed `blueprint.py`, anything under `app-blueprint/scripts/bp/`, anything in `app-blueprint/assets/` or `references/example-blueprint.json`, regenerate the example so its copy of the tool and its views match:
 
    ```
    python maintainers/make_example.py
