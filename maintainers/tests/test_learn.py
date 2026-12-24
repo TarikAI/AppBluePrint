@@ -1168,8 +1168,7 @@ class OldAndNewKeyTests(LearnTestCase):
 
     def test_two_decided_candidates_stay_apart_and_the_latest_decision_takes_new_reports(self):
         self.seed("3.12", "3.13", "3.14")
-        self.decided_before(self.OLD["3.12"], "reject")
-        self.decided_before(self.OLD["3.13"], "adopt")
+        self.write_jsonl("decisions.jsonl", [dated(self.OLD["3.12"], "reject", 2), dated(self.OLD["3.13"], "adopt", 3)])
         self.new_report()
         cands = self.promote_json("--all")
         self.assertEqual(set(cands), {self.OLD["3.12"], self.OLD["3.13"]})
@@ -1325,6 +1324,32 @@ class DecisionsAreNeverLostTests(LearnTestCase):
         self.write_jsonl("observations.jsonl", [self.obs("a", self.OLD["3.12"]), self.obs("after", TOOL_KEY, "3.14", day=20)])
         self.write_jsonl("decisions.jsonl", [dated(TOOL_KEY, "adopt", 9), dated(self.OLD["3.12"], "reject", 3)])
         self.assertEqual(self.shown(), {TOOL_KEY: ("adopt", ["inc-after"]), self.OLD["3.12"]: ("reject", ["inc-a"])})
+
+    def test_equal_dates_are_settled_by_key_whatever_the_order(self):
+        keys = (self.OLD["3.12"], self.OLD["3.13"])  # "pathlib.py" sorts after "_local.py"
+        observations = [self.obs("a", keys[0]), self.obs("b", keys[1], "3.13"), self.obs("new", TOOL_KEY, "3.14", day=20)]
+        decisions = [dated(keys[0], "adopt", 3), dated(keys[1], "reject", 3)]
+        for flip in (1, -1):
+            with self.subTest(flip=flip):
+                cands = learn.build_candidates(observations[::flip], 2, {d["candidate"]: d for d in decisions[::flip]})
+                self.assertEqual(next(c["key"] for c in cands if "inc-new" in c["members"]), keys[0])
+
+    def test_a_report_dated_at_the_decision_or_under_an_undated_one_stays(self):
+        later = dated(self.OLD["3.12"], "reject", 9)
+        observations = [self.obs("a", self.OLD["3.12"]), self.obs("same", TOOL_KEY, "3.14", day=3)]
+        for name, own in (("same moment", dict(dated(TOOL_KEY, "adopt", 3), at="2026-11-03T00:00:00Z")),
+                          ("no date", dict(dated(TOOL_KEY, "adopt", 3), at="")),
+                          ("not a date", dict(dated(TOOL_KEY, "adopt", 3), at="0"))):
+            with self.subTest(case=name):
+                cands = learn.build_candidates(observations, 2, {d["candidate"]: d for d in (own, later)})
+                self.assertEqual(next(c["key"] for c in cands if "inc-same" in c["members"]), TOOL_KEY)
+
+    def test_a_date_that_is_not_a_time_is_older_than_every_time(self):
+        keys = (self.OLD["3.12"], self.OLD["3.13"])
+        observations = [self.obs("a", keys[0]), self.obs("b", keys[1], "3.13"), self.obs("new", TOOL_KEY, "3.14", day=20)]
+        decisions = [dict(dated(keys[0], "adopt", 3), at="yesterday"), dated(keys[1], "reject", 3)]
+        cands = learn.build_candidates(observations, 2, {d["candidate"]: d for d in decisions})
+        self.assertEqual(next(c["key"] for c in cands if "inc-new" in c["members"]), keys[1])
 
     def test_a_stored_external_key_is_recomputed_too(self):
         old = "incident:KeyError@external:open"
