@@ -49,6 +49,7 @@ SEGMENT_MAX = 201               # one over the key cap, so a cut key is still re
 NAME_MAX = 10_000               # bytes of a SQLite object name
 SQL_MAX = 1024 * 1024           # bytes of one CREATE statement that is parsed
 OBJECTS_MAX = 100_000           # schema objects read from one database
+SCHEMA_BYTES = 32 * 1024 * 1024  # characters of schema text kept from one database
 PROGRESS_STEP = 1000            # virtual machine instructions between two progress calls
 PROGRESS_CALLS = 20_000         # ... and the most calls one database may take
 NESTING_MAX = 64                # proto blocks
@@ -61,6 +62,7 @@ VIRTUAL_NOTE = "a virtual table: its columns are defined by its module and are n
 NO_SQL_NOTE = "the table definition was not read; its columns are not listed"
 BAD_NAME_NOTE = "schema objects with a name that is not text, is not valid or is too long were not read"
 OBJECTS_NOTE = f"more than {OBJECTS_MAX} schema objects; the rest were not read"
+SCHEMA_NOTE = f"more than {SCHEMA_BYTES >> 20} MiB of schema text; the rest was not read"
 
 METHODS = ("get", "put", "post", "delete", "patch", "head", "options", "trace")
 ROOT_TYPES = {"Query": "query", "Mutation": "mutation", "Subscription": "subscription"}
@@ -268,11 +270,13 @@ def _bounded(column, most):
 
 _SCHEMA_QUERY = ("SELECT " + _bounded("type", 20) + ", " + _bounded("name", NAME_MAX) + ", "
                  + _bounded("tbl_name", NAME_MAX) + ", " + _bounded("sql", SQL_MAX)
-                 + " FROM sqlite_master ORDER BY 1, 2, 3, 4")
+                 + " FROM sqlite_master")    # no ORDER BY: a sorter would hold every row before the size is known
 
 
 def _schema(path, budget):
-    """(rows of sqlite_master, more): Skip('malformed'), ('limit') or ('error'); Stop for the time limit."""
+    """(rows of sqlite_master in sorted order, the limitation that says rows were left or None): Skip('malformed'),
+    ('limit') or ('error'); Stop for the time limit. Rows can share pages in a crafted file, so their total size is
+    not bounded by the file's and is counted here."""
     calls = [0]
 
     def progress():
@@ -288,9 +292,15 @@ def _schema(path, budget):
         con.execute("PRAGMA trusted_schema=OFF")
         con.execute("PRAGMA cell_size_check=ON")
         con.set_authorizer(_authorizer)
-        cursor = con.execute(_SCHEMA_QUERY)
-        rows = cursor.fetchmany(OBJECTS_MAX)
-        return rows, cursor.fetchone() is not None
+        rows, size, left = [], 0, None
+        for row in con.execute(_SCHEMA_QUERY):
+            size += sum(len(value) for value in row if isinstance(value, str))
+            if len(rows) >= OBJECTS_MAX or size > SCHEMA_BYTES:
+                left = OBJECTS_NOTE if len(rows) >= OBJECTS_MAX else SCHEMA_NOTE
+                break
+            rows.append(row)
+        rows.sort(key=lambda row: tuple(value if isinstance(value, str) else "" for value in row))
+        return rows, left
     except (sqlite3.Error, sqlite3.Warning, ValueError, OverflowError, UnicodeError, MemoryError, OSError) as e:
         budget.check_time()
         if calls[0] > PROGRESS_CALLS:
@@ -308,7 +318,7 @@ def _sqlite(target, em, rel, head):
     if size > em.budget.limits["hashBytes"]:
         raise safety.Skip("too-large")
     path = target.path if rel == "." else target.path / rel
-    rows, more = _schema(path, em.budget)
+    rows, left = _schema(path, em.budget)
     if rel == ".":
         digest = target.digest
     else:
@@ -322,9 +332,9 @@ def _sqlite(target, em, rel, head):
     if any("\ufffd" in value for row in rows for value in row if value):
         f.partial(safety.UTF8_NOTE)
         em.note(safety.UTF8_NOTE)
-    if more:
-        f.partial(OBJECTS_NOTE)
-        em.note(OBJECTS_NOTE)
+    if left:
+        f.partial(left)
+        em.note(left)
     unread = 0
     for kind, name, table, sql in rows:
         em.budget.check_time()

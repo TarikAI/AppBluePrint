@@ -352,7 +352,7 @@ class SqliteTest(TempProject):
         rows = [("table", "keep", "keep", "CREATE TABLE keep (a)", ),
                 ("table", None, "x", None), ("table", "  ", "x", None), ("weird", "w", "w", None),
                 ("table", "big", "big", None), ("table", "open", "open", "CREATE TABLE open (a, b")]
-        with mock.patch.object(datafiles, "_schema", lambda p, b: (rows, True)):
+        with mock.patch.object(datafiles, "_schema", lambda p, b: (rows, datafiles.OBJECTS_NOTE)):
             study = self.study(path)
         facts = {r["key"]: r for r in self.records()}
         self.assertEqual(sorted(facts), ["big", "keep", "open"])
@@ -365,7 +365,7 @@ class SqliteTest(TempProject):
 
     def test_a_blank_name_is_said(self):
         path = self.sql("n.db", "CREATE TABLE keep (a)")
-        with mock.patch.object(datafiles, "_schema", lambda p, b: ([("table", " ", "x", None)], False)):
+        with mock.patch.object(datafiles, "_schema", lambda p, b: ([("table", " ", "x", None)], None)):
             study = self.study(path)
         self.assertEqual((self.records(), study["coverage"]["notes"]), ([], [datafiles.BAD_NAME_NOTE]))
 
@@ -385,6 +385,19 @@ class SqliteTest(TempProject):
             self.study(path)
         self.assertEqual(self.keys("data.table"), ["t0", "t1", "t2"])
         self.assertEqual({r["coverage"] for r in self.records()}, {"partial"})
+
+    def test_the_schema_text_cap_is_applied(self):
+        path = self.sql("s.db", *["CREATE TABLE t%d (a, %s TEXT)" % (i, "c" * 100) for i in range(5)])
+        with mock.patch.object(datafiles, "SCHEMA_BYTES", 300):
+            study = self.study(path)
+        self.assertEqual(self.keys("data.table"), ["t0", "t1"])
+        self.assertEqual({r["coverage"] for r in self.records()}, {"partial"})
+        self.assertIn(datafiles.SCHEMA_NOTE, study["coverage"]["notes"])
+
+    def test_rows_come_out_sorted_whatever_their_order_in_the_file(self):
+        path = self.sql("o.db", "CREATE TABLE zz (a)", "CREATE TABLE aa (a)")
+        rows, left = datafiles._schema(path, safety.Budget())
+        self.assertEqual(([r[1] for r in rows], left), (["aa", "zz"], None))
 
     def test_a_database_that_takes_too_many_steps_is_a_limit_skip(self):
         path = self.sql("p.db", *["CREATE TABLE t%d (a)" % i for i in range(400)])
