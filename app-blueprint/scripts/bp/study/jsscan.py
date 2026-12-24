@@ -361,8 +361,12 @@ def mask(text, *, html=False):
 def excerpt_copy(text, spans, *, hide=(), html=False):
     """The copy of text to register with em.text so that excerpts hold matched expressions only: the same length with
     the same line feeds, a space everywhere outside the spans ((start, end) offsets). Inside them mask() and every
-    secret pattern apply first, the hide spans are '*', and in a span that is a quoted URL or path literal so are the
-    query, the fragment, ';name=value' parameters and computed interpolations. "" when there is no span.
+    secret pattern apply first and the hide spans are '*'. "" when there is no span. A span or hide span passed twice
+    counts once.
+
+    The query, the fragment, ';name=value' parameters and computed interpolations of a URL or path literal are hidden
+    only when a span is exactly that quoted literal, quotes included. A span over a whole call keeps them (all but what
+    mask() covers). Callers must pass literal spans, such as those of endpoint_literals().
 
     A lane that emits its own records from a text registers this copy and emits with line= and col=. Registering
     mask(text) alone is not enough for an excerpt: mask() hides only what it recognizes and keeps the text around a
@@ -370,8 +374,8 @@ def excerpt_copy(text, spans, *, hide=(), html=False):
     if not spans:
         return ""
     text = safety.clean_text(text)
-    keep = [(max(0, start), min(len(text), end)) for start, end in spans]
-    hide = list(hide)
+    keep = sorted({(max(0, start), min(len(text), end)) for start, end in spans})
+    hide = sorted(set(hide))
     for start, end in keep:
         if end - start > 1 and text[start] in "\"'`" and text[end - 1] == text[start]:
             value = text[start + 1:end - 1]
@@ -380,7 +384,7 @@ def excerpt_copy(text, spans, *, hide=(), html=False):
     secrets = [(s, e) for s, e, _ in safety.Prepared(text)._secret_spans()]
     covered = _stars(mask(text, html=html), secrets + hide)
     parts, pos = [], 0
-    for start, end in sorted(keep) + [(len(text), len(text))]:
+    for start, end in keep + [(len(text), len(text))]:
         if start > pos:
             parts.append("\n".join(" " * len(piece) for piece in text[pos:start].split("\n")))
             pos = start

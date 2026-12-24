@@ -587,6 +587,18 @@ class GuardTest(Project):
             self.assertNotIn(value, self.stored())
         self.assertIn('fetch("/api/a%3B*********"', shown["web.api-call", "ANY /api/a"])
 
+    def test_offsets_inside_a_literal_that_is_hidden_in_parts(self):
+        for name, text in (("name.js", "fetch(`/api/${abcdefgh};sid=SEKRETVAL/w`)"),
+                           ("mark.js", 'fetch("/api/a;sid=SEKRETVAL%3Bv1/w")')):
+            with self.subTest(name=name):
+                _, records = self.study(self.put(name, text))
+                self.assertEqual([r["kind"] for r in records], ["web.api-call"])
+                self.assertNotIn("SEKRETVAL", self.stored())
+
+    def test_the_offset_of_a_manifest_key(self):
+        _, records = self.study(self.put("m.js", 'self.__BUILD_MANIFEST={"/p#SEKRETX":[s]}'))
+        self.assertEqual(excerpts(records), {("web.route", "/p"): '"/p#' + "*" * 7 + '":'})
+
     def test_the_page_of_next_data_without_query_and_fragment(self):
         _, records = self.study(self.put("n.html", '<script id="__NEXT_DATA__">{"page":"/p?tok#SEKRET"}</script>'))
         self.assertEqual([r["key"] for r in records if r["kind"] == "web.route"], ["/p"])
@@ -1060,6 +1072,13 @@ class LinearTest(Project):
                     took = time.monotonic() - started
                     self.assertLess(took, 30.0, f"{took:.1f} s")  # many scans together; each within 10 s
                     self.assertNotIn("time-limit", study)
+
+    def test_a_long_literal_passed_many_times(self):
+        text = '"/api/' + "a/" * 100000 + '?x"'
+        started = time.monotonic()
+        copy = jsscan.excerpt_copy(text, [(0, len(text))] * 800, hide=[(1, 2)] * 800)
+        self.assertLess(time.monotonic() - started, self.BOUND)
+        self.assertEqual((len(copy), copy[:6], copy[-3:]), (len(text), '"*api/', '?*"'))
 
     def test_long_urls_and_names(self):
         url = "https://a.test/" + "a/" * 200000 + "?" + "x" * 200000
