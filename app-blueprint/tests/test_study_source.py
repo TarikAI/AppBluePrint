@@ -1297,11 +1297,11 @@ class LeakTest(Base):
                          {"a.js": None, "b.js": None, "c.vue": None, "d.js": None, "e.js": "process.env.A"})
         self.note("3 excerpts were left out: the line holds a credential-like string")
         shutil.rmtree(self.repo)
-        self.lane({"a.js": f"process.env.A; f('{key}') // {home}", "b.js": f"app // {key}\n .get( // {home}\n'/b', h)", "c.js": f"app.get( // {key}\n'/c', h) // {home}"})
+        self.lane({"a.js": f"process.env.A; f('{key}') // {home}", "b.js": f"app // {key}\n .get( // {home}\n'/b', h)", "c.py": f"@app.route('/c', # {key}\n methods=['PUT']) # {home}"})
         self.note("3 excerpts named a folder of this machine and were left out")
         self.assertFalse([n for n in self.cov["notes"] if "credential-like" in n])
         with mock.patch.dict(safety.LIMITS, evidencePerKind=1):        # only a record that is kept counts
-            self.lane({"a.js": "".join(f"process.env.K{n}; f('{key}');" for n in range(3)), "b.js": "", "c.js": ""})
+            self.lane({"a.js": "".join(f"process.env.K{n}; f('{key}');" for n in range(3)), "b.js": "", "c.py": ""})
         self.note("1 excerpt was left out: the line holds a credential-like string")
 
     def test_an_import_with_a_query_names_its_file(self):

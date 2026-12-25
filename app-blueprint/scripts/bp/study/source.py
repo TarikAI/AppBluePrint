@@ -1448,7 +1448,6 @@ class _File:
             last = end
         return "".join(parts), None
 
-
     def facts(self):
         rel, study = self.rel, self.study
         names = safety.scrub(self.text)[1]
