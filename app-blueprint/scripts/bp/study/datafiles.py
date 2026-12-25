@@ -17,6 +17,7 @@ A name that overlaps a credential-like string of the text it stands in is not st
 damaged part, a dropped name) has partial records, which is what `study compare` reads.
 """
 import bisect
+import contextlib
 import heapq
 import json
 import os
@@ -29,7 +30,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from bp import core, evidence, records
+from bp import core, evidence
 from bp.study import keys, safety
 
 LANE = "data"
@@ -74,7 +75,7 @@ COLUMN_TOKENS = 100             # tokens kept of one column definition
 _CAN_LIMIT_SQL = hasattr(sqlite3.Connection, "setlimit")    # Python 3.11
 # the child of Python 3.10: isolated, told where the tool is, the database and the seconds left
 _CHILD = ("import sys; sys.path.insert(0, sys.argv[1]); from bp.study import datafiles; "
-          "datafiles._serve(sys.argv[2], sys.argv[3])")
+          "datafiles._serve(sys.argv[2])")     # the database's path comes on standard input
 CHILD_ENVIRONMENT = ("SYSTEMROOT", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")  # what starting Python itself may need
 NESTING_MAX = 64                # proto blocks
 
@@ -419,8 +420,9 @@ def _schema(path, budget):
     return _schema_here(path, budget, True) if _CAN_LIMIT_SQL else _schema_child(path, budget)
 
 
-def _serve(path, seconds):
-    """The child of _schema_child: one database, the answer as JSON on standard output."""
+def _serve(seconds):
+    """The child of _schema_child: one database, its path on standard input, the answer as JSON on standard output."""
+    path = os.fsdecode(sys.stdin.buffer.read())
     try:
         rows, left = _schema_here(path, safety.Budget({"timeLimit": float(seconds)}), False)
         answer = {"rows": rows, "left": left}
@@ -434,30 +436,35 @@ def _serve(path, seconds):
 
 
 def _schema_child(path, budget):
-    """_schema_here in another process, killed with all it started when the study's time runs out. No shell, an
-    isolated interpreter, the tool's own folder, next to no environment."""
+    """_schema_here in another process, killed when the study's time runs out. It starts nothing itself, so killing
+    it is enough: no other program is run, and none by a bare name, which Windows would look for in the current folder
+    first. The interpreter by its full path, isolated, no shell, next to no environment, the folder of Python's own
+    library as its working folder, and nothing of the target on the command line: the path goes on standard input."""
     budget.check_time()
     left = min(max(budget.limits["timeLimit"] - (budget.clock() - budget.started), 0.001), 86_400)
     environment = {name: os.environ[name] for name in CHILD_ENVIRONMENT if name in os.environ}
     try:
-        if not sys.executable:
+        if not sys.executable or not os.path.isabs(sys.executable):
             raise OSError("no interpreter")
         child = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", _CHILD, str(core.TOOL_HOME), str(path), repr(left)],
-            cwd=str(core.TOOL_HOME), env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, start_new_session=os.name != "nt")
+            [sys.executable, "-I", "-B", "-c", _CHILD, str(core.TOOL_HOME), repr(left)],
+            cwd=os.path.dirname(os.path.abspath(os.__file__)), env=environment, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except (OSError, ValueError):
         raise safety.Skip("limit", NO_CHILD_NOTE) from None
     try:
-        out = child.communicate(timeout=left)[0]
+        out = child.communicate(os.fsencode(os.path.abspath(path)), timeout=left)[0]
     except subprocess.TimeoutExpired:
         # what was left of the study's time is gone. The study clock is not asked: on Windows before Python 3.13 it
         # moves in steps of 16 ms and can still say no
         raise safety.Stop("time-limit") from None
     finally:
         if child.poll() is None:
-            records._kill_tree(child)
-            child.communicate()
+            child.kill()
+            child.wait()
+        for pipe in (child.stdin, child.stdout):
+            with contextlib.suppress(OSError):
+                pipe.close()
     try:        # the child bounds what it writes as this process would what it reads
         if child.returncode:
             raise ValueError("the child failed")

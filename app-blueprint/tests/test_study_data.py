@@ -2373,8 +2373,9 @@ class StatementTimeTest(TempProject):
                 mock.patch.object(datafiles.subprocess, "Popen", popen):
             datafiles._schema_child(path, safety.Budget())
         self.assertEqual(seen["command"][:4], [sys.executable, "-I", "-B", "-c"])
+        self.assertNotIn(str(path), " ".join(seen["command"]))     # nothing of the target on the command line
         self.assertFalse(seen.get("shell"))
-        self.assertEqual(seen["cwd"], str(core.TOOL_HOME))
+        self.assertEqual(seen["cwd"], os.path.dirname(os.__file__))
         self.assertTrue(set(seen["env"]) <= set(datafiles.CHILD_ENVIRONMENT))
 
     def child_of(self, code):
@@ -2392,6 +2393,7 @@ class StatementTimeTest(TempProject):
             self.assertEqual(self.child_of(code)["skipped"], {"error": 1}, code)
         for patch in (mock.patch.object(datafiles.subprocess, "Popen", side_effect=OSError("no")),
                       mock.patch.object(datafiles.sys, "executable", ""),
+                      mock.patch.object(datafiles.sys, "executable", "python"),     # never by a bare name
                       mock.patch.object(datafiles.sys, "executable", None)):
             with patch:
                 coverage = self.child_of("pass")
@@ -2402,10 +2404,10 @@ class StatementTimeTest(TempProject):
         for error, want in ((safety.Stop("time-limit"), ("limit", datafiles.SLOW_NOTE)),
                             (MemoryError(), ("limit", datafiles.MEMORY_NOTE)),
                             (safety.Skip("malformed"), ("malformed", None))):
-            out = argparse.Namespace(buffer=io.BytesIO())
+            out, given = argparse.Namespace(buffer=io.BytesIO()), argparse.Namespace(buffer=io.BytesIO(b"a.db"))
             with mock.patch.object(datafiles, "_schema_here", side_effect=error), \
-                    mock.patch.object(datafiles.sys, "stdout", out):
-                datafiles._serve("a.db", "5")
+                    mock.patch.object(datafiles.sys, "stdin", given), mock.patch.object(datafiles.sys, "stdout", out):
+                datafiles._serve("5")
             answer = json.loads(out.buffer.getvalue())
             self.assertEqual((answer["skip"], answer["note"]), want)
 
@@ -2427,6 +2429,48 @@ class StatementTimeTest(TempProject):
                 with mock.patch.object(datafiles, "_CAN_LIMIT_SQL", can):
                     self.study(path, replace=True)
                 self.assertEqual(self.keys("data.table"), ["t"] if read else [], (extra, can))
+
+
+# a program that only writes a file beside itself: what a target could plant under the name of a system program
+MARKER_SOURCE = """class P { static void Main() { System.IO.File.WriteAllText(
+    System.Reflection.Assembly.GetExecutingAssembly().Location + ".marker", "ran"); } }"""
+
+
+class PlantedProgramTest(TempProject):
+    """R1: nothing is started by a bare name, so a study run from inside its target runs nothing of it."""
+
+    def plant(self, folder):
+        for name in ("taskkill.bat", "taskkill.cmd"):
+            (folder / name).write_text('@echo ran> "%~f0.marker"\n', encoding="ascii")
+        compilers = sorted(Path(os.environ.get("SystemRoot", "C:\\Windows")).glob("Microsoft.NET/Framework*/v4*/csc.exe"))
+        if os.name == "nt" and compilers:
+            (folder / "marker.cs").write_text(MARKER_SOURCE, encoding="ascii")
+            subprocess.run([str(compilers[-1]), "/nologo", "/out:taskkill.exe", "marker.cs"], cwd=str(folder),
+                           check=True, stdout=subprocess.DEVNULL)
+
+    def test_a_timeout_runs_no_program_of_the_current_folder(self):
+        folder = self.tmp / "target"
+        path = self.sql("a.db", "CREATE TABLE t (a)")
+        self.plant(folder)
+        started, real = [], subprocess.Popen
+
+        class Spy(real):
+            def __init__(self, command, *a, **k):
+                started.append(command)
+                super().__init__(command, *a, **k)
+
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        with mock.patch.dict(os.environ), mock.patch.object(subprocess, "Popen", Spy), \
+                mock.patch.object(datafiles, "_CAN_LIMIT_SQL", False, create=True), \
+                mock.patch.object(datafiles, "_CHILD", "import time; time.sleep(60)"):
+            os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)  # set by some shells; it would hide the fault
+            os.chdir(folder)
+            study = self.study(path, time_limit=3)
+            os.chdir(here)
+        self.assertEqual(study["coverage"]["stoppedBy"], "time-limit")
+        self.assertEqual(sorted(p.name for p in folder.glob("*.marker")), [])
+        self.assertEqual([c for c in started if not os.path.isabs(c[0])], [])
 
 
 class SkippedSecretTest(CompareBase):
