@@ -19,8 +19,9 @@ characters in a row are an error, looked for in three passes:
      the copied sentence, or a cited key of two letters, hides nothing;
   3. letters and digits alone, so spacing and punctuation do not matter, also across any two fields of a behaviour,
      its fields in order, and the same field (or all fields) of neighbouring behaviours.
-Both sides are compared as written and decoded (decode(): \\u, \\x and one-letter escapes, HTML entities, %XX, tags
-dropped), because an excerpt is a line of source and a behaviour is what a person reads. Compared like an excerpt are
+Both sides are compared in three forms (forms()): as written, decoded with tags kept, and decoded with tags dropped
+(decode(): \\u, \\x and one-letter escapes, HTML entities, %XX), because an excerpt is a line of source, a behaviour is
+what a person reads, and text stands between tags as well as inside them (alt="..."). Compared like an excerpt are
 also the strings of 40 characters or more in the data of a record, and a key a tool took from the screen.
 A key counts as an identifier only for the kinds of IDENTIFIERS and with at most KEY_WORDS words (in the
 name of a screen the words of its class name): naming a route or a class is no copy, naming a screen by the sentence it
@@ -419,13 +420,14 @@ def bare(text):
 _ESCAPE = (r"""\\u\{[0-9A-Fa-f]{1,8}\}|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|\\x[0-9A-Fa-f]{2}"""
            r"""|(?:\\\\){1,500}|(?:\\[ntrbfv0]){1,500}|(?:\\['"`/]){1,500}"""
            r"""|&(?:#[0-9A-Za-z]|[A-Za-z][0-9A-Za-z])[0-9A-Za-z]{0,30};?"""
-           r"""|(?:%[0-9A-Fa-f]{2}){1,300}|<[^<>]{1,1000}>""")
+           r"""|(?:%[0-9A-Fa-f]{2}){1,300}""")
+_ESCAPE_OR_TAG = _ESCAPE + "|<[^<>]{1,1000}>"
 _ROUNDS = 5         # escapes inside escapes ("&amp;nbsp;", "%2520") that decode() undoes
 _PIECE = 64 * 1024  # characters handled between two looks at the clock
 
 
 def _unescaped(s):
-    """What one match of _ESCAPE stands for."""
+    """What one match of _ESCAPE_OR_TAG stands for."""
     if s[0] == "<":
         return " "
     if s[0] == "%":
@@ -438,15 +440,16 @@ def _unescaped(s):
     return " " if s[1] in "ntrbfv0" else s[1::2]  # a run of blanks, or of escaped quotes or backslashes
 
 
-def decode(text, clock=lambda: None):
-    """text as a person would see it: escapes of source code, HTML entities and %XX undone, tags and format characters
-    dropped."""
+def decode(text, clock=lambda: None, tags=False):
+    """text as a person would see it: escapes of source code, HTML entities and %XX undone, format characters dropped,
+    and tags too unless they are to be kept (between < and > may stand a text of the screen, or code)."""
+    rx = _ESCAPE if tags else _ESCAPE_OR_TAG
     for _ in range(_ROUNDS):
         text = bare(text)
         if not any(c in text for c in "\\&%<"):
             break
         out, pos, known = [], 0, {}
-        for n, (at, m) in enumerate(safety.finditer(_ESCAPE, text)):
+        for n, (at, m) in enumerate(safety.finditer(rx, text)):
             if not n % 4096:
                 clock()
                 known.clear()
@@ -463,6 +466,12 @@ def decode(text, clock=lambda: None):
     if any("\ud800" <= c <= "\udfff" for c in text):  # an emoji or rare letter written as two \\u escapes
         text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
     return bare(text)
+
+
+def forms(text, clock=lambda: None):
+    """The different ones of the three forms of a text: as written, decoded with tags kept, decoded with tags dropped."""
+    kept = decode(text, clock, tags=True)
+    return list(dict.fromkeys((text, kept, decode(text, clock) if "<" in kept else kept)))
 
 
 def plain(text):
@@ -632,7 +641,7 @@ class CopyCheck:
     def _prepare(self):
         """[(normal form, keys, letters only, corpus)] of the three passes, made on first use."""
         if self.passes is None:
-            texts = sorted({v for e in self.texts for v in (e, decode(e, self._clock))})
+            texts = sorted({v for e in self.texts for v in forms(e, self._clock)})
             every = _Keys({plain(k) for k in self.all_keys})
             long_keys = _Keys({k for k in map(self._fold, self.tool_keys) if len(k) >= WINDOW})
             first = {every.delete(plain(e), self.budget) for e in texts}
@@ -679,9 +688,9 @@ class CopyCheck:
             return hits
         own = [self._own_words(f) for f in items]
         spread = [self._spread(f) for f in own]
-        seen = [{k: decode(v, self._clock) for k, v in f.items()} for f in own]
-        for words in ([own] if seen == own else [own, seen]):
-            self._compare(words, spread, hits)
+        read = [{k: forms(v, self._clock) for k, v in f.items()} for f in own]
+        for n in range(max((len(v) for f in read for v in f.values()), default=1)):
+            self._compare([{k: v[min(n, len(v) - 1)] for k, v in f.items()} for f in read], spread, hits)
         return hits
 
     def _compare(self, own, spread, hits):
@@ -716,7 +725,7 @@ class CopyCheck:
         if not self.texts:
             return False
         return any(_windows([self._form(t, step)], step[3], self.budget)[0]
-                   for t in dict.fromkeys((text, decode(text, self._clock))) for step in self._prepare())
+                   for t in forms(text, self._clock) for step in self._prepare())
 
 
 # ------------------------------------------------------------------------------------------------ the judgement

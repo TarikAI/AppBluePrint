@@ -11,6 +11,7 @@ import copy
 import io
 import json
 import os
+import random
 import re
 import tempfile
 import threading
@@ -761,7 +762,8 @@ class CopiedTextTest(Base):
         self.assertEqual(synth.decode("a\\\\nb"), "a b")
         self.assertEqual(synth.decode("\\'a\\\"b\\nc"), "'a\"b c")
         self.assertEqual(synth.decode("a \u2028 b"), "a \u2028 b")
-        self.assertEqual(synth.decode("5 < 6 & 7 > 2, 100% sure"), "5   2, 100% sure")  # read as a tag; raw is compared too
+        self.assertEqual(synth.decode("5 < 6 & 7 > 2, 100% sure"), "5   2, 100% sure")  # read as a tag ...
+        self.assertEqual(synth.decode("5 < 6 & 7 > 2, 100% sure", tags=True), "5 < 6 & 7 > 2, 100% sure")  # ... and kept
 
     def test_text_of_the_screen_is_no_identifier(self):
         """M4: a key counts as a name in code only for the kinds that hold one."""
@@ -1123,7 +1125,6 @@ class CopiedTextTest(Base):
             self.assertEqual(synth.fold(text), want)
 
     def test_joined_parts_as_a_plain_search_has_them(self):
-        import random
         rng = random.Random(7)
         check = synth.CopyCheck([], [], [])
         for _ in range(200):
@@ -1144,7 +1145,6 @@ class CopiedTextTest(Base):
             self.assertEqual(hits, want)
 
     def test_windows_finds_what_a_plain_search_finds(self):
-        import random
         rng = random.Random(5)
         for n in range(900):
             corpus = ["".join(rng.choice("abcdefgh" if n % 3 else "ab") for _ in range(rng.randrange(0, 160))) for _ in range(4)]
@@ -1163,7 +1163,6 @@ class CopiedTextTest(Base):
     def test_windows_of_texts_made_of_pieces(self):
         """The same against texts put together from pieces of the corpus, often with a block that stands elsewhere
         first. Rare shapes matter here: with fewer cases, or another seed, some faults of the search go unseen."""
-        import random
         r = random.Random(5)
         for _ in range(3500):
             letters = r.choice(["ab", "abcdefgh", "abcdefgh"])
@@ -1199,7 +1198,6 @@ class CopiedTextTest(Base):
         self.assertEqual(k.delete("say get /a/b or get /a, get xxl", safety.Budget()), "say or , l")
         self.assertEqual(synth._Keys({"abc", "bcd"}).delete("abcd", safety.Budget()), "d")
         self.assertEqual(synth._Keys(()).delete("a  b", safety.Budget()), "a  b")
-        import random
         rng = random.Random(3)
         for _ in range(300):
             known = {"".join(rng.choice("ab") for _ in range(rng.randrange(1, 9))) for _ in range(rng.randrange(1, 12))}
@@ -1230,7 +1228,7 @@ class TimingTest(Base):
         """The patterns run through safety.finditer (windows); re itself is called once, on 60 characters."""
         used = [re.findall(r"safety\.finditer\((\w+)|\bre\.(\w+)\((\w+)", p.read_text(encoding="utf-8"))
                 for p in SOURCES]
-        self.assertEqual(used, [[("_ESCAPE", "", "")], [("rx", "", ""), ("", "match", "_HOLE")]])
+        self.assertEqual(used, [[("rx", "", "")], [("rx", "", ""), ("", "match", "_HOLE")]])
         self.assertIn("for rx, strict in ((_HEADER, True), (_AUTH, True), (_NAMED, False)):", SOURCES[1].read_text(encoding="utf-8"))
 
     def test_every_pattern_is_linear(self):
@@ -1238,7 +1236,8 @@ class TimingTest(Base):
         for bit in ("<", "<a", "<" + "a" * 999, "&", "&a", "&#", "&amp;", "%2", "%41", "%25", "\\", "\\'", "\\\\n", "&ab", "\\u", "\\u{", "\\u{1",
                     "\\u0041", "&lt;b&gt;", "\\u005c"):
             with self.subTest(bit):
-                self.timed(synth.decode, (bit * (n // len(bit) + 1))[:n])
+                for tags in (False, True):
+                    self.timed(synth.decode, (bit * (n // len(bit) + 1))[:n], lambda: None, tags)
         for bit in ("token", "token ", "token-" + "a" * 40 + '"' * 4 + " " * 8, "pass", "secret_", "api key ", "cookie" + " " * 8,
                     "authorization ", "authorization" + " " * 8 + "header" + " " * 8, "authorization basic ", "a", " ",
                     "token={a} ", "token=<a> ", "%3a", "api_", "token: a b ", "pin:" + " " * 8 + "a b\n", "token: bearer ",
@@ -1261,7 +1260,6 @@ class TimingTest(Base):
                           ({f"get /api/v1/{c}{d}" for c in "abcdefghijklm" for d in "abcdefghijklmn"}, "get /api/v1/")):
             with self.subTest(bit[:9]):
                 self.timed(synth._Keys(keys).delete, (bit * (n // len(bit) + 1))[:n], safety.Budget())
-        import random
         rng = random.Random(1)
         big = "".join(rng.choice("abcdefgh ") for _ in range(n))
         words = [big[i:i + 20] for i in range(0, 160000, 20)]
@@ -1892,6 +1890,56 @@ class EndToEndTest(Base):
         r = self.cli("study", "adopt", "S-app", "--owner", "ghost", "--json")
         self.assertEqual((r.returncode, json.loads(r.stdout)["error"]["code"]), (1, "unknown-roster"))
         self.assertNotIn("ghost", r.stdout)
+
+
+    def test_text_inside_a_tag_is_compared(self):
+        """What stands in an attribute, a comment or code between < and > is text of the app too, escaped or not."""
+        def js(t):
+            return json.dumps(t)[1:-1]
+
+        def named(t):
+            return t.replace("\u00e9", "&eacute;")
+
+        def decimal(t):
+            return t.replace("\u00e9", "&#233;")
+        shapes = {
+            "plain": "{}".format, "js string": lambda t: f'"{js(t)}"', "entities": named,
+            "attribute": '<input placeholder="{}">'.format, "attribute, entities": lambda t: f'<input placeholder="{named(t)}">',
+            "attribute, decimal": lambda t: f'<img alt="{decimal(t)}" src=x>',
+            "jsx": lambda t: f'<Toast message={{"{js(t)}"}} />',
+            "spaces": lambda t: '<b aria-label="' + t.replace(" ", "&nbsp;") + '">',
+            "comparison": lambda t: f'e<t?n("{js(t)}"):r>2', "arrow": lambda t: f'a<b&&show("{js(t)}",()=>x)',
+            "joined": lambda t: '"' + t[:25] + '"+"' + t[25:50] + '"+"' + t[50:] + '"',
+            "joined, line": lambda t: '"' + t[:30] + '\\n" + "' + t[30:] + '"',
+            "open tag": lambda t: f'<p class="x" title="{named(t)}', "tagged": lambda t: f"<p>{named(t)}</p>",
+            "resource": lambda t: '<string name="sent">' + t.replace(" ", " \\u0020", 1) + "</string>",
+            "comment": lambda t: f"<!-- {named(t)} -->"}
+        rng = random.Random(3)
+        texts = [" ".join("".join(rng.choice("bcdfglmnprst") + rng.choice("aiou") for _ in range(3)) + ("\u00e9" if n in (2, 6) else "")
+                          for n in range(9)) for _ in shapes]
+        lines = [form(t) for form, t in zip(shapes.values(), texts)]
+        self.assertLessEqual(max(map(len, lines)), 160)
+        self.put("seen.html", "\n".join(lines) + "\n", self.root)
+        self.make([fact("source.route", "GET /x")], sid="S-raw")
+        self.ev = None
+        for n in range(len(lines)):
+            r = self.cli("evidence", "add", "--study", "S-raw", "--kind", "note.screen", "--key", f"n{n}", "--claim", "Seen.",
+                         "--basis", "observed", "--path", "seen.html", "--line", str(n + 1))
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.make([fact("note.screen", f"n{n}", excerpt=t) for n, t in enumerate(texts)], sid="S-read")
+        for sid, said in (("S-raw", texts), ("S-read", lines)):
+            ids = {r["key"]: r["id"] for r in evidence.load(self.root, sid)}
+            # an area and an own title keep the behaviours apart
+            self.write(*[self.beh(f"B-{n}", then=t, title=f"Item {n}", area=f"a{n}", evidence=[ids[f"n{n}"]])
+                         for n, t in enumerate(said)], sid=sid)
+            r = self.cli("study", "check", sid, "--json")
+            found = {e["entry"].rsplit("-", 1)[1] for e in json.loads(r.stdout)["data"]["errors"] if e["code"] == "behaviour-copied-text"}
+            self.assertEqual([s for n, s in enumerate(shapes) if str(n) not in found], [], sid)
+            r = self.cli("study", "adopt", sid, "--owner", "lead", "--write", "--json")
+            data = json.loads(r.stdout)["data"]
+            self.assertEqual((data["features"], len(data["skipped"])), ([], len(shapes)), sid)
+        self.write(self.beh(evidence=[ids["n0"]]), sid="S-read")  # the control: the author's own words are adopted
+        self.assertEqual(len(self.adopt(sid="S-read")["features"]), 1)
 
 
 class PackageTest(unittest.TestCase):
