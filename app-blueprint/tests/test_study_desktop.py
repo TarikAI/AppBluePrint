@@ -1260,7 +1260,7 @@ class PageTest(Project):
             self.assertEqual(keys(records, "desktop.process"), sorted(["renderer:ui/p.html", "renderer:" + path]), page)
             self.assertEqual(one(records, "desktop.process", "renderer:" + path)["limitations"],
                              [desktop.NOT_IN_APP] if "gone" in path else [])
-        for page in ("<svg><base href=dist/></svg>" + load, "<base href='app://x/'>", f"<base href='{SECRETS["url-password"]}/'>" + load):
+        for page in ("<svg><base href=dist/></svg>" + load, "<base href='app://x/'>", "<base href='" + SECRETS["url-password"] + "/'>" + load):
             _, records = self.page(page, **files)
             self.assertEqual(keys(records, "desktop.process"), ["renderer:ui/p.html"], page)
             self.assertIn(desktop.ODD_BASE, one(records, "desktop.process")["limitations"])
