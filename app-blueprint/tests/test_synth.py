@@ -1111,6 +1111,18 @@ class CopiedTextTest(Base):
             want = [[s for s in range(len(d) - 39) if any(d[s:s + 40] in c for c in corpus)] for d in docs]
             self.assertEqual(synth._windows(docs, corpus, safety.Budget()), want)
 
+    def test_a_copy_at_the_second_place_of_a_block(self):
+        """The first place of the block in the corpus shares nothing else with the text; the copy reaches from the
+        second place mostly to one side."""
+        block, more = "ABCDEFGHIJKLMNOPQRST", "abcdefghijklmno"
+        decoy = "z" * 25 + block + "z" * 25
+        for before in range(20):
+            after = 20 - before
+            copy_ = (more + "01234")[:before] + block + (more[::-1] + "56789")[:after]
+            doc = "q" * (20 - before) + copy_ + "q" * 25
+            self.assertEqual(synth._windows([doc], [decoy, copy_], safety.Budget()), [[20 - before]], before)
+            self.assertEqual(synth._windows([doc], [decoy, copy_[1:], copy_[:-1]], safety.Budget()), [[]], before)
+
     def test_keys_are_deleted_longest_first(self):
         k = synth._Keys({"get /a", "get /a/b", "x", "", "get"})
         self.assertEqual(k.delete("say get /a/b or get /a, get xxl", safety.Budget()), "say or , l")
