@@ -43,6 +43,7 @@ SHARED = "members that ask for far more bytes than the archive holds were not re
 STOPPED = "the reading stopped inside a file; not all of its records are stored"
 DEEPER = "{} app.asar files lie deeper in the folder and were not read"
 NOT_IN_APP = "this file was not found in the app"
+MORE = "the file has more facts of this kind than are kept for one file; the rest were not stored"
 CUT_OBJECT = "the object could not be read to its end; more names are possible"
 UNSURE = "a '/' or a quote before this place can be read in two ways; what is code and what is text may be wrong here"
 NO_VERSION = "package.json gives no version"
@@ -61,6 +62,7 @@ LEFT = {  # what was left out: the study note, with its count
     "cut": "{} objects could not be read to their end",
     "unsure": "{} facts that stand in what may be a comment or a string were not recorded",
     "names": "{} dependency names were not kept (the record would be too large)",
+    "more": "{} places with facts were not kept: of one file at most 10,000 facts of a kind are",
     "place": "{} records share their place with another one and were not stored",
     "route": "{} path literals that name a file on a computer were not recorded as routes",
 }
@@ -68,6 +70,7 @@ LEFT = {  # what was left out: the study note, with its count
 NAME_MAX = 200           # characters of a channel, an API name, a package name, and of a key (the engine cuts there)
 DEPENDENCIES_BYTES = 3000    # of the names in one record (a record holds 4,096 bytes of data)
 OBJECT_MAX = 1024 * 1024     # characters of one object literal
+FACTS_MAX = 10_000       # facts of one kind that are kept of one file
 SHARE = 4                # members may share bytes; reading more than this many archives' worth stops
 
 _LIT = r'''(?:"([^"\\\n]{0,2048})"|'([^'\\\n]{0,2048})'|`([^`\\\n]{0,2048})`)'''
@@ -96,6 +99,8 @@ _SCRIPT_OPEN = re.compile(r"(?i)<(?:!--|script(?=[\s/>]))")
 _SCRIPT_CLOSE = re.compile(r"(?i)</script(?=[\s/>])")
 _SCRIPT_TYPE = re.compile(r'''(?i)type\s{0,8}=\s{0,8}["']?([A-Za-z0-9.+/-]{0,80})''')
 _SCRIPT_SRC = re.compile(r'''(?i)src\s{0,8}=\s{0,8}(?:"([^"\n]{0,2048})"|'([^'\n]{0,2048})'|([^\s"'<>]{1,2048}))''')
+UPDATERS = {"electron-updater": "The app updates itself with electron-updater.",
+            "autoUpdater": "The app sets the address autoUpdater asks for updates."}
 _TAG_MAX = 8192
 _VALUE_MAX = 2048        # characters of the value of preload
 _BRANCHES = 32           # steps while it is split
@@ -384,7 +389,8 @@ class _File:
         self.lane, self.em, self.app = lane, lane.em, app
         self.path, self.stored, self.data, self.text, self.replaced = path, stored, data, text, replaced
         self.digest = lane.target.digest_of(stored, data)
-        self.found, self.keep, self.hide = {}, [], []
+        self.facts = {}          # kind -> {parts: (offset, spans, limitations)}; _record() makes the texts of parts
+        self.over = set()        # the kinds that have more facts than are kept
         self.code = None         # the _Code of its JavaScript
         self.work = 0            # characters of object literals that may still be read
         self._spans = self._ends = None
@@ -416,9 +422,6 @@ class _File:
             self.leave("secret")
             return None
         if quote == "`":
-            for m in _INTERPOLATION.finditer(value):
-                if not _dotted(m.group(1)):
-                    self.hide.append((start + 1 + m.start(1), start + 1 + m.end(1)))
             value = _INTERPOLATION.sub(lambda m: "{" + _last_name(m.group(1)) + "}", value)
         if len(value) <= 4096 and self.local(value):
             self.leave("local")
@@ -435,38 +438,73 @@ class _File:
 
     # ---- facts
 
-    def add(self, kind, key, claim, offset, data, spans, limitations=()):
-        """One record per kind, key and data: the first place. spans: the callee, and each literal exactly."""
-        same = (kind, key, json.dumps(data, sort_keys=True))
-        if same in self.found:
+    def more(self, kind, count):
+        """count places with facts of this kind are not kept."""
+        if count:
+            self.over.add(kind)
+            self.em.coverage["truncated"] = True
+            self.leave("more", count)
+
+    def full(self, kind, count=1):
+        """True when no more facts of this kind are kept (a cap on what is held); then count places are counted."""
+        if len(self.facts.get(kind, ())) < FACTS_MAX:
+            return False
+        self.more(kind, count)
+        return True
+
+    def add(self, kind, parts, offset, spans, limitations=()):
+        """One fact per kind and parts (what _record() makes the record of): the first place. spans: the callee, and
+        each literal exactly."""
+        kept = self.facts.setdefault(kind, {})
+        if parts in kept or self.full(kind):
             return
-        if len(key) > NAME_MAX:  # the engine would cut it, and two names could become one record
-            self.leave("long")
-            return
-        if safety.scrub(key)[1]:  # two halves of one, joined by the key
-            self.leave("secret")
+        if kind in ("desktop.exposed-api", "desktop.process") and len(parts[0]) + 1 + len(parts[1]) > NAME_MAX:
+            self.leave("long")  # the engine would cut the key, and two names could become one record
             return
         self.em.budget.check_time()
-        self.found[same] = (claim, offset, data, limitations, spans)
-        self.keep += spans
+        kept[parts] = (offset, spans, limitations)
+
+    def chosen(self):
+        """[offset, kind, parts, spans, limitations] of the facts that may be stored, in text order."""
+        out, seen = [], set()
+        for kind, kept in self.facts.items():
+            for parts, (offset, spans, limitations) in kept.items():
+                self.em.budget.check_time()
+                key, _, data = _record(kind, parts)
+                same = (kind, key, *data.values())
+                if same in seen:  # a.b + c and a + b.c
+                    continue
+                if safety.scrub(key)[1] or (kind == "desktop.exposed-api" and _unfit(key)):
+                    self.leave("secret")  # two halves of one, joined by the key
+                    continue
+                seen.add(same)
+                if self.code is not None and UNSURE not in limitations and self.code.unsure(offset):
+                    limitations = (*limitations, UNSURE)
+                out.append((offset, kind, parts, spans, limitations + ((MORE,) if kind in self.over else ())))
+        self.facts = {}
+        return sorted(out, key=lambda x: x[0])
 
     def flush(self, html=False):
         """Register the copy that holds the matched expressions, then emit the records in text order. A name the copy
         hides, for what it is or for what stands before it, is in no record."""
         self.em.budget.check_time()
-        copy = jsscan.excerpt_copy(self.text, self.keep, hide=self.hide, html=html)
+        found = self.chosen()
+        keep = [span for _, _, _, spans, _ in found for span in spans]
+        hidden = {}  # the code of ${...} that is more than a dotted name
+        for s, e in keep:
+            if self.text[s] == "`":
+                hidden.update((s + m.start(1), s + m.end(1)) for m in _INTERPOLATION.finditer(self.text[s:e])
+                              if not _dotted(m.group(1)))
+        copy = jsscan.excerpt_copy(self.text, keep, hide=hidden.items(), html=html)
         self.em.text(self.stored, copy)
-        hidden = {s: e for s, e in self.hide}
         line, at, size = 1, 0, 3 if self.data.startswith(b"\xef\xbb\xbf") else 0
         placed = set()
-        for (kind, key, _), (claim, offset, data, limitations, spans) in sorted(self.found.items(),
-                                                                                key=lambda x: x[1][1]):
+        for offset, kind, parts, spans, limitations in found:
             self.em.budget.check_time()
             if not all(self.shown(copy, s, e, hidden) for s, e in spans[1:]):
                 self.leave("secret")
                 continue
-            if self.code is not None and UNSURE not in limitations and self.code.unsure(offset):
-                limitations = (*limitations, UNSURE)
+            key, claim, data = _record(kind, parts)
             line += self.text.count("\n", at, offset)
             size += len(self.text[at:offset].encode("utf-8"))
             at = offset
@@ -480,7 +518,7 @@ class _File:
             self.emit(kind, key, claim, data, limitations, line=line, col=offset, offset=where)
 
     def shown(self, copy, s, e, hidden):
-        """True when copy shows [s, e) of the text whole, but for the code of a ${...} that name() hid."""
+        """True when copy shows [s, e) of the text whole, but for the code of a ${...} that is hidden."""
         if copy[s:e] == self.text[s:e]:
             return True
         while s < e:
@@ -493,7 +531,7 @@ class _File:
         return True
 
     def emit(self, kind, key, claim, data, limitations=(), **place):
-        partial = self.replaced or CUT_OBJECT in limitations or UNSURE in limitations
+        partial = self.replaced or not {CUT_OBJECT, UNSURE, MORE}.isdisjoint(limitations)
         self.em.emit(kind, key, claim, path=self.stored, digest=self.digest, data=data,
                      limitations=tuple(limitations) + ((safety.UTF8_NOTE,) if self.replaced else ()),
                      coverage="partial" if partial else "complete", **place)
@@ -584,13 +622,14 @@ class _File:
                 return found
         return None
 
-    def process(self, role, stored, there, claim, offset, spans):
+    def process(self, role, stored, there, offset, spans):
+        if self.full("desktop.process"):
+            return
         why = "built" if not there and stored != safety.one_line(stored) else _unfit(stored)
         if why:
             self.leave(why)
             return
-        self.add("desktop.process", f"{role}:{stored}", claim.format(stored), offset, {}, spans,
-                 () if there else (NOT_IN_APP,))
+        self.add("desktop.process", (role, stored), offset, spans, () if there else (NOT_IN_APP,))
 
     def preloads(self):
         """(stored path, is it in the app, offset, spans) of every preload script named in a webPreferences object."""
@@ -600,14 +639,14 @@ class _File:
             start = g + len(m.group(0))
             if start < end or not self.is_key(g, len("webPreferences")):
                 continue
-            members, stop, closed = self.object(start)
+            members, more, stop, closed = self.object(start, "preload")
+            self.more("desktop.process", more)
             if closed:
                 end = stop
             else:
                 self.leave("cut")
-            for name, ks, ke, vs, ve in members:
-                if name == "preload":
-                    yield from self.preload(ks, ke, vs, ve)
+            for _, ks, ke, vs, ve in members:
+                yield from self.preload(ks, ke, vs, ve)
 
     def preload(self, ks, ke, vs, ve):
         """(stored path, is it in the app, offset, spans) of each file the value of preload at [vs, ve) names."""
@@ -754,12 +793,13 @@ class _File:
 
     # ---- object literals
 
-    def object(self, start):
-        """(members, end, closed) of the object literal whose '{' stands before start. A member is (name or None, name
-        start, name end, value start, value end); None for a spread or a computed name."""
+    def object(self, start, only=None):
+        """(members, how many more there are, end, closed) of the object literal whose '{' stands before start. A
+        member is (name or None, name start, name end, value start, value end); None for a spread or a computed name.
+        only: the one name that is asked for."""
         text, blank = self.code.text, self.code.blank
         stop = min(self.code.part(start)[1], start + OBJECT_MAX, start + max(0, self.work))
-        members, i, closed = [], start, False
+        members, more, i, closed = [], 0, start, False
         while True:
             i = blank(i, stop)
             if i >= stop:
@@ -774,13 +814,17 @@ class _File:
             self.em.budget.check_time()
             name, s, e = _member_name(self.code, i, stop)
             end, ok = self.value_end(max(e, i), stop)
-            v = blank(e, end)
-            members.append((name, s, e, v + 1 if text[v:v + 1] == ":" else v, end))
+            if only is None or name == only:
+                v = blank(e, end)
+                if len(members) < FACTS_MAX:
+                    members.append((name, s, e, v + 1 if text[v:v + 1] == ":" else v, end))
+                else:
+                    more += 1
             i = end
             if not ok:
                 break
         self.work -= i - start
-        return members, i, closed
+        return members, more, i, closed
 
     def value_end(self, i, stop):
         """(where the value that goes on at i ends, True): the ',' or '}' of code outside its own brackets; (stop or
@@ -810,6 +854,24 @@ class _File:
             else:
                 i += 1
         return stop, False
+
+
+def _record(kind, parts):
+    """(key, claim, data) of a fact."""
+    first, *more = parts
+    if kind == "desktop.exposed-api":
+        key = f"{first}.{more[0]}"
+        return key, f"The pages can use {key}.", {}
+    if kind == "desktop.process":
+        return f"{first}:{more[0]}", {"preload": "A window preloads {}.",
+                                      "renderer": "A page loads the script {}."}[first].format(more[0]), {}
+    if kind == "desktop.ipc":
+        return first, f"The {more[0]} side uses the channel {first} ({more[1]}).", {"side": more[0], "style": more[1]}
+    if kind == "desktop.setting":
+        return first, f"A window sets {first} to {more[0]}.", {"value": more[0]}
+    if kind == "desktop.protocol":
+        return first, f"The app registers the URL scheme {first}.", {}
+    return first, UPDATERS[first], {}
 
 
 def _url(value):
@@ -1234,7 +1296,7 @@ def _package(f, preloads):
             f.emit("desktop.process", f"main:{place[0]}", f"The main process runs {place[0]}.", {},
                    () if place[1] else (NOT_IN_APP,), excerpt=safety.clean_text(raw))
     if isinstance(listed, dict) and "electron-updater" in listed:
-        f.emit("desktop.updater", "electron-updater", "The app updates itself with electron-updater.", {},
+        f.emit("desktop.updater", "electron-updater", UPDATERS["electron-updater"], {},
                excerpt="electron-updater")
 
 
@@ -1265,7 +1327,7 @@ def _facts(f, text, parts, preloads):
 
     def whole(end, closing):
         """True when what ends at end is the whole argument or value: only ',' or the closing bracket follows."""
-        after = code.blank(end, len(text))
+        after = code.blank(end, code.part(end - 1)[1])
         if text[after:after + 1] in (",", closing):
             return True
         f.leave("built")  # "user:" + id, "app:".concat(id), "a" || b
@@ -1281,8 +1343,9 @@ def _facts(f, text, parts, preloads):
                 yield g, m, [(g, s), (s, e)], (value, s, e, quote)
 
     for stored, there, offset, spans in f.preloads():
-        preloads.add(stored)
-        f.process("preload", stored, there, "A window preloads {}.", offset, spans)
+        if there:
+            preloads.add(stored)
+        f.process("preload", stored, there, offset, spans)
     bridge = False
     f.work = 4 * len(text) + 4096
     end = 0
@@ -1296,7 +1359,7 @@ def _facts(f, text, parts, preloads):
         if text[start:start + 1] != "{":
             f.leave("object")
             continue
-        members, stop, closed = f.object(start + 1)
+        members, more, stop, closed = f.object(start + 1)
         if closed:
             end = stop
             if not whole(stop, ")"):
@@ -1304,23 +1367,26 @@ def _facts(f, text, parts, preloads):
         else:
             f.leave("cut")
         limits = (() if closed else (CUT_OBJECT,)) + ((UNSURE,) if code.unsure(stop) else ())
-        for name, s, e, _, _ in members:
+        for i, (name, s, e, _, _) in enumerate(members):
+            if (world, name) not in f.facts.get("desktop.exposed-api", ()) \
+                    and f.full("desktop.exposed-api", len(members) - i + more):
+                more = 0
+                break
             if name is None:
                 f.leave("built")
                 continue
             name = f.name(name, s, e)
             if name is not None:
-                f.add("desktop.exposed-api", f"{world}.{name}", f"The pages can use {world}.{name}.", s, {},
-                      spans + [(s, e)], limitations=limits)
+                f.add("desktop.exposed-api", (world, name), s, spans + [(s, e)], limits)
+        f.more("desktop.exposed-api", more)
     side = "preload" if bridge or f.stored in preloads else "renderer"
     for g, m, spans, channel in call(_IPC, 3, lambda m: m.groups()[:2] in _PAIRS):
-        who, style = m.group(1), m.group(2)
-        channel = f.name(*channel)
-        if channel is None:
+        where, style = side if m.group(1) == "ipcRenderer" else "main", m.group(2)
+        if (channel[0], where, style) in f.facts.get("desktop.ipc", ()) or f.full("desktop.ipc"):
             continue
-        where = side if who == "ipcRenderer" else "main"
-        f.add("desktop.ipc", channel, f"The {where} side uses the channel {channel} ({style}).", g,
-              {"side": where, "style": style}, spans)
+        channel = f.name(*channel)
+        if channel is not None:
+            f.add("desktop.ipc", (channel, where, style), g, spans)
     for g, m in f.matches(_SETTING, text):
         name, value, stop = m.group(1), m.group(2), g + len(m.group(0))
         if _VALUES[value] != _UNSAFE[name] or not f.is_key(g, len(name)):
@@ -1328,7 +1394,7 @@ def _facts(f, text, parts, preloads):
         after = code.blank(stop, len(text))
         if text[after:after + 1] not in ("", ",", "}"):
             continue
-        f.add("desktop.setting", name, f"A window sets {name} to {value}.", g, {"value": value}, [(g, stop)])
+        f.add("desktop.setting", (name, value), g, [(g, stop)])
     for g, m, spans, scheme in call(_CLIENT):
         _scheme(f, f.name(*scheme), g, spans)
     end = 0
@@ -1345,11 +1411,9 @@ def _facts(f, text, parts, preloads):
                 _scheme(f, f.name(value, a, b, quote), start + s, [(g, start), (start + s, a), (a, b)], limits)
     for g, m in f.calls(_UPDATER):
         end = g + m.group(0).index("electron-updater") + len("electron-updater")  # not the path behind it
-        f.add("desktop.updater", "electron-updater", "The app updates itself with electron-updater.", g, {},
-              [(g, end + (text[end] in "\"'`"))])
+        f.add("desktop.updater", ("electron-updater",), g, [(g, end + (text[end] in "\"'`"))])
     for g, m in f.calls(_FEED):
-        f.add("desktop.updater", "autoUpdater", "The app sets the address autoUpdater asks for updates.", g, {},
-              [(g, g + len(m.group(0)))])
+        f.add("desktop.updater", ("autoUpdater",), g, [(g, g + len(m.group(0)))])
 
 
 def _list_end(f, text, start):
@@ -1371,7 +1435,7 @@ def _scheme(f, scheme, offset, spans, limits=()):
     if len(scheme) > 64 or not scheme[0].isalpha() or any(c not in _SCHEME_CHARS for c in scheme):
         f.leave("built")
         return
-    f.add("desktop.protocol", scheme, f"The app registers the URL scheme {scheme}.", offset, {}, spans, limits)
+    f.add("desktop.protocol", (scheme,), offset, spans, limits)
 
 
 # ------------------------------------------------------------------------------------------------ pages
@@ -1410,15 +1474,15 @@ def _page(f, preloads):
             continue
         code += [_spaces(text[pos:close + 1]), text[close + 1:end]]
         pos = end
-        inline.append((close + 1, end))
+        if text[close + 1:end].strip():
+            inline.append((close + 1, end))
     if inline:
         _facts(f, "".join(code) + _spaces(text[pos:]), inline, preloads)
     f.flush(html=True)
     for start, end in inline:
         f.em.budget.check_time()
-        if text[start:end].strip():
-            f.leave("route", jsscan.analyze(text[start:end], f.stored, f.digest, f.em, embedded=True,
-                                            replaced=f.replaced, source="html", markers=False))
+        f.leave("route", jsscan.analyze(text[start:end], f.stored, f.digest, f.em, embedded=True, replaced=f.replaced,
+                                        source="html", markers=False))
 
 
 def _spaces(text):
@@ -1454,5 +1518,5 @@ def _loads(f, tag, offset):
     if place is None:
         f.leave("built")
         return
-    f.process("renderer", place[0], place[1], "A page loads the script {}.", offset,
+    f.process("renderer", place[0], place[1], offset,
               [(offset, offset + len("<script")), (offset + m.start(), s), (s, s + len(path))])

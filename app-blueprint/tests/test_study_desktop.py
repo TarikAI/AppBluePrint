@@ -3,6 +3,7 @@
 Good and hostile archives come from fixtures_archives; the rest is built here. Only this lane is used, so the tests
 hold whether the other study lanes exist or not. Every secret-looking value is built from pieces."""
 import ast
+import itertools
 import json
 import random
 import re
@@ -10,6 +11,7 @@ import shutil
 import struct
 import tempfile
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1563,6 +1565,86 @@ HAND_CASES = ['contextBridge.exposeInMainWorld("a",{', 'contextBridge.exposeInMa
 def compiled():
     return {f"{module.__name__.rsplit('.', 1)[-1]}.{name}": value for module in (desktop, asar)
             for name, value in vars(module).items() if isinstance(value, re.Pattern)}
+
+
+def words():
+    """aaaa, aaab, ...: very many names of four letters."""
+    return ("".join(w) for w in itertools.product("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", repeat=4))
+
+
+class MemoryTest(Project):
+    LONG = "/".join(["d" * 199] * 5) + "/"  # 1,000 characters
+
+    def held(self, files):
+        """(coverage, records, the most facts and the most characters of their names one file held, MiB at the peak)."""
+        most, real = [], desktop._File.flush
+
+        def flush(f, *args, **kw):
+            facts = [parts for kept in f.facts.values() for parts in kept]
+            most.append((max([len(kept) for kept in f.facts.values()], default=0),
+                         sum(len(x) for x in {id(x): x for parts in facts for x in parts}.values())))
+            return real(f, *args, **kw)
+        path = self.put("m.asar", FA.asar_bytes(dict({"package.json": package()}, **files))[0])
+        with mock.patch.object(desktop._File, "flush", flush):
+            tracemalloc.start()
+            try:
+                cov, records, _ = run_lane(path)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        return cov, records, max(n for n, _ in most), max(n for _, n in most), peak / 2 ** 20
+
+    def test_very_many_names_in_long_worlds(self):
+        names, size = words(), 2 ** 20 - 300
+        text = "".join(f"contextBridge.exposeInMainWorld('{chr(97 + i) * 190}',{{"
+                       + ",".join(itertools.islice(names, size // 5)) + "});" for i in range(5))
+        self.assertGreater(len(text), 0.99 * FIVE_MIB)
+        cov, records, count, length, peak = self.held({"m.js": text})
+        self.assertEqual(count, desktop.FACTS_MAX)
+        self.assertLess(length, 1_000_000)
+        self.assertLess(peak, 200)
+        self.assertTrue(cov["truncated"])
+        self.assertIn(desktop.LEFT["more"].format(5 * (size // 5) - desktop.FACTS_MAX), cov["notes"])
+        for r in records:
+            if r["kind"] == "desktop.exposed-api":
+                self.assertEqual((r["coverage"], r["limitations"]), ("partial", [desktop.MORE]))
+
+    def test_very_many_scripts_of_a_page_at_a_long_path(self):
+        for folder, many in ((self.LONG, 194000), ("d/", 30000)):
+            text = "".join(f"<script src={w}>" for w in itertools.islice(words(), many))
+            cov, records, count, length, peak = self.held({folder + "p.html": text.replace(">", "></script>")[:FIVE_MIB]})
+            self.assertLessEqual(count, desktop.FACTS_MAX)
+            self.assertLess(length, 1_000_000)
+            self.assertLess(peak, 200)
+            self.assertTrue(any(n.startswith(("1", "2")) for n in cov["notes"]))
+            self.assertEqual(len(keys(records, "desktop.process")), 0 if folder == self.LONG else 2000)
+
+    def test_very_many_preload_scripts(self):
+        text = "a({webPreferences:{" + "".join(f'preload:"{w}",' for w in words())[:FIVE_MIB - 100] + "}})"
+        for folder in (self.LONG, ""):
+            cov, _, count, length, peak = self.held({folder + "m.js": text})
+            self.assertLessEqual(count, desktop.FACTS_MAX)
+            self.assertTrue(cov["truncated"])
+            self.assertTrue(any("places with facts were not kept" in n for n in cov["notes"]))
+            self.assertLess(length, 1_000_000)
+            self.assertLess(peak, 200)
+
+    def test_the_facts_past_the_cap_are_counted(self):
+        text = ("ipcMain.on('a'); ipcMain.on('b'); ipcMain.on('a'); ipcMain.on('c'); ipcMain.on('d'); ipcMain.on('a');"
+                "contextBridge.exposeInMainWorld('w', { a, b, c, [d]: 1, e }); app.setAsDefaultProtocolClient('p');"
+                "x = [{sandbox: false}, {webSecurity: false}]")
+        with mock.patch.object(desktop, "FACTS_MAX", 2):
+            cov, records = self.js(text, **{"n.js": "ipcMain.on('other')"})
+        self.assertEqual(facts(records), [("exposed-api", "w.a"), ("exposed-api", "w.b"), ("ipc", "a"), ("ipc", "b"),
+                                          ("ipc", "other"), ("protocol", "p"), ("setting", "sandbox"),
+                                          ("setting", "webSecurity")])
+        self.assertEqual((cov["notes"], cov["truncated"]), ([desktop.LEFT["more"].format(5)], True))
+        for r in records:
+            cut = r["key"] in ("w.a", "w.b", "a", "b")
+            self.assertEqual((r["coverage"], desktop.MORE in r["limitations"]), ("partial" if cut else "complete", cut), r)
+        with mock.patch.object(desktop, "FACTS_MAX", 4):
+            cov, records = self.js("ipcMain.on('a'); ipcMain.on('b'); ipcMain.on('c'); ipcMain.on('d'); ipcMain.on('a')")
+        self.assertEqual((len(facts(records)), cov["notes"], cov["truncated"]), (4, [], False))
 
 
 class LinearTest(Project):
