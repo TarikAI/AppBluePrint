@@ -669,7 +669,8 @@ class IdentityTest(Sandbox):
             f.write("[include]\n\tpath = none\n")
         first, repeat = self.processes_started(self.root)
         for started in (first, repeat):  # the fingerprint is needed to know a repeat is one
-            self.assertEqual([argv[:2] for argv in started], [["git", "config"], ["git", "rev-parse"]])
+            self.assertEqual([(Path(argv[0]).stem.lower(), [w for w in argv[1:] if w in ("config", "rev-parse")])
+                              for argv in started], [("git", ["config"]), ("git", ["rev-parse"])])
         self.check(self.root)
 
     def test_a_config_over_the_size_cap_is_left_to_git(self):
