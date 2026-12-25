@@ -951,6 +951,8 @@ class ScriptTest(Project):
                  # files that are not there
                  ("dev ? 'gone1.js' : 'gone2.js'", ["src/gone1.js", "src/gone2.js"]),
                  ("path.join('dist', 'gone.js')", ["src/dist/gone.js"]),
+                 ("path.join(getDir(), 'pre.js')", [], 1), ("path.join(app.getAppPath, 'pre.js')", [], 1),
+                 ("path.join(app.getPath(), 'pre.js')", [], 1),
                  # signs inside a literal and a comment are none
                  ("dev ? 'gone?||(.js' : 'gone2.js'", ["src/gone2.js", "src/gone?||(.js"]),
                  ("dev /* ? ( */ ? 'pre.js' /* : ) */ : '../pre.js'", ["pre.js", "src/pre.js"])]
@@ -1234,6 +1236,10 @@ class CodeTest(Project):
                     self.assertEqual((r["coverage"], r["limitations"]), want)
         cov, records = self.js("if (a) /'/.test(b); c = \"ipcMain.on('x')\"; // sandbox: false,")
         self.assertEqual((facts(records), cov["notes"]), ([], [desktop.LEFT["unsure"].format(2)]))
+        for text in ("x = a + /'/.test(b); ", "x = a - /'/.test(b); ", "x = a.in / 2; b = '/'; ", "x = a < /'/.y; ",
+                     "x = xin / 2; b = '/'; ", "x = [...in / 2]; b = '/'; "):  # sure, but for the last one
+            _, records = self.js(text + "ipcMain.on('live')")
+            self.assertEqual(one(records, "desktop.ipc")["coverage"], "partial" if "..." in text else "complete", text)
         _, records = self.js("x = (a) / 2;\nif (a) /b\n; x = a++ / 2; ipcMain.on('live')")  # no second '/' on the line
         self.assertEqual(one(records, "desktop.ipc")["coverage"], "complete")
         _, records = self.app({"package.json": package(), "p.html": "<script>if (a) /'/.test(b); ipcMain.on('x')"
