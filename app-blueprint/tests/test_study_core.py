@@ -2464,6 +2464,35 @@ class MachineGuardTest(TempProject):
                          {"/fine": 'c={path:"/fine"}', "/given": None, "/ok": None})
         self.assertNotIn(place, (self.tmp / "b.json").read_text(encoding="utf-8"))
 
+    def test_a_clean_excerpt_wins_in_either_order(self):
+        """PR #28 round 2: emits of one id that differ in the excerpt only; the stored study does not depend on their order."""
+        import itertools
+        bad, clean = f"see {self.root.as_posix()}/x", "see the route"
+        kinds = {"clean": {"excerpt": clean}, "left out": {"excerpt": bad}, "none": {},
+                 "refused": {"excerpt": "of a refused record", "data": {"v": str(self.root)}}}
+        for size in (1, 2, 3, 4):
+            for order in itertools.permutations(kinds, size):
+                ids = {}
+
+                def run(target, em, opts):
+                    for name in order:
+                        ids[name] = em.emit("stub.file", "k", "C.", path="a.js", digest=None, line=1, **kinds[name])
+                s = self.run_lane(run, replace=True)
+                stored = [(r["id"], r["source"]["excerpt"], r["data"]) for r in evidence.load(self.root, "S-g")]
+                good = [i for name, i in ids.items() if name != "refused"]
+                want = [(good[0], clean if "clean" in order else None, {})] if good else []
+                notes = ["1 record that named a folder of this machine was not stored"] if "refused" in order else []
+                if "left out" in order and "clean" not in order:
+                    notes.append(self.ONE_BARE)
+                self.assertEqual((stored, len(set(good)) <= 1, ids.get("refused"), sorted(self.notes(s))),
+                                 (want, True, None, sorted(notes)), order)
+
+    def test_the_first_of_two_records_keeps_everything_but_a_missing_excerpt(self):
+        em = engine.Emitter("S-a", ".", safety.Budget(), "tool:source@2.0.0")
+        for claim, excerpt in (("One.", None), ("Two.", "first"), ("Three.", "second"), ("Four.", None)):
+            rid = em.emit("stub.file", "k", claim, path="a.js", digest="sha256:" + "0" * 64, excerpt=excerpt)
+        self.assertEqual((len(em.records), em.records[rid]["claim"], em.records[rid]["source"]["excerpt"]), (1, "One.", "first"))
+
     def test_an_excerpt_left_out_past_the_cap_is_not_counted(self):
         def run(target, em, opts):
             for n in range(40):

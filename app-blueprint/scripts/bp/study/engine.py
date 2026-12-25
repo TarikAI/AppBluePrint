@@ -206,9 +206,10 @@ class _TooLarge(Exception):
 
 class Emitter:
     """What a lane writes through (6.3). emit() builds a record with evidence.make_record and returns its id (the
-    first of two records with one id wins); skip() counts a unit not read, by reason; note() adds a study note;
-    missing() names an expected part that is absent. Records are kept in memory until the study is written; the caps
-    of 6.2 keep the records with the lowest ids per kind and per study, so the kept set never depends on scan order."""
+    first of two records with one id wins, but for an excerpt it lacks); skip() counts a unit not read, by reason;
+    note() adds a study note; missing() names an expected part that is absent. Records are kept in memory until the
+    study is written; the caps of 6.2 keep the records with the lowest ids per kind and per study, so the kept set
+    never depends on scan order."""
 
     def __init__(self, study_id, artifact, budget, by):
         self.study = study_id
@@ -302,7 +303,8 @@ class Emitter:
         """Store one record and return its id, or None when the record rules refuse a value or when its key, claim,
         limitations, data or by, as they would be stored, name a folder of this machine (counted; one study note at
         the end; another record with the same id is judged by itself). When only its excerpt names one, the record is
-        stored without the excerpt (counted in a note of its own): the line and the digest still say where. This is the last guard: a lane leaves such a fact out itself, or changes it. artifact (importers
+        stored without the excerpt (counted in a note of its own): the line and the digest still say where. The first of
+        two records with one id stays, but takes the other's clean excerpt when it has none. This is the last guard: a lane leaves such a fact out itself, or changes it. artifact (importers
         only, 6.3 G3) is stored as source.artifact in place of the target's name: a bare name (_bare_name); anything else is
         refused like any bad value, never cut."""
         ready = cut = False
@@ -334,7 +336,14 @@ class Emitter:
         if self._names_machine(rec):
             self._refused.add(rid)
             return None
-        if rid in self.records:
+        old = self.records.get(rid)
+        if old is not None:  # the first one stays; only an excerpt it lacks is taken, so their order does not count
+            if stored and old["source"]["excerpt"] is None:
+                if self._on_machine(stored, cut):
+                    self._bare.add(rid)
+                else:
+                    old["source"]["excerpt"] = stored
+                    self._bare.discard(rid)
             return rid
         cap = self.budget.limits["evidencePerKind"]
         if kind in self._limit and rid > self._limit[kind]:
