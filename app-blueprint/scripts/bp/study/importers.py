@@ -74,7 +74,8 @@ _PLURALS = frozenset(("tokens", "secrets", "passwords", "cookies", "sessions", "
 _HEADERS = frozenset(("header", "headers", "cookie", "cookies"))
 _EMBEDDED = re.compile(r"(?<![A-Za-z])(?:https?|wss?)://[^\s\"'<>`]{1,4096}")  # a URL among other words
 _IDENTIFIER = re.compile(r"[\w.$-]{1,512}")
-_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+._-]{0,254}")  # the rule of the mobile lane: Google's client ids are long
+# the rule of the mobile lane (a placeholder too): Google's client ids are long and hold dots
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+._-]{0,254}|\$?\{[\w.-]{1,64}\}")
 _HOST = re.compile(r"[\w.*-]{1,255}|\[[0-9A-Fa-f:.]{2,45}\]")
 _PLACEHOLDER = re.compile(r"\$\{[\w.]{1,255}\}")  # a build placeholder
 _RESOURCE = re.compile(r"@(?:[\w.]{1,100}:)?[A-Za-z_]{1,64}/[\w.]{1,255}")  # @type/name: one '/', never a folder

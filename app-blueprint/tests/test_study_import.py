@@ -2157,7 +2157,7 @@ class SchemeTest(Project):
     def test_the_schemes_that_are_kept(self):
         google = "com.googleusercontent.apps.123456789012-" + "abcdefghij0123456789klmnopqrstuv"
         self.assertEqual(len(google), 72)
-        kept = [google, "my_app", "${appScheme}", "@string/scheme"]
+        kept = [google, "my_app", "${appScheme}", "${app-scheme}", "{appScheme}", "@string/scheme"]
         for scheme in kept:
             _, links, _ = self.links(scheme)
             self.assertEqual(list(links), [scheme + "://"], scheme)
