@@ -8,7 +8,9 @@ Public: LANES ({--from value: lane object}), command().
 
 Imports core and the shared study helpers (engine, safety, keys, jsscan); no other lane.
 """
+import bisect
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -27,6 +29,9 @@ DOCTYPE = "DOCTYPE or ENTITY refused"
 BY_TOOL = {"jadx": "decompiled by JADX", "apktool": "decoded by apktool"}
 SDK_PREFIXES = ("com/google/firebase", "com/facebook", "io/sentry", "com/stripe", "okhttp3", "retrofit2",
                 "com/onesignal", "io/branch")
+COMMENTED = "the literal stands in a comment"
+APPENDED = "the code appends to this literal; the endpoint may be longer"
+NARROWED = "the filter also narrows the link by port, path suffix, pattern or mime type, which the key does not show"
 YML_PARTLY = "some values of apktool.yml were not read"
 STOPPED = "the reading stopped early; what was not yet read is missing from this study"
 REPLACED = "some values of the result were not stored: a credential, or text that is not a name, a number or a URL"
@@ -49,7 +54,17 @@ _PACKAGE = re.compile(r"package[ \t]{1,16}([A-Za-z_$][\w$]{0,100}(?:\.[A-Za-z_$]
 # the directive stands at the start of its line: matched there only, never looked back for
 _CLASS = re.compile(r"(?m)^[\ufeff \t]*\.class[ \t]{1,16}(?:[a-z-]{1,20}[ \t]{1,16}){0,8}L([^;\s\"]{1,512});")
 _CONST = re.compile(r"const-string(?:/jumbo)?[ \t]{1,16}[vp][0-9]{1,5}[ \t]{0,16},[ \t]{0,16}")
-_STRING_TAG = re.compile(r"<string(?=[\s/>])")
+# a comment of an XML file (taken whole, so what it holds is not counted) or the start of a <string element
+_STRING_TAG = re.compile(r"<!--[^-]*(?:-(?!->)[^-]*)*(?:-->|\Z)|<string(?=[\s/>])")
+# the comments and strings of Java, Kotlin or smali, in one pass: a '//' inside a string is no comment, and a quote
+# inside a comment opens no string. Each alternative takes an unclosed one to its end, so the pass stays linear
+_TOKEN = re.compile(r"//[^\n]*|/\*[^*]*(?:\*(?!/)[^*]*)*(?:\*/|\Z)|\"\"\"[^\"]*(?:\"(?!\"\")[^\"]*)*(?:\"\"\"|\Z)"
+                    r"|\"[^\"\\\n]*(?:\\.[^\"\\\n]*)*\"?|'[^'\\\n]*(?:\\.[^'\\\n]*)*'?")
+_STRING = re.compile(r"\"[^\"\\\n]*(?:\\.[^\"\\\n]*)*\"?")  # the strings of smali, whose comments start '#'
+_ESCAPE = re.compile(r"\\(?:u+([0-9A-Fa-f]{4})|([0-7]{1,3})|(.))")
+_ESCAPED_AS = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", "s": " ", '"': '"', "'": "'", "\\": "\\", "/": "/"}
+_ROUTE_START = re.compile(r"https?://|/api/|/v[0-9]/")  # as jsscan.endpoint_literals starts
+_APPEND = re.compile(r"\s{0,16}\+")
 _NAME = re.compile(r"[\w.$:<>-]{1,120}")  # a string of a rea result that is kept as it is
 # a key of a rea result whose number or boolean is a count or a time, not the credential it is named after
 _COUNT_WORDS = frozenset(("count", "total", "num", "number", "size", "length", "len", "timeout", "ttl", "expiry",
@@ -152,6 +167,15 @@ def secret_segment(segment):
     return _TOKEN_SEGMENT.fullmatch(segment) is not None
 
 
+def without_query(rest):
+    """What follows '://' of a URL, without its query and fragment, so that a long query does not lose the endpoint.
+    Kept whole when an '@' after them could mean that they stand inside the user part."""
+    cut = min((i for i in (rest.find("?"), rest.find("#")) if i >= 0), default=-1)
+    if cut < 0 or "/" not in rest[:cut] and "@" in rest[cut:]:
+        return rest
+    return rest[:cut]
+
+
 def _looks_encoded(text):
     """A long run of the base64 alphabet with upper case, lower case and digits: key material, never a name."""
     return (len(text) >= 40 and all(c.isascii() and (c.isalnum() or c in "+/=") for c in text)
@@ -203,7 +227,7 @@ def _url(text):
     if not sep or scheme.lower() not in ("http", "https", "ws", "wss") or any(c.isspace() for c in text):
         return None
     plain = "http" if scheme.lower() in ("http", "ws") else "https"
-    quoted = f'"{plain}://{rest}"'
+    quoted = f'"{plain}://{without_query(rest)}"'
     found = list(jsscan.endpoint_literals(quoted))
     if len(found) != 1 or found[0][:2] != (0, len(quoted)):
         return "<url not stored>"
@@ -748,7 +772,7 @@ class _Android(_Lane):
             **{"secret.embedded": "a credential-like string embedded in a file"}), formats)
 
     def run(self, target, em, opts):
-        state = {"packages": {}, "binary": 0, "too-large": 0, "other": 0, "literals": 0, "partial": False,
+        state = {"packages": {}, "binary": 0, "too-large": 0, "other": 0, "literals": 0, "escaped": 0, "partial": False,
                  "strings": None}
         finished = False
         try:
@@ -762,6 +786,8 @@ class _Android(_Lane):
             if state["literals"]:
                 em.note(f"{state['literals']} literals or names held a credential-like string and were not recorded",
                         force=True)
+            if state["escaped"]:
+                em.note(f"{state['escaped']} literals with an escape were not read as endpoints", force=True)
             if state["strings"] is not None:
                 em.note(f"res/values/strings.xml holds {state['strings']} strings (counted only; no text stored)")
             if not finished:
@@ -795,10 +821,27 @@ class _Android(_Lane):
                 state["packages"][prefix] = state["packages"].get(prefix, 0) + 1
 
     def endpoints(self, em, rel, text, digest, replaced, state, wanted=None):
-        """mobile.endpoint of the quoted literals of a source file, the first of each in the file."""
+        """mobile.endpoint of the quoted literals of a source file, the first of each in the file (the first outside a
+        comment when there is one). wanted: a smali file, where only those literals count."""
+        comments, escaped = [], []  # spans of comments; (start, end, decoded) of literals written with an escape
+        if "\\" in text or wanted is None and ("//" in text or "/*" in text):
+            for i, m in enumerate((_TOKEN if wanted is None else _STRING).finditer(text)):
+                if not i % 4096:
+                    em.budget.check_time()
+                token = m.group(0)
+                if token[0] == "/":
+                    comments.append(m.span())
+                elif token[0] == '"' and "\\" in token and len(token) <= 4096 \
+                        and (wanted is None or wanted(text, m.start())):
+                    literal = _escaped_literal(token[1:-1], state)
+                    if literal is not None:
+                        escaped.append((m.start(), m.end(), literal))
+        starts = [s for s, _ in comments]
         spans = None
         found, judged, keyed = {}, {}, {}  # literal -> its first place; -> whether it may be stored; -> its key
-        for i, (start, end, value) in enumerate(jsscan.endpoint_literals(text)):
+        literals = heapq.merge(((s, e, v, False) for s, e, v in jsscan.endpoint_literals(text)),
+                               ((s, e, v, True) for s, e, v in escaped), key=lambda x: x[0])
+        for i, (start, end, value, decoded) in enumerate(literals):
             if not i % 256:
                 em.budget.check_time()
             if text[start] != '"' or (wanted is not None and not wanted(text, start)):
@@ -819,19 +862,26 @@ class _Android(_Lane):
             raw, value = value, keyed.get(value)
             if value is None:
                 value = keyed[raw] = _literal(raw)
-            if value not in found:
-                found[value] = (start, end)
+            k = bisect.bisect_right(starts, start) - 1
+            commented = k >= 0 and start < comments[k][1]
+            if value not in found or found[value][2] and not commented:
+                appended = wanted is None and _APPEND.match(text, end) is not None
+                found[value] = (start, end, commented, appended, decoded)
         if not found:
             return
-        hide = [span for start, end in found.values() for span in _token_spans(text, start, end)]
-        em.text(rel, jsscan.excerpt_copy(text, list(found.values()), hide=hide))
+        hide = []
+        for start, end, _, _, decoded in found.values():
+            # an escaped literal is shown as '*': what hides a query does not read it
+            hide += [(start + 1, end - 1)] if decoded else _token_spans(text, start, end)
+        em.text(rel, jsscan.excerpt_copy(text, [(f[0], f[1]) for f in found.values()], hide=hide))
         lines = _line_index(text)
-        lims = (BY_TOOL[self.LANE],) + ((safety.UTF8_NOTE,) if replaced else ())
-        for value, (start, _) in found.items():
+        base = [BY_TOOL[self.LANE]] + ([safety.UTF8_NOTE] if replaced else [])
+        for value, (start, _, commented, appended, _) in found.items():
             em.budget.check_time()
+            lims = base + ([COMMENTED] if commented else []) + ([APPENDED] if appended else [])
             em.emit("mobile.endpoint", value, f"The code holds the endpoint {value}.", path=rel, digest=digest,
                     line=_line_of(lines, start), col=start, data={"from": "source"}, limitations=lims,
-                    coverage="partial" if replaced else "complete")
+                    coverage="partial" if replaced or commented or appended else "complete")
 
     def manifest(self, target, em, rel, state, fill=None, partly=False):
         found = self.read(target, em, rel, state)
@@ -881,6 +931,9 @@ def _first_after(ordered, value):
     return low
 
 
+# attributes of a <data> element that narrow a link and are in no key
+_NARROWING = tuple("{http://schemas.android.com/apk/res/android}" + x
+                   for x in ("port", "pathSuffix", "pathAdvancedPattern", "mimeType"))
 # the elements engine.manifest_facts reads, by parent
 _CHILDREN = {"manifest": ("uses-sdk", "uses-permission", "application"),
              "application": ("activity", "activity-alias", "service", "receiver", "provider"),
@@ -946,6 +999,8 @@ def _node(element, em, left):
     name = _local(element.tag)
     attrs = {}
     for key, value in element.attrib.items():
+        if name == "data" and key in _NARROWING:
+            attrs["narrowed"] = True
         # only the Android namespace says anything about the app (tools: and the like do not); package has none
         if key.startswith(_ANDROID):
             key = key[len(_ANDROID):]
@@ -1018,10 +1073,16 @@ def _facts(em, root, rel, digest, by, lims, replaced, fill, partly):
     permissions = [c for c in children if c[0] == "uses-permission"]
     for i in range(0, len(permissions), 100):
         chunks.append(permissions[i:i + 100])
+    narrowed = []  # components whose links are wider in the keys than in the app, apart and after the others
     for app in (c for c in children if c[0] == "application"):
         components = []
         for comp in app[2]:
-            components.append((comp[0], comp[1], [_bounded_links(f, total, left) for f in comp[2]]))
+            narrow = any(c[1].get("narrowed") for f in comp[2] for c in f[2])
+            item = (comp[0], comp[1], [_bounded_links(f, total, left) for f in comp[2]])
+            if narrow:
+                narrowed.append([("application", app[1], [item])])
+            else:
+                components.append(item)
         for i in range(0, max(len(components), 1), 50):
             chunks.append([("application", app[1], components[i:i + 50])])
     lims, cut = list(lims), any(left.values())
@@ -1029,12 +1090,14 @@ def _facts(em, root, rel, digest, by, lims, replaced, fill, partly):
         lims.append("some values of the manifest were not read")
         em.note("some values of a manifest were not read: too long, holding a credential-like string, not the name or "
                 "link part they stand for, or too many link combinations", force=True)
-    out = _Marked(em, "partial" if replaced or cut else "complete", {"mobile.package": YML_PARTLY} if partly else {})
-    for chunk in chunks or [[]]:
+    extra = {"mobile.package": YML_PARTLY} if partly else {}
+    coverage = "partial" if replaced or cut else "complete"
+    for chunk, more in [(c, {}) for c in chunks or [[]]] + [(c, {"mobile.deeplink": NARROWED}) for c in narrowed]:
         em.budget.check_time()
         elements = []
         _flatten(("manifest", attrs, [("uses-sdk", sdk, [])] + chunk), 0, elements)
-        engine.manifest_facts(elements, out, path=rel, digest=digest, by=by, limitations=lims)
+        engine.manifest_facts(elements, _Marked(em, coverage, dict(extra, **more)), path=rel, digest=digest, by=by,
+                              limitations=lims)
 
 
 class _Jadx(_Android):
@@ -1047,7 +1110,12 @@ class _Jadx(_Android):
             return False
         top = _listing(path)
         resources = _listing(top.get("resources", ""))
-        return _folder(top.get("sources")) or _file(resources.get("AndroidManifest.xml")) or bool(_modules(path))
+        if _folder(top.get("sources")) or _file(resources.get("AndroidManifest.xml")):
+            return True
+        try:
+            return bool(_modules(path, safety.Budget()))  # one look into every folder: under the time limit
+        except safety.Stop:
+            return False
 
     def scan(self, target, em, state):
         top = _listing(target.path)
@@ -1103,6 +1171,39 @@ def _package(em, text):
         em.budget.check_time()
     found = _PACKAGE.match(text, pos)
     return found and found.group(1)
+
+
+def _unescape(raw):
+    """What a Java literal says, with its standard escapes decoded; None when one is not standard."""
+    bad = []
+
+    def one(m):
+        code, octal, char = m.groups()
+        if code or octal:
+            return chr(int(code, 16) if code else int(octal, 8))
+        if char not in _ESCAPED_AS:
+            bad.append(char)
+        return _ESCAPED_AS.get(char, "")
+
+    out = _ESCAPE.sub(one, raw)
+    return None if bad else safety.clean_text(out)
+
+
+def _escaped_literal(raw, state):
+    """The endpoint a literal written with an escape names, as jsscan.endpoint_literals gives one; None when it names
+    none. One that looks like a route and cannot be read is counted."""
+    decoded = _unescape(raw)
+    if not _ROUTE_START.match(decoded if decoded is not None else raw.replace("\\/", "/")):
+        return None
+    if decoded is not None and safety.scrub(decoded)[1]:
+        state["literals"] += 1
+        return None
+    quoted = f'"{decoded}"'
+    found = [] if decoded is None else list(jsscan.endpoint_literals(quoted))
+    if len(found) != 1 or found[0][:2] != (0, len(quoted)) or "\\" in decoded:
+        state["escaped"] += 1
+        return None
+    return found[0][2]
 
 
 def _const_string(text, start):
@@ -1177,7 +1278,7 @@ class _Apktool(_Android):
             elif rel == "res/values/strings.xml":
                 found = self.read(target, em, rel, state)
                 if found is not None:
-                    state["strings"] = sum(1 for _ in safety.finditer(_STRING_TAG, found[0]))
+                    state["strings"] = sum(1 for m in _STRING_TAG.finditer(found[0]) if m.group(0)[1] != "!")
             elif rel.endswith(".smali") and rel.startswith("smali") and rel.split("/", 1)[0] in smali:
                 self.smali(target, em, rel, state)
 

@@ -51,6 +51,7 @@ NO_LABEL = "a label of this step was not stored"
 REPLACED_LABEL = "part of a label of this step held a credential or a path and was replaced"
 NO_QUERY = "some query names were not recorded"
 NO_KEYS = "some keys were not recorded"
+BAD_STATUS = "some response statuses were not understood"
 ODD_TYPE = "a declared type was not one of string, number, boolean, null; it is stored as string"
 REPEATED = "the capture has more than one step with this number"
 _TYPES = ("string", "number", "boolean", "null")
@@ -185,6 +186,15 @@ def hide_paths(text):
 def secret_segment(segment):
     """True for a path segment that is itself a token (a webhook or bot URL is a credential): {id} in a key."""
     return _TOKEN_SEGMENT.fullmatch(segment) is not None
+
+
+def without_query(rest):
+    """What follows '://' of a URL, without its query and fragment, so that a long query does not lose the endpoint.
+    Kept whole when an '@' after them could mean that they stand inside the user part."""
+    cut = min((i for i in (rest.find("?"), rest.find("#")) if i >= 0), default=-1)
+    if cut < 0 or "/" not in rest[:cut] and "@" in rest[cut:]:
+        return rest
+    return rest[:cut]
 
 
 def _looks_encoded(text):
@@ -473,9 +483,6 @@ class _Flow:
         that cannot be read safely. The web lane's rules (6.5), through the shared helpers."""
         if not isinstance(url, str):
             return None
-        if len(url) > URL_MAX:
-            self.counts["urls"] += 1
-            return ""
         text = safety.clean_text(url)
         if safety.scrub(text)[1]:  # on the whole URL, before it is split
             self.counts["secrets"] += 1
@@ -483,6 +490,10 @@ class _Flow:
         scheme, sep, rest = text.partition("://")
         if not sep or scheme.lower() not in _SCHEMES:
             return None
+        rest = without_query(rest)
+        if len(rest) > URL_MAX:
+            self.counts["urls"] += 1
+            return ""
         quoted = f'"{_SCHEMES[scheme.lower()]}://{rest}"'
         found = list(jsscan.endpoint_literals(quoted))
         host = ""
@@ -658,19 +669,21 @@ class _Requests:
         self.endpoints, self.shapes = {}, {}
         self.left = 0  # entries of the file that are not in these
 
-    def add(self, method, target, status):
+    def add(self, method, target, status, given=True):
         host, path, query = target
         key = f"{keys.route_key(method, '/').split(' ', 1)[0]} {host}{path}"
         e = self.endpoints.setdefault(key, {"statuses": set(), "request": set(), "response": set(), "count": 0,
                                             "query": set(), "limitations": {}})
         e["count"] += 1
-        if type(status) is int and 0 <= status <= 999:
-            e["statuses"].add(status)
+        if _status(status) is not None:
+            e["statuses"].add(_status(status))
+        elif given:
+            e["limitations"][BAD_STATUS] = None
         e["query"].update(query)
         return key
 
     def shaped(self, key, side, shape, limitations, status):
-        ok = type(status) is int and 200 <= status < 300
+        ok = 200 <= (_status(status) or 0) < 300
         old = self.shapes.get((key, side))
         if old is None or (ok and not old[2]):  # the first successful body, else the first
             self.shapes[(key, side)] = (shape, limitations, ok)
@@ -693,7 +706,14 @@ class _Requests:
 
 
 def _method(value):
-    return isinstance(value, str) and 0 < len(value) <= 20 and value.isascii() and value.isalpha()
+    return isinstance(value, str) and value.isascii() and value.upper() in keys.METHODS
+
+
+def _status(value):
+    """A response status: a number from 0 to 999, or a text of three digits; else None."""
+    if isinstance(value, str) and len(value) == 3 and value.isascii() and value.isdigit():
+        return int(value)
+    return value if type(value) is int and 0 <= value <= 999 else None
 
 
 def _secrets(em, text, pieces, digest, where):
@@ -851,7 +871,7 @@ def _step_requests(em, flow, items, requests):
             lims[NOT_REQUEST] = None
             continue
         status = item.get("status")
-        key = requests.add(item["method"], target, status)
+        key = requests.add(item["method"], target, status, given="status" in item)
         if flow.unnamed > unnamed:
             requests.endpoints[key]["limitations"][NO_QUERY] = None
         for side, value in (("request", item.get("requestShape")), ("response", item.get("responseShape"))):
@@ -984,7 +1004,11 @@ def _har_entry(em, flow, i, entry, requests, pieces):
         mime = _mime(container.get("mimeType"))
         if mime is None:
             continue
-        requests.endpoints[key][side].add(mime)
+        # searched as written: a key's shape may need its capitals
+        if flow.holds_typed(mime) or safety.scrub(container["mimeType"].split(";", 1)[0])[1]:
+            flow.counts["typed"] += 1
+        else:
+            requests.endpoints[key][side].add(mime)
         if mime != "application/json" and not mime.endswith("+json"):
             continue
         shape, lims = _body(flow, container, encoded, pieces)

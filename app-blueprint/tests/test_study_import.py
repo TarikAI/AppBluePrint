@@ -1195,6 +1195,19 @@ class LastGuardTest(Project):
         self.assertEqual(set(map(tuple, types.values())), {()})
 
 
+WATCHED = []  # (inside, what was touched) while a spy is on: an audit hook cannot be taken off again
+
+
+def _audit(event, args):
+    if WATCHED and event in ("open", "os.listdir", "os.scandir") and args and isinstance(args[0], (str, bytes, Path)):
+        inside, looked = WATCHED[-1]
+        if str(os.fsdecode(args[0])).startswith(inside):
+            looked.append((event, str(args[0])))
+
+
+sys.addaudithook(_audit)
+
+
 class AuthorizationFirstTest(Project):
     """The authorization is checked before a file of the target is looked at, opened or read."""
 
@@ -1211,9 +1224,16 @@ class AuthorizationFirstTest(Project):
                 return real(target, *a, **kw)
             return call
 
-        with mock.patch("builtins.open", spy(open)), mock.patch("io.open", spy(io.open)), \
-                mock.patch("os.open", spy(os.open)), mock.patch("os.scandir", spy(os.scandir)), \
-                mock.patch("os.stat", spy(os.stat)), mock.patch("os.lstat", spy(os.lstat)):
+        patches = [mock.patch("builtins.open", spy(open)), mock.patch("io.open", spy(io.open))]
+        patches += [mock.patch(f"os.{name}", spy(getattr(os, name)))
+                    for name in ("open", "scandir", "listdir", "stat", "lstat")]
+        patches += [mock.patch(f"os.path.{name}", spy(getattr(os.path, name)))  # Windows: not through os.stat
+                    for name in ("exists", "lexists", "isfile", "isdir", "islink", "getsize", "realpath")]
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            WATCHED.append((inside, looked))
+            stack.callback(WATCHED.pop)
             with self.assertRaises(BlueprintError) as ctx:
                 module.command("x", args, self.root)
         return ctx.exception, looked
@@ -1235,6 +1255,20 @@ class AuthorizationFirstTest(Project):
                 self.assertEqual((error.error, error.code, looked), ("not-authorized", 3, []))
                 answers.add((error.message, error.next))
         self.assertEqual(len(answers), 1)
+
+    def test_the_spy_sees_each_way_of_looking(self):
+        path = str(self.put("seen.json", "{}"))
+        looks = [lambda p, n=name: getattr(os.path, n)(p) for name in
+                 ("exists", "lexists", "isfile", "isdir", "islink", "getsize", "realpath")]
+        looks += [lambda p: os.stat(p), lambda p: os.listdir(os.path.dirname(p)), lambda p: Path(p).read_bytes(),
+                  lambda p: Path(p).is_file(), lambda p: __import__("_io").open(p).close()]
+        for i, look in enumerate(looks):
+            def command(sub, args, root, look=look):
+                look(path)
+                raise BlueprintError("usage", "x")
+
+            error, looked = self.run_command(mock.Mock(command=command), path)
+            self.assertTrue(looked, i)
 
     def test_a_statement_that_is_too_short_is_refused_before_the_file(self):
         for module in (capture, importers):
@@ -1641,7 +1675,7 @@ class CredentialTest(Project):
     def test_the_two_modules_share_their_text_rules(self):
         import inspect
         for name in ("credential_name", "hide_assigned", "hide_paths", "_looks_encoded", "_int", "_float", "_Long",
-                     "secret_segment"):
+                     "secret_segment", "without_query"):
             self.assertEqual(inspect.getsource(getattr(capture, name)), inspect.getsource(getattr(importers, name)),
                              name)
         for name in ("_USERPASS", "_ASSIGNED", "_CAMEL", "_FOREIGN", "_PATH_END", "_TOKEN_SEGMENT"):
@@ -1937,6 +1971,164 @@ class BundleLimitTest(Project):
         self.assertEqual((study["coverage"]["stoppedBy"], records), ("time-limit", []))
 
 
+class ShouldFixTest(Project):
+    """The should-fix findings of PR #33."""
+
+    def test_a_long_query_does_not_lose_the_endpoint(self):
+        url = "https://h.test/collect?d=" + "x" * 20000 + "&e=1"
+        _, records = self.cap([step(1, "navigate", url=url, requests=[request(url)])])
+        got = by_kind(records)
+        self.assertEqual(got["web.endpoint"]["GET h.test/collect"]["data"]["queryParams"], ["d", "e"])
+        self.assertIn("1 navigate h.test/collect", got["flow.step"])
+        _, records = self.rea([rec(1, url)])
+        self.assertEqual(records[0]["data"]["result"], "https://h.test/collect")
+        _, records = self.cap([step(1, requests=[request("https://h.test?mail=a@b")])])
+        self.assertNotIn("mail", self.stored().split("web.endpoint")[-1] if "a@b" in self.stored() else "")
+        self.assertNotIn("a@b", self.stored())
+
+    def jadx_endpoints(self, code):
+        study, records = self.tree("jadx", {"sources/A.java": code})
+        return study, by_kind(records).get("mobile.endpoint", {})
+
+    def test_an_endpoint_in_a_comment_says_so(self):
+        _, got = self.jadx_endpoints('// "https://dead.test/api"\n/* "/api/old" */\nb = "/api/live"; // "/api/live"\n'
+                                     'c = "// not a comment"; d = "/api/after";\ne = \'"\'; f = "/api/quote";\n'
+                                     '/* "/api/later" */ g = "/api/later";\n'
+                                     'h = """\n/* """; i = "/api/raw";\n')
+        said = {k: (r["limitations"] == [importers.BY_TOOL["jadx"], importers.COMMENTED], r["coverage"])
+                for k, r in got.items()}
+        comment, code = (True, "partial"), (False, "complete")
+        self.assertEqual(said, {"https://dead.test/api": comment, "/api/old": comment, "/api/live": code,
+                                "/api/after": code, "/api/quote": code, "/api/later": code, "/api/raw": code})
+        self.assertEqual(got["/api/later"]["source"]["line"], 6)
+
+    def test_a_literal_the_code_appends_to_says_so(self):
+        _, got = self.jadx_endpoints('a = "https://part.test/" + id;\nb = "/api/whole";\n')
+        self.assertIn(importers.APPENDED, got["https://part.test/"]["limitations"])
+        self.assertEqual(got["https://part.test/"]["coverage"], "partial")
+        self.assertEqual(got["/api/whole"]["coverage"], "complete")
+
+    def test_java_escapes_are_decoded_or_counted(self):
+        study, got = self.jadx_endpoints('a = "https:\\/\\/h.test\\/a?k=' + QUERY + '";\n'
+                                         'b = "\\u002fapi\\u002fb"; c = "/api/c\\\\d"; d = "/api/d\\q";\n'
+                                         'e = "not\\n a route"; f = "/api/f\\u0020g";\n')
+        self.assertEqual(sorted(got), ["/api/b", "https://h.test/a"])
+        self.assertIn("3 literals with an escape were not read as endpoints", study["coverage"]["notes"])
+        self.assertEqual(found_in(self.stored()), [])
+        study, got = self.jadx_endpoints('a = "\\u002fapi/' + "".join("\\u%04x" % ord(c) for c in HIDDEN["aws-key"]) + '";')
+        self.assertEqual(got, {})
+        self.assertNotIn(HIDDEN["aws-key"], self.stored())
+        _, records = self.tree("apktool", {"apktool.yml": "x",
+                                           "smali/a.smali": 'const-string v0, "https:\\/\\/h.test/s"\n'})
+        self.assertEqual(list(by_kind(records)["mobile.endpoint"]), ["https://h.test/s"])
+
+    def test_a_filter_narrowed_in_a_way_the_key_does_not_show_is_partial(self):
+        for extra in ('android:port="8443"', 'android:pathSuffix="x"', 'android:pathAdvancedPattern="x"',
+                      'android:mimeType="a/b"'):
+            body = ('<application><activity android:name=".A">%s</activity><activity android:name=".B">%s</activity>'
+                    '</application>' % (intent('<data android:scheme="https" android:host="h.test" %s/>' % extra),
+                                        intent('<data android:scheme="https" android:host="open.test"/>')))
+            _, records = self.tree("jadx", {"resources/AndroidManifest.xml": manifest(body)})
+            got = by_kind(records)
+            narrow = got["mobile.deeplink"]["https://h.test"]
+            self.assertEqual((narrow["coverage"], narrow["limitations"][-1]), ("partial", importers.NARROWED), extra)
+            self.assertEqual(got["mobile.deeplink"]["https://open.test"]["coverage"], "complete")
+            self.assertEqual(sorted(got["mobile.screen"]), ["com.x.A", "com.x.B"])
+
+    def test_methods_and_mime_types(self):
+        def entry(n, method="GET", mime="text/html"):
+            return {"request": {"method": method, "url": f"https://a.test/m{n}x"},
+                    "response": {"status": 200, "content": {"mimeType": mime}}}
+        har = {"log": {"entries": [entry(1, PASSWORD[:7]), entry(2, "FETCH"), entry(3, "patch"),
+                                   entry(4, mime="x/Hunter22secret"), entry(5, mime="x/" + HIDDEN["aws-key"])]}}
+        study, records = self.cap([step(1, "type", value="Hunter22secret", requests=[
+            request("https://a.test/step", "PROPFIND")])], har=har)
+        ends = by_kind(records)["web.endpoint"]
+        self.assertEqual(sorted(ends), ["GET a.test/m4x", "GET a.test/m5x", "PATCH a.test/m3x"])
+        self.assertEqual([ends[k]["data"]["responseTypes"] for k in ("GET a.test/m4x", "GET a.test/m5x")], [[], []])
+        self.assertNotIn("Hunter22secret".lower(), self.stored().lower())
+        self.assertEqual(found_in(self.stored()), [])
+        self.assertEqual(study["coverage"]["skipped"], {"malformed": 2})
+
+    def test_a_status(self):
+        def entry(n, **response):
+            return {"request": {"method": "GET", "url": f"https://a.test/s{n}x"}, "response": response}
+        har = {"log": {"entries": [entry(1, status="201"), entry(2, status="20"), entry(3, status="OK"), entry(4),
+                                   entry(5, status=True), entry(6, status=200)]}}
+        _, records = self.cap([step(1, requests=[{"method": "GET", "url": "https://a.test/none"},
+                                                 request("https://a.test/bad", status=2000),
+                                                 request("https://a.test/text", status="204")])], har=har)
+        got = {k.split("/")[1]: (r["data"]["statuses"], capture.BAD_STATUS in r["limitations"])
+               for k, r in by_kind(records)["web.endpoint"].items()}
+        self.assertEqual(got, {"s1x": ([201], False), "s2x": ([], True), "s3x": ([], True), "s4x": ([], True),
+                               "s5x": ([], True), "s6x": ([200], False), "none": ([], False), "bad": ([], True),
+                               "text": ([204], False)})
+
+    def test_detection_works_within_a_budget(self):
+        root = FT.make_jadx_dir(self.tmp / "in" / "g", "gradle")[0]
+        self.assertTrue(importers.LANES["jadx"].detect(root))
+        with mock.patch.dict(safety.LIMITS, {"timeLimit": -1}):
+            self.assertFalse(importers.LANES["jadx"].detect(root))
+
+    def test_a_string_in_a_comment_of_strings_xml_is_not_counted(self):
+        study, _ = self.tree("apktool", {"apktool.yml": "x", "res/values/strings.xml":
+                                         '<resources><!-- <string name="a">x</string> -->\n<string name="b">y</string>'
+                                         "<!-- never closed <string a></resources>"})
+        self.assertIn("res/values/strings.xml holds 1 strings (counted only; no text stored)",
+                      study["coverage"]["notes"])
+
+    def test_paths_of_the_producing_computer(self):
+        paths = ["/usr/home/jane/x", "/export/home/jane/x", "Users\\Jane\\proj", "file:///D%3A/Users/Jane/x",
+                 "C:\\Users\\Jane Doe\\x", "C%3A%5CUsers%5CJane"]
+        for i, path in enumerate(paths):
+            _, records = self.cap([step(1, "click", target="open " + path, screen=path)])
+            flow = by_kind(records)["flow.step"]["1 click open <path>"]
+            self.assertEqual((flow["data"]["screen"], flow["coverage"]), ("<path>", "partial"), path)
+            self.rea([rec(1, limitations=["from " + path])], [{"unknown_id": "u", "question": "at " + path}])
+        for name in ("jane", "Jane"):
+            self.assertNotIn(name, self.stored())
+
+    def test_the_limits_of_names_and_values(self):
+        for n, kept in ((512, True), (513, False)):
+            _, records = self.tree("jadx", {"resources/AndroidManifest.xml": manifest(
+                '<uses-permission android:name="%s"/>' % ("p" * n))})
+            self.assertEqual("mobile.permission" in by_kind(records), kept, n)
+        for n, kept in ((255, True), (256, False)):
+            _, records = self.rea([rec(1, subject={"name": "n" * n})])
+            self.assertEqual(len(records), int(kept), n)
+        for n, key in ((100, "k-" * 50), (101, "{id}")):
+            name = ("k-" * 51)[:n]
+            _, records = self.cap([step(1, requests=[request("https://a.test/", requestShape={name: 1})])])
+            self.assertEqual(list(by_kind(records)["web.payload-shape"]["GET a.test/ request"]["data"]["shape"]),
+                             [key], n)
+
+    def test_a_literal_the_mask_would_change_is_not_recorded(self):
+        study, got = self.jadx_endpoints('a = "/api/password,`x`";\n')
+        self.assertEqual(got, {})
+        self.assertIn("1 literals or names held a credential-like string and were not recorded",
+                      study["coverage"]["notes"])
+
+    def test_a_link_repeated_after_the_cap_is_not_one_more(self):
+        records = [rec(i) for i in range(1, 101)]
+        records.append(rec(500, links=[f"ev-{i}" for i in range(1, 101)] + ["ev-1", "ev-100"]))
+        study, got = self.rea(records)
+        last = [r for r in got if r["key"] == "list_strings:500"][0]
+        self.assertEqual((len(last["links"]), last["limitations"]), (100, [NOTE]))
+        self.assertEqual(study["coverage"]["notes"], [])
+
+    def test_a_har_entry_with_a_bad_method(self):
+        har = {"log": {"entries": [{"request": {"method": 5, "url": "https://a.test/x"}, "response": {"status": 200}}]}}
+        study, records = self.cap([step(1, "wait")], har=har)
+        self.assertNotIn("web.endpoint", by_kind(records))
+        self.assertEqual(study["coverage"]["skipped"], {"malformed": 1})
+
+    def test_one_damaged_smali_file_keeps_the_counts_partial(self):
+        _, records = self.tree("apktool", {"apktool.yml": "x", "smali/a.smali": b".class Lio/sentry/A;\n#\xff\n",
+                                           "smali/b.smali": ".class Lio/sentry/B;\n"})
+        sdk = by_kind(records)["mobile.sdk"]["io/sentry"]
+        self.assertEqual((sdk["coverage"], sdk["data"]["classes"]), ("partial", 2))
+
+
 class CommandOutputTest(Project):
     def test_a_stopped_study_says_so_and_both_commands_return_0(self):
         study = {"id": "S-x", "coverage": {"skipped": {}, "truncated": True, "stoppedBy": "time-limit"},
@@ -2055,7 +2247,7 @@ class SweepTest(Project):
     def test_the_documents_hold_every_key_the_modules_read(self):
         named = self.names(CAPTURE_FULL) | self.names(HAR_FULL) | self.names(REA_FULL)
         # read from the engine's own study record, not from a foreign file
-        mine = {"skipped", "truncated", "stoppedBy", "own", "name", "id", "evidence", "secrets", "folder", "repeats"}
+        mine = {"skipped", "truncated", "stoppedBy", "own", "name", "id", "evidence", "secrets", "folder", "repeats", "escaped", "narrowed"}
         # the modules' own tables: counts, state, folder names, limits
         mine |= {"urls", "java", "kotlin", "literals", "repeat", "shapes", "query", "packages", "resources", "key",
                  "textBytes", "captureBytes", "reaBundleBytes",
@@ -2121,7 +2313,12 @@ REGEX_CASES = {  # pattern -> (prefix, filler, terminator)
     importers._PACKAGE.pattern: [("package ", "a.", "!"), ("package", " ", "!"), ("package a", ".a", ".")],
     importers._CLASS.pattern: [(".class ", "a ", "!"), (".class L", "a", "!"), (".class", " ", "L;")],
     importers._CONST.pattern: [("const-string ", " ", "v"), ("const-string v", "1", "!")],
-    importers._STRING_TAG.pattern: [("<string", "<string", " ")],
+    importers._STRING_TAG.pattern: [("<string", "<string", " "), ("<!--", "-", "!"), ("<!--", "-a", "!")],
+    importers._TOKEN.pattern: [("/*", "*", "!"), ('"', "\\\\", "\n"), ('"""', '""a', "!"), ("/", "/", "\n"), ("'", "\\a", "!")],
+    importers._STRING.pattern: [('"', "\\\\", "\n"), ('"', "a", "!")],
+    importers._ESCAPE.pattern: [("\\u", "u", "!"), ("\\", "\\", "!")],
+    importers._ROUTE_START.pattern: [("http", "s", "!")],
+    importers._APPEND.pattern: [(" ", " ", "!")],
     importers._YML.pattern: [("minSdkVersion:", "a", "\n"), ("versionName", "n", ":")],
     importers._HEAD.pattern: [("/*", "*", "!"), ("/*", "a*", "!"), ("/", "/", "\n"), ("@", "@", "!"), (" ", " ", "!"), ("/**", "/", "!")],
 }
