@@ -1607,7 +1607,7 @@ REGEX_CASES = {
 HAND_CASES = ['contextBridge.exposeInMainWorld("a",{', 'contextBridge.exposeInMainWorld("a",{b:1})',
               'contextBridge.exposeInMainWorld("a",{b:/[', 'contextBridge.exposeInMainWorld("a"/*', "=/[", "webPreferences:{",
               'webPreferences:{preload:/["', 'ipcMain.on("a" /*', "registerSchemesAsPrivileged([", "`${`${", "sandbox:false/*",
-              "if(a)/", "a++/[", "{,sandbox:false,/**/", "(", "`${", "/*", "'\n",
+              "if(a)/", "a++/[", "{webPreferences:{preload:" + "(" * 1000 + "'x'" + ")" * 1000 + "}},", "{,sandbox:false,/**/", "(", "`${", "/*", "'\n",
               "<script", "<script>", '<script src="a.js">']
 
 

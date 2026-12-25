@@ -410,6 +410,7 @@ class _File:
         self.html = path.lower().endswith(PAGES)
         self.code = None         # the _Code of its JavaScript
         self.work = 0            # characters of object literals that may still be read
+        self.steps = 0           # characters of the values of preload that may still be looked at
         self._spans = self._ends = None
 
     # ---- what may be stored
@@ -654,6 +655,7 @@ class _File:
         """(stored path, is it in the app, offset, spans) of every preload script named in a webPreferences object."""
         text, end = self.code.text, 0
         self.work = 4 * len(text) + 4096
+        self.steps = 4 * len(text) + 4096
         for g, m in self.matches(_PREFERENCES, text):
             start = g + len(m.group(0))
             if start < end or not self.is_key(g, len("webPreferences")):
@@ -670,7 +672,6 @@ class _File:
     def preload(self, ks, ke, vs, ve):
         """(stored path, is it in the app, offset, spans) of each file the value of preload at [vs, ve) names."""
         for s, e in self.branches(vs, ve):
-            self.em.budget.check_time()
             found = self.names(s, e)
             if isinstance(found, str):
                 self.leave(found)
@@ -691,10 +692,12 @@ class _File:
             return
         while todo:
             steps += 1
-            if steps > _BRANCHES:
+            if steps > _BRANCHES or self.steps < 0:
                 self.leave("built", len(todo))
                 return
             s, e = todo.pop()
+            self.em.budget.check_time()
+            self.steps -= e - s
             s, e = self.code.blank(s, e), self.code.back(e) + 1
             marks, groups = self.split(s, e)
             choice = next((k for k, (_, c) in enumerate(marks) if c == "?"), None)
