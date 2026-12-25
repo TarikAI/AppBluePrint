@@ -106,6 +106,7 @@ SECRET_REGEXES = {
     "slack": r"xox[abprs]-[0-9A-Za-z-]{10,}",
     "github-token": r"gh[pousr]_[0-9A-Za-z]{30,}",
     "bearer": r"(?i)bearer\s+[\w.\-]{16,}",
+    "url-password": r"""://[^\s/?#"'`<>:]{0,256}:[^\s/?#"'`<>]{1,1024}@""",
 }
 
 # ----------------------------------------------------------------------------- small helpers
