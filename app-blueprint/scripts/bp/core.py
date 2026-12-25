@@ -409,9 +409,74 @@ class BlueprintError(SystemExit):
         return self.message
 
 
+def _windows_program(name):
+    """<name>.exe in the Windows system folder, as the system itself names that folder (not PATH, not %SystemRoot%)."""
+    import ctypes
+    buf = ctypes.create_unicode_buffer(32768)
+    n = ctypes.windll.kernel32.GetSystemDirectoryW(buf, len(buf))
+    path = os.path.join(buf.value, name + ".exe") if 0 < n < len(buf) else ""
+    return path if os.path.isabs(path) and os.path.isfile(path) else None
+
+
+def program(name, *untrusted):
+    """The absolute path of a program the tool may start, or None. Every program start of the tool goes through here
+    or sys.executable: Windows looks for a bare name in the caller's current folder before PATH, and so does
+    shutil.which, so a project could bring its own git.exe.
+
+    taskkill is the one in the Windows system folder. Anything else is looked up on PATH, <name>.exe only on Windows
+    (what a bare name starts there). Skipped: entries that are not a full path ("", ".", "bin", "C:bin"), the current
+    folder, and a program found in or below a folder in `untrusted` (the project root), links followed. A folder in
+    `untrusted` that is a whole drive or / skips only itself: every program is below it."""
+    windows = os.name == "nt"
+    if windows and name == "taskkill":
+        return _windows_program(name)
+
+    def real(path):
+        return os.path.normcase(os.path.realpath(path))
+
+    same, below = set(), []
+    for folder in untrusted:
+        folder = real(folder)
+        same.add(folder)
+        if os.path.dirname(folder) != folder:
+            below.append(folder + os.sep)
+    try:
+        same.add(real(os.getcwd()))
+    except OSError:  # the current folder was deleted
+        pass
+    for entry in os.environ.get("PATH", "" if windows else os.defpath).split(os.pathsep):
+        if not os.path.isabs(entry) or (windows and not os.path.splitdrive(entry)[0]):
+            continue
+        path = os.path.join(entry, name + ".exe" if windows else name)
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            continue
+        places = (real(entry), os.path.dirname(real(path)))
+        if not any(p in same or (p + os.sep).startswith(tuple(below)) for p in places):
+            return path
+    return None
+
+
+# What keeps a repository from choosing a program that git starts while the tool only reads. core.fsmonitor names one
+# that runs when the index is read; the empty value turns it off in every git (up to 2.35.1 "false" is a program name).
+# A repository that says it is a partial clone makes git fetch a missing object, through a command of its choice:
+# GIT_NO_LAZY_FETCH stops the fetch, and for a git that does not know it GIT_ALLOW_PROTOCOL allows no transport.
+GIT_OPTIONS = ("-c", "core.fsmonitor=")
+GIT_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none"}
+
+
+def run_git(root, *args, timeout):
+    """git <args> in root, output captured as bytes: the only way the tool starts git. FileNotFoundError (an OSError,
+    as before) when there is no git to trust."""
+    git = program("git", root)
+    if git is None:
+        raise FileNotFoundError(errno.ENOENT, "no git on PATH outside the project and the current folder")
+    return subprocess.run([git, *GIT_OPTIONS, *args], cwd=root, env={**os.environ, **GIT_ENV}, capture_output=True,
+                          timeout=timeout)
+
+
 def _git(root, *args):
     try:
-        out = subprocess.run(["git", *args], cwd=root, capture_output=True, timeout=10)
+        out = run_git(root, *args, timeout=10)
         return out.stdout.decode("utf-8", "replace").strip() if out.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -449,8 +514,7 @@ def git_ls_files(root):
     """Files git sees in root (tracked, plus untracked ones not ignored), forward slashes; None when git cannot say
     (no git, not a repository, an error)."""
     try:
-        out = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], cwd=root,
-                             capture_output=True, timeout=60)
+        out = run_git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z", timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None
     if out.returncode != 0:
@@ -460,7 +524,7 @@ def git_ls_files(root):
 
 def git_head(root):
     try:
-        out = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=root, capture_output=True, timeout=20)
+        out = run_git(root, "rev-parse", "--short", "HEAD", timeout=20)
         return out.stdout.decode().strip() or None if out.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
