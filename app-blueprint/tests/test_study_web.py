@@ -740,6 +740,22 @@ class GuardTest(Project):
         pem = 'token="' + PEM + '"'
         self.assertMasked(pem, PEM_LINES[0], PEM_LINES[1])
 
+    def assertOnlyUrlPassword(self, got, *hidden):
+        """No record but, at most, the one that counts the passwords in URLs; it shows none of them."""
+        got = dict(got)
+        secrets = got.pop("secret.embedded", {})
+        self.assertLessEqual(set(secrets), {"url-password@."})
+        for record in secrets.values():
+            self.assertEqual((record["kind"], list(record["data"]), type(record["data"]["count"]), record["limitations"],
+                              record["source"]["path"], record["source"]["excerpt"]),
+                             ("secret.embedded", ["count"], int, [], ".", None))
+            self.assertEqual(record["claim"], "A credential-like string (url-password) is embedded in ..")
+            shown = json.dumps(record, ensure_ascii=False)
+            for part in re.findall(r"\w{3,}", " ".join(hidden)):  # every piece; one of digits only may be in a hash
+                if not part.isdigit():
+                    self.assertNotIn(part, shown)
+        self.assertEqual(got, {})
+
     def test_user_parts(self):
         self.assertMasked("x://q" "@" "h.test", "q" "@")
         self.assertMasked("x://us:p" "@" "ssTAIL" "@" "h.test/a", "ssTAIL")
@@ -752,7 +768,7 @@ class GuardTest(Project):
                 self.assertMasked(url, url[8:url.rindex("@")])
                 self.assertEqual(list(jsscan.endpoint_literals(f'a="{url}"')), [])
                 got = self.js(f'a="{url}";fetch("{url}");')
-                self.assertEqual(got, {})
+                self.assertOnlyUrlPassword(got, url[8:url.rindex("@")])
         self.assertEqual([v for _, _, v in jsscan.endpoint_literals(
             'a="https://u:p' '@' 'ssw' '@' 'h.test/x";b="https://api.x.test/u/jane' '@' 'x.com";'
             'c="http://' '@' '/x";d="https://h.test/a;k=1#f"')],
@@ -762,7 +778,7 @@ class GuardTest(Project):
                                FT.har_entry("GET", "https://ad:12#TAIL" "@" "h.test/"),
                                FT.har_entry("GET", "https://ad:S3#TAIL" "@" "h.test/"),
                                FT.har_entry("GET", "https://ad:S3cr"), FT.har_entry("GET", "data:x,y")])
-        self.assertEqual(got, {})
+        self.assertOnlyUrlPassword(got, "TAIL", "S3cr")
         self.assertIn("4 URLs could not be read safely and were left out", study["coverage"]["notes"])
         self.assertIn("1 HAR entries without an http or websocket URL were not recorded", study["coverage"]["notes"])
 
