@@ -222,11 +222,16 @@ class SynthTest(Base):
                 rec = evidence.make_record("S-app", kind, key, "A fact.", "observed",
                                            {"artifact": ".", "path": None, "digest": None}, {"via": "bin"},
                                            by="tool:source@1")
+                self.assertEqual((synth.area_of(trigger, key), synth.when_of(trigger, key)), (area, when))
                 (b,), left = synth.candidates(self.root, "S-app", [rec])
                 digest = core.sha256_bytes(f"S-app|{trigger}|{key}".encode())[len("sha256:"):]
+                title, name = key, key
+                if kind == "mobile.screen":  # a screen kind is no identifier
+                    name, area = rec["id"], "general"
+                    title, when = f"The screen of {name}", f"The user reaches the screen of {name}"
                 self.assertEqual((b, left), ({
-                    "id": "B-" + digest[:12], "area": area, "title": key, "when": when, "then": "",
-                    "trigger": {"kind": trigger, "key": key}, "basis": "inferred", "uncertainty": "high",
+                    "id": "B-" + digest[:12], "area": area, "title": title, "when": when, "then": "",
+                    "trigger": {"kind": trigger, "key": name}, "basis": "inferred", "uncertainty": "high",
                     "uncertaintyNote": "Written by synth from the trigger only; the agent must state the result.",
                     "evidence": [rec["id"]], "status": "candidate"}, 0))
 
@@ -250,10 +255,11 @@ class SynthTest(Base):
         self.assertEqual(self.check()["errors"], [])
         self.assertEqual(self.run_cmd("synth")[1], {"added": 0, "kept": 2, "leftOut": 0})  # the same id each time
 
-    def test_a_screen_with_a_class_name_keeps_it(self):
+    def test_one_identifier_among_the_records_of_a_trigger_names_it(self):
         for kinds in (("mobile.screen", "flow.screen"), ("flow.screen", "mobile.screen")):
             recs = [{"id": f"ev-{n}", "kind": k, "key": "SnagList"} for n, k in enumerate(kinds)]
-            (b,), _ = synth.candidates(self.root, "S-app", recs)
+            with mock.patch.object(synth, "IDENTIFIERS", {"mobile.screen"}):
+                (b,), _ = synth.candidates(self.root, "S-app", recs)
             self.assertEqual((b["title"], b["evidence"]), ("SnagList", ["ev-0", "ev-1"]))
 
     def test_which_record_is_a_step_that_shows_the_screen(self):
@@ -761,7 +767,7 @@ class CopiedTextTest(Base):
 
     def test_text_of_the_screen_is_no_identifier(self):
         """M4: a key counts as a name in code only for the kinds that hold one."""
-        for kind in ("flow.screen", "flow.step", "web.i18n-key", "data.plist-key", "new.kind"):
+        for kind in ("flow.screen", "flow.step", "mobile.screen", "web.i18n-key", "data.plist-key", "new.kind"):
             self.ev = self.make([fact(kind, COPY)], replace=True)[kind, COPY]
             self.write(self.beh(title=COPY, trigger={"kind": "screen", "key": COPY}))
             message = self.check()["errors"][0]["message"]
@@ -774,6 +780,12 @@ class CopiedTextTest(Base):
         name = "GET /b c d e/" + "f" * 40
         self.ev = self.make([fact("source.route", name)], replace=True)["source.route", name]
         self.assertEqual(self.codes(self.beh(then=name)), [])
+
+    def test_every_kind_of_the_mobile_lane_is_decided(self):
+        """Ids, hosts, links and names of settings are identifiers; a screen and the key of a translated text are not."""
+        from bp.study import mobile
+        self.assertEqual({k for k in mobile.KINDS if k not in synth.IDENTIFIERS},
+                         {"mobile.screen", "web.i18n-key"})
 
     def test_text_in_the_data_of_a_record(self):
         for data in ({"text": COPY}, {"a": [{"b": [COPY]}]}, {"text": COPY[4:44]}):

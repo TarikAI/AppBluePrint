@@ -53,14 +53,15 @@ WINDOW = 40        # characters in a row that make a copy (6.12)
 KEY_MAX = 200      # evidence.make_record cuts keys to this; a longer one was not written by the tool
 MAX_NAMED = 5      # ids a message names before "and N more"
 # kinds whose key is an identifier (a path, a name in code): never text of the screen. A kind that is not here has none:
-# flow.screen and flow.step (what the screen shows), web.i18n-key and data.plist-key (often the sentence itself), notes
+# flow.screen and flow.step (what the screen shows), mobile.screen (a screen, though named by its class or file),
+# web.i18n-key and data.plist-key (often the sentence itself), notes
 IDENTIFIERS = frozenset((
     "source.route", "source.entry", "source.env", "source.table", "source.test", "source.framework", "source.language",
     "web.route", "web.endpoint", "web.api-call", "web.payload-shape", "web.auth-step", "web.host", "web.page",
     "web.source-module", "web.framework", "web.flag",
     "desktop.package", "desktop.process", "desktop.ipc", "desktop.exposed-api", "desktop.setting", "desktop.protocol",
     "desktop.updater",
-    "mobile.package", "mobile.permission", "mobile.screen", "mobile.service", "mobile.deeplink", "mobile.endpoint",
+    "mobile.package", "mobile.permission", "mobile.service", "mobile.deeplink", "mobile.endpoint",
     "mobile.sdk", "mobile.framework", "mobile.setting",
     "data.table", "data.index", "data.trigger", "data.view", "data.endpoint", "data.rpc", "data.schema-type",
     "data.security", "trace.file", "secret.embedded"))
@@ -450,9 +451,8 @@ class _Keys:
                 open_.pop()
             open_.append(v)
             self.inner.append([len(k) for k in open_])
-        self.heads = {}  # the first four characters of a key (fewer when it is shorter), by their number
-        for v in self.sorted:
-            self.heads.setdefault(len(v[:4]), set()).add(v[:4])
+        self.four = {v[:4] for v in self.sorted if len(v) >= 4}  # how the keys begin, to pass most places by
+        self.short = {v[0] for v in self.sorted if len(v) < 4}
 
     def _size(self, piece):
         """The length of the longest key that piece begins with, or 0."""
@@ -467,11 +467,11 @@ class _Keys:
         if not self.sorted:
             return text
         out, done = [], 0
-        heads = sorted(self.heads.items())
+        four, short = self.four, self.short
         for start in range(0, len(text), _PIECE):
             budget.check_time()
             for i in range(start, min(start + _PIECE, len(text))):
-                if i >= done and any(text[i:i + k] in h for k, h in heads):
+                if (text[i:i + 4] in four or text[i] in short) and i >= done:
                     size = self._size(text[i:i + self.longest])
                     if size:
                         out.append(text[done:i])
@@ -853,7 +853,7 @@ def judge(root, study, behaviours, resolvers=None):
         elif i in copied:
             E(f"{', '.join(sorted(copied[i]))} repeats {WINDOW} or more characters in a row of the studied app's "
               "text (alone, or read together with the behaviours next to it)", code="behaviour-copied-text",
-              next="describe the behaviour in your own words; name a route or class exactly as its evidence key does")
+              next="describe the behaviour in your own words; name a route or channel exactly as its evidence key does")
     if j.compared and not j.compared["excerpts"]:
         j.warnings.append({"level": "warning", "code": NOTHING, "message": f"study {sid}: {compared_line(j)}",
                            "entry": f"study {sid}", "next": "read the texts against the app yourself before they are "
