@@ -1346,7 +1346,7 @@ class AdoptTest(Base):
                  "severity": "medium", "status": "open", "blocks": ["F-snag-list"], "evidenceFor": [self.ev],
                  "evidenceAgainst": [], "from": "S-app/B-ask"}
         twin = dict(asked, id="U-close-a-snag-2", blocks=["F-trades"], **{"from": "S-app/B-high"})
-        self.assertEqual(data, {"features": [first, second], "unknowns": [asked, twin], "skipped": [], "written": True,
+        self.assertEqual(data, {"features": [first, second], "unknowns": [asked, twin], "skipped": [], "warnings": [], "written": True,
                                 "refusal": None, "problems": [], "next": None, "filesWithoutFeature": [],
                                 "notChecked": {}, "unknown": 1, "unreadStudies": [],
                                 "compared": {"records": 1, "excerpts": 1, "dataStrings": 0}})
@@ -1593,6 +1593,36 @@ class AdoptTest(Base):
         for data in (self.check(), self.adopt()):
             self.assertEqual(data["unreadStudies"], ["S-two"])  # once, though two of its records are cited
         self.assertIn("study.json of S-two cannot be used", self.run_cmd("adopt", json=False)[1])
+
+    def test_the_warnings_of_check_are_passed_on(self):
+        """What check warns of about the study, and about what is adopted, stands in the data and in the text."""
+        def codes(data):
+            return [w["code"] for w in data["warnings"]]
+        self.assertEqual(codes(self.adopt(self.beh())), [])
+        path = self.root / ".blueprint/studies/S-app/evidence.jsonl"
+        line = path.read_text(encoding="utf-8").splitlines()[0]
+        path.write_text(line + "\n" + json.dumps(dict(json.loads(line), claim="Other.")) + "\n", encoding="utf-8")
+        for write in (False, True):
+            data = self.adopt(write=write)
+            self.assertEqual((codes(data), len(data["features"])), (["evidence-duplicate"], 1))
+            self.assertEqual(data["warnings"], self.check()["warnings"])
+        self.assertEqual(codes(self.adopt()), ["evidence-duplicate"])  # also when nothing is left to adopt
+        text = self.run_cmd("adopt", json=False)[1]
+        self.assertIn("warning: 1 line(s) of .blueprint/studies/S-app/evidence.jsonl", text)
+        self.assertIn("\n  next: keep one line for each id", text)
+        self.ev = self.make([fact("note.x", "k")], sid="S-none")["note.x", "k"]
+        self.write(self.beh(), {"status": "reviewed", "basis": "observed", "evidence": [self.ev]}, sid="S-none")
+        self.assertEqual(codes(self.adopt(sid="S-none")), ["nothing-compared"])
+        text = self.run_cmd("adopt", sid="S-none", json=False)[1]
+        self.assertEqual(text.count("No record in scope holds an excerpt"), 1)
+        ids = self.make([dict(fact("note.x", "k"), excerpt="z"), dict(fact("note.x", "l"), excerpt="y")], replace=True)
+        self.ev = ids["note.x", "k"]
+        with mock.patch.object(evidence, "load_info", lambda root, sid, real=evidence.load_info: (
+                [dict(r, coverage="partial") for r in real(root, sid)[0]], 0)):
+            self.plan()
+            data = self.adopt(self.beh(), self.beh("B-two"), self.beh("B-not", status="candidate"))
+        self.assertEqual([(w["code"], w["entry"]) for w in data["warnings"]],  # not of what is left out
+                         [("behaviour-basis", "behaviour S-app/B-one"), ("behaviour-basis", "behaviour S-app/B-two")])
 
     def test_the_text_output_names_the_unknowns(self):
         self.write(self.beh(basis="inferred"))

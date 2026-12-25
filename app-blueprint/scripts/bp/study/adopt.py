@@ -477,12 +477,15 @@ def command(sub, args, root):
                 _write(root, new, {"event": "adopt", "study": sid, "features": [f["id"] for f in out["features"]],
                                    "unknowns": [u["id"] for u in out["unknowns"]]})
                 written = True
-    emit(args, args.cmd, dict(out, written=written, refusal=refusal.code, problems=refusal.problems, next=refusal.next,
-                              filesWithoutFeature=refusal.files, **synth.open_data(j)),
-         _lines(root, out, changed, written, refusal, j))
+    taken = {i["name"] for i in items} - {s["behaviour"] for s in out["skipped"]}
+    warnings = [w for w in j.warnings if w["code"] in (synth.REPEATED, synth.NOTHING)
+                or w["entry"].removeprefix(f"behaviour {sid}/") in taken]
+    emit(args, args.cmd, dict(out, warnings=warnings, written=written, refusal=refusal.code, problems=refusal.problems,
+                              next=refusal.next, filesWithoutFeature=refusal.files, **synth.open_data(j)),
+         _lines(root, out, changed, written, refusal, j, warnings))
 
 
-def _lines(root, out, changed, written, refusal, j):
+def _lines(root, out, changed, written, refusal, j, warnings):
     def one(v):  # an existing draft is hand-edited, so its title or a criterion may be anything
         return safety.one_line(v) if isinstance(v, str) else ""
     lines = []
@@ -492,7 +495,9 @@ def _lines(root, out, changed, written, refusal, j):
                   for c in _section(f, "criteria")]
     lines += [f"unknown {u['id']}: {one(u['question'])}" for u in out["unknowns"]]
     lines += [f"skipped {s['behaviour']}: {s['reason']}" for s in out["skipped"]]
-    lines += synth.open_lines(j) + ([synth.compared_line(j)] if j.compared else [])
+    lines += [synth.finding_line(w) for w in warnings] + synth.open_lines(j)
+    if j.compared and j.compared["excerpts"]:  # else a warning says so
+        lines.append(synth.compared_line(j))
     if written:
         lines.append(f"Written to blueprint.json: {len(out['features'])} features, {len(out['unknowns'])} unknowns.")
     elif changed:

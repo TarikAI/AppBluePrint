@@ -851,6 +851,10 @@ def _copy_check(root, study, store, counts, cited, j):
                      [r["key"] for r in scope if _by_tool(r) and _is_identifier(r)])
 
 
+def finding_line(f):
+    return f"{f['level']}: {f['message']}\n  next: {f['next']}"
+
+
 def compared_line(j):
     """How much the copied-text check had to compare with, in words. Not for a j.compared of None."""
     c = j.compared
@@ -990,7 +994,7 @@ def _check(args, root):
     items = read_list(root, study["id"])
     j = judge(root, study, items, getattr(args, "resolvers", None))
     counts = evidence.behaviour_counts(items)
-    lines = [f"{f['level']}: {f['message']}\n  next: {f['next']}" for f in j.errors + j.warnings]
+    lines = [finding_line(f) for f in j.errors + j.warnings]
     lines += open_lines(j)
     if j.compared:
         lines += [compared_line(j), "Not caught by the copied-text check:", *(f"  - {x}" for x in LIMITS_OF_CHECK)]
