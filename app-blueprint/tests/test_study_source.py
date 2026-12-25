@@ -674,7 +674,7 @@ class LimitsTest(Base):
         for name, text, at_least, call in (("package.json", "", 19, lambda f: f.package_json({"scripts": {"start": "x " * 5000}}, "")),
                                  ("tsconfig.json", "", 19, lambda f: f.tsconfig({"compilerOptions": {"paths": {f"{i}": [] for i in range(5000)}}}, "")),
                                  ("AndroidManifest.xml", f"<manifest {ns}><application>{'<activity/>' * 500}</application></manifest>", 500, lambda f: f.manifest()),
-                                 ("a.py", "import a\n" * 5000, 38, lambda f: f.imports())):  # the reader, and what is done with it
+                                 ("a.py", "import a\n" * 5000, 55, lambda f: f.imports())):  # the reader, and what is done with it
             em = engine.Emitter(SID, ".", safety.Budget(), "tool:source@0")
             study = source._Study(types.SimpleNamespace(path=self.repo, folders=()), em, {"projectRoot": self.root})
             f = source._File(study, name, name, text, 0, None)
@@ -822,6 +822,7 @@ class LimitsTest(Base):
         self.assertEqual(seen({"@/*": ["./" * 1022 + "src/*"]}), [])                   # 2,049
         self.assertEqual(seen({"p" * 2047 + "*": ["src/*"]}), ["src/x.ts"])
         self.assertEqual(seen({"p" * 2047 + "x*": ["src/x*"]}), [])                    # 2,049, and the import has its 2,048
+        self.note("tsconfig.json: a path alias is too long, or has more than 20 paths, and was not read to the end")
         self.assertEqual(seen({f"k{i}/*": ["src/*"] for i in range(1000)}), ["src/x.ts"])
         self.assertFalse([n for n in self.cov["notes"] if "path aliases" in n])
         self.assertEqual(seen({f"k{i}/*": ["src/*"] for i in range(1000, -1, -1)} | {"@/*": ["src/*"]}), ["src/x.ts"])
@@ -1536,6 +1537,12 @@ class TraceTest(Base):
         e = self.fails("seed-not-found", self.trace, "thing")
         self.assertIn("not in this project", e.message)
 
+    def test_a_target_replaced_by_a_file_is_not_searched(self):
+        self.lane({"a.js": "word"})
+        shutil.rmtree(self.repo)
+        self.repo.write_text("word")
+        self.assertIn("the studied folder is not in this project", self.fails("seed-not-found", self.trace, "word").message)
+
     def test_a_target_replaced_by_a_link_is_not_searched(self):
         self.lane({"a.js": "function thing() {}"})
         out = self.tmp / "out"
@@ -2099,9 +2106,19 @@ class LinearTest(Base):
         key = FT.SECRETS["aws-key"]
         for name, text in (("strings", "process.env.K%d;'a';"), ("code", "process.env.K%d;bbbbbbb;"), ("comments", f"process.env.K%d;/* {key} */"),
                            ("secrets", f"process.env.K%d;{key};")):
-            whole = "".join(text % i for i in range(6000)) + "'" + "c" * self.SHORT + "';" + f"/*{key}*/" * 20000
+            whole = "".join(text % i for i in range(6000)) + "'" + "c" * 99 + "';" + f"/*{key}*/" * 2000 + "'" + "c" * self.SHORT + "'"
             em = engine.Emitter(SID, ".", safety.Budget(), "tool:source@0")
             f = source._File(source._Study(types.SimpleNamespace(path=self.repo, folders=()), em, {"projectRoot": self.root}), "a.js", "a.js", whole, 0, None)
+            f.spans()
+            looks = []
+
+            class Spans(list):
+                def __getitem__(self, k):
+                    looks.append(k)
+                    return list.__getitem__(self, k)
+            f.secrets, f.src.ends = Spans(f.secrets), Spans(f.src.ends)
+            f.excerpt(whole.index("K5999"), lambda text: None)      # a run of comments shows nothing, and ends as well
+            self.assertLess(len(looks), 1024)
             self.timed(name, f.env)
             self.assertEqual(em.coverage["notes"], [])
 

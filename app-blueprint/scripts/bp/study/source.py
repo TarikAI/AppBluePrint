@@ -1134,8 +1134,6 @@ class _Study:
     def local(self, text, what):
         """True for a text that names a folder of this machine: it is not stored, and counted under what. Only for a
         text that would cost more than its own record: the engine refuses a graph, or a list in a record, as a whole."""
-        if "/" not in text and "\\" not in text:
-            return False
         if text not in self._local:
             self.em.budget.check_time()
             if len(self._local) >= LOCAL_MAX:
@@ -1547,7 +1545,7 @@ class _File:
         masked = self.study.clean(masked, "route paths")
         if masked is None:
             return
-        key = back(keys.route_key(safety.final(method), masked))
+        key = back(keys.route_key(method, masked))
         # the key too: a route group or a double slash inside a path is gone in it
         if self.study.local(path, "route paths") or self.study.local(key.partition(" ")[2], "route paths"):
             return
