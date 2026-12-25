@@ -3086,7 +3086,7 @@ class SurvivorTest(CompareBase):
         # no pattern of today can appear by cutting; the guard is for one that can
         with mock.patch.object(compare.safety, "final",
                                side_effect=lambda t: "<cut>" if len(t) <= compare.STATEMENT_CUT else t):
-            stored = compare._statement({"authorization": {"statement": "word " * 80}}, "S-a")
+            stored = compare._statement({"authorization": {"statement": "word " * 80}}, "S-a", ())
         self.assertEqual(stored, "<cut>")
 
     def test_wrong_types_that_look_right(self):
