@@ -1229,6 +1229,7 @@ class AuthorizationFirstTest(Project):
                     for name in ("open", "scandir", "listdir", "stat", "lstat")]
         patches += [mock.patch(f"os.path.{name}", spy(getattr(os.path, name)))  # Windows: not through os.stat
                     for name in ("exists", "lexists", "isfile", "isdir", "islink", "getsize", "realpath")]
+        patches += [mock.patch.object(Path, "stat", spy(Path.stat))]  # Python 3.10: Path keeps its own os.stat
         with contextlib.ExitStack() as stack:
             for patch in patches:
                 stack.enter_context(patch)
