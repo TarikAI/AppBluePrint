@@ -707,6 +707,7 @@ class CopiedTextTest(Base):
             self.write(self.beh(then=COPY, evidence=[cited]), sid="S-mine")
             data = self.check(sid="S-mine")
             self.assertEqual([e["code"] for e in data["errors"]], want)
+            self.assertEqual(data["unreadStudies"], [])
         self.make([fact("source.route", "GET /x")], replace=True)
         self.make([fact("source.route", "GET /z", excerpt=COPY)], sid="S-else")
         self.assertIs(next(r for r in evidence.load(self.root, "S-app") if r["key"] == "GET /y")["superseded"], True)
