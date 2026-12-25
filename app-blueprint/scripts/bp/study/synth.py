@@ -15,20 +15,24 @@ compared with every excerpt of the study (superseded records too) and of the rec
 characters in a row are an error, looked for in three passes:
   1. the rule of 6.12: whitespace collapsed, case folded, every evidence key deleted from both sides;
   2. the text without its disguises: look-alike letters, accents, compatibility forms and invisible characters are
-     folded too, and only keys of 40 characters or more that a tool wrote are deleted, so a note whose key is the
-     copied sentence, or a cited key of two letters, hides nothing;
+     folded too, and only identifiers of 40 characters or more that a tool wrote are deleted, so a note whose key is
+     the copied sentence, or a cited key of two letters, hides nothing;
   3. letters and digits alone, so spacing and punctuation do not matter, also across any two fields of a behaviour,
      its fields in order, and the same field (or all fields) of neighbouring behaviours.
-What is caught: a run of 40 or more characters (pass 3: letters and digits) of an excerpt, under those disguises.
-What is NOT caught: a paraphrase; a translation; a copy shorter than 40 characters; a copy cut into pieces with other
-words between them; text of the app of which the store holds no excerpt (an excerpt is one line of at most 160
-characters, and most facts have none); a text that matches only after different evidence keys are deleted from it and
-from the excerpt, when a key the behaviour does not cite cuts the match below 40 (pass 1 deletes every key in scope);
-and text that is an evidence key a tool wrote, because naming a route or a
-class is no copy. A clean check is therefore no proof that a text is the author's own.
-When the check cannot finish inside its time limit, every behaviour it did not clear is an error (fail closed).
+Both sides are compared as written and decoded (decode(): \\u, \\x and one-letter escapes, HTML entities, %XX, tags
+dropped), because an excerpt is a line of source and a behaviour is what a person reads. Compared like an excerpt are
+also the strings of 40 characters or more in the data of a record, and a key a tool took from the screen.
+A key counts as an identifier only for the kinds of IDENTIFIERS and with at most KEY_WORDS words: naming a route or a
+class is no copy, naming a screen by the sentence it shows is one.
+What is caught: a run of 40 or more characters (pass 3: letters and digits) of such a text, under those disguises.
+What is NOT caught is listed in LIMITS_OF_CHECK; check prints it. A clean check is no proof that a text is the
+author's own.
+Evidence of an app that is not the user's own and that cannot be read whole is an error for every behaviour, and so is
+a check that cannot finish inside its time limit (fail closed). When there was nothing to compare with, a warning says
+so.
 """
 import bisect
+import html
 import os
 import unicodedata
 
@@ -48,9 +52,32 @@ SCREEN_ENDINGS = ("ViewController", "Controller", "Activity", "Fragment", "Scree
 WINDOW = 40        # characters in a row that make a copy (6.12)
 KEY_MAX = 200      # evidence.make_record cuts keys to this; a longer one was not written by the tool
 MAX_NAMED = 5      # ids a message names before "and N more"
-NOT_CAUGHT = ("Not caught by the copied-text check: a paraphrase, a translation, a copy shorter than 40 characters or with "
-              "other words between its parts, text of the app the store has no excerpt of, text that differs from it in "
-              "evidence keys, and evidence keys a tool wrote.")
+# kinds whose key is an identifier (a path, a name in code): never text of the screen. A kind that is not here has none:
+# flow.screen and flow.step (what the screen shows), web.i18n-key and data.plist-key (often the sentence itself), notes
+IDENTIFIERS = frozenset((
+    "source.route", "source.entry", "source.env", "source.table", "source.test", "source.framework", "source.language",
+    "web.route", "web.endpoint", "web.api-call", "web.payload-shape", "web.auth-step", "web.host", "web.page",
+    "web.source-module", "web.framework", "web.flag",
+    "desktop.package", "desktop.process", "desktop.ipc", "desktop.exposed-api", "desktop.setting", "desktop.protocol",
+    "desktop.updater",
+    "mobile.package", "mobile.permission", "mobile.screen", "mobile.service", "mobile.deeplink", "mobile.endpoint",
+    "mobile.sdk", "mobile.framework", "mobile.setting",
+    "data.table", "data.index", "data.trigger", "data.view", "data.endpoint", "data.rpc", "data.schema-type",
+    "data.security", "trace.file", "secret.embedded"))
+KEY_WORDS = 5       # an identifier with more words than this reads as a sentence and counts as text
+AREA_WORD = 20      # an area that is one word up to this length is a plain name ("Settings")
+NOTHING = "nothing-compared"   # the warning code of a check that had nothing to compare with
+DAMAGED = "evidence-damaged"   # the error code of evidence that cannot be read whole
+LIMITS_OF_CHECK = (
+    "a paraphrase, a translation, or the same words in another order",
+    "a copy shorter than 40 characters, or with other words between its parts",
+    "a copy with a route or another evidence key put into it",
+    "text the store holds no excerpt of, and text it holds only in the claim of a record",
+    "text of another study that the behaviour does not cite",
+    "a copy split over behaviours that do not stand next to each other in behaviours.json",
+    "a copy spread one word at a time over the names of areas",
+    "letters from rare look-alike alphabets, and escapes other than \\u, \\x, HTML entities and %XX",
+    "names of routes, classes, tables and channels that a tool wrote")
 UNFINISHED = "the copied-text check did not finish in its time limit"
 
 
@@ -85,10 +112,15 @@ def read_fields(b):
 def read_list(root, sid):
     """The behaviours list of a study; bad-study when behaviours.json cannot be used."""
     items, problem = evidence.read_behaviours(root, sid)
+    rel = f".blueprint/studies/{sid}/{evidence.BEHAVIOURS_FILE}"
     if problem:
-        rel = f".blueprint/studies/{sid}/{evidence.BEHAVIOURS_FILE}"
         raise BlueprintError("bad-study", f"{rel} {problem}; nothing was changed", entry=rel,
                              next=f"fix or remove {rel}, then run: {run_hint(root, 'study list', 'commands/study')}")
+    data = evidence.read_bytes(evidence.study_dir(root, sid) / evidence.BEHAVIOURS_FILE)
+    named = evidence.loads(data.decode("utf-8")).get("study", sid) if data else sid
+    if named != sid:  # copied from the folder of another study
+        raise BlueprintError("bad-study", f"{rel} names another study than {sid}; nothing was changed", entry=rel,
+                             next=f'put the behaviours of {sid} there, or set its "study" to {sid}, then {core.AGAIN}')
     return items
 
 
@@ -199,11 +231,33 @@ def _seed_of(key):
     return keys.path_template(seed) if seed.startswith("/") else None
 
 
+def _is_identifier(rec):
+    """Whether the key of a record is a name in code, by its kind, and not a text of the screen."""
+    return rec["kind"] in IDENTIFIERS and len(rec["key"].split()) <= KEY_WORDS
+
+
+def _by_tool(rec):
+    return isinstance(rec.get("by"), str) and rec["by"].startswith(("tool:", "import:"))
+
+
+def _step_of(records, screen):
+    """(n, id) of the first step of a captured flow that shows a screen, or None."""
+    steps = []
+    for r in records:
+        data = r.get("data")
+        n = r["key"].partition(" ")[0]
+        if r["kind"] == "flow.step" and isinstance(data, dict) and data.get("screen") == screen \
+                and n.isascii() and n.isdigit() and len(n) < 7:
+            steps.append((int(n), r["id"]))
+    return min(steps, default=None)
+
+
 def candidates(root, sid, records):
     """(candidate behaviours, how many triggers were left out) from the records of a study: one per trigger kind and
-    key, each citing the records of the trigger and those that share its key."""
-    found, sharing, left_out = {}, {}, set()
-    for r in _live(records):
+    key, each citing the records of the trigger and those that share its key. A trigger whose key is a text of the
+    screen gets neutral words: its place in the captured flow, else the id of its record."""
+    found, sharing, left_out, live = {}, {}, set(), _live(records)
+    for r in live:
         kind, key = _trigger_kind(r), r["key"]
         shared = key
         if r["kind"] == "web.payload-shape":
@@ -213,17 +267,25 @@ def candidates(root, sid, records):
         sharing.setdefault(shared, []).append(r["id"])
         if kind is not None:
             if _usable_key(root, key):
-                found.setdefault((kind, key), None)
+                found[kind, key] = found.get((kind, key), False) or _is_identifier(r)
             else:
                 left_out.add((kind, key))
     out = []
-    for kind, key in found:
+    for (kind, key), identifier in found.items():
         cited, path = set(sharing.get(key, ())), key.partition(" ")[2]
         if kind == "route" and path.startswith("/"):  # a trace seeded with the path alone covers every method
             cited.update(sharing.get(path, ()))
+        if identifier:
+            name, title, area, when = key, key, area_of(kind, key), when_of(kind, key)
+        else:
+            step = _step_of(live, key)
+            name = f"step {step[0]}" if step else min(cited)
+            cited.update(step[1:] if step else ())
+            place = f"the {kind} " + (f"in {name}" if step else f"of {name}")
+            title, area, when = "T" + place[1:], "general", f"The user reaches {place}"
         digest = core.sha256_bytes(f"{sid}|{kind}|{key}".encode("utf-8")).removeprefix("sha256:")
-        out.append({"id": "B-" + digest[:12], "area": area_of(kind, key), "title": key, "when": when_of(kind, key),
-                    "then": "", "trigger": {"kind": kind, "key": key}, "basis": "inferred", "uncertainty": "high",
+        out.append({"id": "B-" + digest[:12], "area": area, "title": title, "when": when,
+                    "then": "", "trigger": {"kind": kind, "key": name}, "basis": "inferred", "uncertainty": "high",
                     "uncertaintyNote": NOTE, "evidence": sorted(cited), "status": "candidate"})
     return sorted(out, key=_order), len(left_out)
 
@@ -314,14 +376,59 @@ class _Letters(dict):
 _FOLD, _LETTERS = _Fold(), _Letters()
 
 
+# as text: safety.finditer runs it window by window
+_ESCAPE = (r"""\\u\{[0-9A-Fa-f]{1,8}\}|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|\\x[0-9A-Fa-f]{2}"""
+           r"""|\\[ntrbfv0'"`/\\]|&#?[0-9A-Za-z]{1,32};?|(?:%[0-9A-Fa-f]{2}){1,300}|<[^<>]{1,1000}>""")
+_ROUNDS = 5         # escapes inside escapes ("&amp;nbsp;", "%2520") that decode() undoes
+_PIECE = 64 * 1024  # characters handled between two looks at the clock
+
+
+def _unescaped(s):
+    """What one match of _ESCAPE stands for."""
+    if s[0] == "<":
+        return " "
+    if s[0] == "%":
+        return bytes.fromhex(s.replace("%", "")).decode("utf-8", "replace")
+    if s[0] == "&":
+        return html.unescape(s)
+    if s[1] in "uUx" and len(s) > 2:
+        code = int(s[2:].strip("{}"), 16)
+        return chr(code) if code < 0x110000 else ""
+    return " " if s[1] in "ntrbfv0" else s[1]
+
+
+def decode(text, clock=lambda: None):
+    """text as a person would see it: escapes of source code, HTML entities and %XX undone, tags dropped."""
+    for _ in range(_ROUNDS):
+        if not any(c in text for c in "\\&%<"):
+            break
+        out, pos = [], 0
+        for n, (at, m) in enumerate(safety.finditer(_ESCAPE, text)):
+            if not n % 4096:
+                clock()
+            out += (text[pos:at], _unescaped(m.group()))
+            pos = at + len(m.group())
+        before, text = text, "".join(out) + text[pos:]
+        if text == before:
+            break
+    if any("\ud800" <= c <= "\udfff" for c in text):  # an emoji or rare letter written as two \\u escapes
+        text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return text
+
+
 def plain(text):
     """The normal form of 6.12: whitespace collapsed to one space, case folded."""
     return " ".join(text.casefold().split())
 
 
-def fold(text):
-    """plain() without disguises: look-alikes, accents, compatibility forms and invisible characters folded."""
-    return " ".join(text.translate(_FOLD).split())
+def fold(text, clock=lambda: None):
+    """plain() without disguises: look-alikes, accents, compatibility forms and invisible characters folded. In pieces:
+    str.translate copies its whole result each time a character that becomes many makes it grow."""
+    out = []
+    for i in range(0, len(text), _PIECE):
+        clock()
+        out.append(text[i:i + _PIECE].translate(_FOLD))
+    return " ".join("".join(out).split())
 
 
 def letters(folded):
@@ -329,38 +436,46 @@ def letters(folded):
 
 
 class _Keys:
-    """Deletes a set of keys from a text, the longest key at each place first, in one walk over the
-    text."""
+    """Deletes a set of keys from a text, the longest key at each place first, in one walk over the text.
+
+    The keys are sorted. The longest key that begins a text stands, in that order, directly before the text or is a
+    beginning of the key that does; so one search finds it, whatever the number and the lengths of the keys."""
 
     def __init__(self, values):
-        self.values = {v for v in values if v}
-        self.lengths = {}
-        for v in self.values:
-            self.lengths.setdefault(v[:4], set()).add(len(v))
-        self.lengths = {k: sorted(v, reverse=True) for k, v in self.lengths.items()}
-        self.first = {v[0] for v in self.values}
-        self.starts = sorted({len(k) for k in self.lengths}, reverse=True)
+        self.sorted = sorted(v for v in values if v)
+        self.longest = max(map(len, self.sorted), default=0)
+        self.inner, open_ = [], []  # for each key: the lengths of the keys it begins with, itself included
+        for v in self.sorted:
+            while open_ and not v.startswith(open_[-1]):
+                open_.pop()
+            open_.append(v)
+            self.inner.append([len(k) for k in open_])
+        self.heads = {}  # the first four characters of a key (fewer when it is shorter), by their number
+        for v in self.sorted:
+            self.heads.setdefault(len(v[:4]), set()).add(v[:4])
+
+    def _size(self, piece):
+        """The length of the longest key that piece begins with, or 0."""
+        n = bisect.bisect_right(self.sorted, piece) - 1
+        if n < 0:
+            return 0
+        shared = len(os.path.commonprefix((self.sorted[n], piece)))
+        k = bisect.bisect_right(self.inner[n], shared)
+        return self.inner[n][k - 1] if k else 0
 
     def delete(self, text, budget):
-        if not self.values:
+        if not self.sorted:
             return text
         out, done = [], 0
-        budget.check_time()
-        for n, i in enumerate([i for i, c in enumerate(text) if c in self.first]):
-            if not n % 4096:
-                budget.check_time()
-            if i < done:
-                continue
-            for size in self.starts:  # by the first four characters, then by the lengths of the keys that have them
-                end = 0
-                for length in self.lengths.get(text[i:i + size], ()):
-                    if text[i:i + length] in self.values:
-                        end = i + length
-                        break
-                if end:
-                    out.append(text[done:i])
-                    done = end
-                    break
+        heads = sorted(self.heads.items())
+        for start in range(0, len(text), _PIECE):
+            budget.check_time()
+            for i in range(start, min(start + _PIECE, len(text))):
+                if i >= done and any(text[i:i + k] in h for k, h in heads):
+                    size = self._size(text[i:i + self.longest])
+                    if size:
+                        out.append(text[done:i])
+                        done = i + size
         out.append(text[done:])
         return " ".join("".join(out).split())
 
@@ -396,26 +511,39 @@ SHOWN = {"triggerKey": "trigger.key"}
 
 
 class CopyCheck:
-    """The copied-text check of one study (see the module docstring): made from the excerpts and keys in scope."""
+    """The copied-text check of one study (see the module docstring): made from the texts of the app and the keys in
+    scope. Its clock starts with the first comparison, so what ran before does not use up its time."""
 
-    def __init__(self, excerpts, all_keys, tool_keys):
-        self.budget = safety.Budget()
+    def __init__(self, texts, all_keys, tool_keys):
+        self._budget = self.passes = None
         self.tool_keys = set(tool_keys)
-        self.passes = None
-        self.excerpts = sorted({e for e in excerpts if e})
+        self.texts = sorted({e for e in texts if e})
         self.all_keys = all_keys
+
+    @property
+    def budget(self):
+        if self._budget is None:
+            self._budget = safety.Budget()
+        return self._budget
+
+    def _clock(self):
+        self.budget.check_time()
 
     def _prepare(self):
         """[(normal form, keys, letters only, corpus)] of the three passes, made on first use."""
         if self.passes is None:
+            texts = sorted({v for e in self.texts for v in (e, decode(e, self._clock))})
             every = _Keys({plain(k) for k in self.all_keys})
-            long_keys = _Keys({k for k in map(fold, self.tool_keys) if len(k) >= WINDOW})
-            first = {every.delete(plain(e), self.budget) for e in self.excerpts}
-            second = {long_keys.delete(fold(e), self.budget) for e in self.excerpts}
+            long_keys = _Keys({k for k in map(self._fold, self.tool_keys) if len(k) >= WINDOW})
+            first = {every.delete(plain(e), self.budget) for e in texts}
+            second = {long_keys.delete(self._fold(e), self.budget) for e in texts}
             third = {letters(e) for e in second}
-            self.passes = [(plain, every, None, sorted(first)), (fold, long_keys, None, sorted(second)),
-                           (fold, long_keys, letters, sorted(third))]
+            self.passes = [(plain, every, None, sorted(first)), (self._fold, long_keys, None, sorted(second)),
+                           (self._fold, long_keys, letters, sorted(third))]
         return self.passes
+
+    def _fold(self, text):
+        return fold(text, self._clock)
 
     def _form(self, text, step):
         normal, drop, last, _ = step
@@ -423,8 +551,8 @@ class CopyCheck:
         return last(out) if last else out
 
     def _own_words(self, f):
-        """The fields of a behaviour to compare. What synth wrote from a key a tool stored (the key itself as title,
-        its area, the WHEN of its template) names a fact and is left out."""
+        """The fields of a behaviour to compare. What synth wrote from an identifier a tool stored (the key itself as
+        title, its area, the WHEN of its template) names a fact and is left out."""
         out = {k: f[k] for k in COMPARED if f[k]}
         if f["triggerKey"] in self.tool_keys:
             del out["triggerKey"]
@@ -436,18 +564,33 @@ class CopyCheck:
                 del out["when"]
         return out
 
+    @staticmethod
+    def _spread(f):
+        """The fields of _own_words() that are read one after another: a plain name used as an area, and a title that
+        only repeats it, are left out (six areas named as the menu of an app names them are no copy)."""
+        name = fold(f.get("area", ""))
+        word = name if len(name) <= AREA_WORD and " " not in name else None
+        return [k for k in JOINED if k in f and (k not in ("area", "title") or fold(f[k]) != word)]
+
     def behaviours(self, items):
         """{index: names of the fields that repeat text of the app} for read_fields() results."""
         hits = {}
-        if not self.excerpts:
+        if not self.texts:
             return hits
         own = [self._own_words(f) for f in items]
+        spread = [self._spread(f) for f in own]
+        seen = [{k: decode(v, self._clock) for k, v in f.items()} for f in own]
+        for words in ([own] if seen == own else [own, seen]):
+            self._compare(words, spread, hits)
+        return hits
+
+    def _compare(self, own, spread, hits):
         for step in self._prepare():
             docs = [(i, k, self._form(v, step)) for i, f in enumerate(own) for k, v in f.items()]
             for (i, k, _), at in zip(docs, _windows([d[2] for d in docs], step[3], self.budget)):
                 if at:
                     hits.setdefault(i, set()).add(SHOWN.get(k, k))
-        forms = [{k: self._form(f[k], step) for k in JOINED if k in f} for f in own]  # the last step: letters only
+        forms = [{k: self._form(f[k], step) for k in keys_} for f, keys_ in zip(own, spread)]  # the last step
         docs = []
         for i, f in enumerate(forms):
             docs += [[(i, a, f[a][-WINDOW + 1:]), (i, b, f[b][:WINDOW - 1])] for a in f for b in f if a != b]
@@ -455,7 +598,6 @@ class CopyCheck:
         rest = [i for i in range(len(forms)) if i not in hits]
         self._joined([[(i, k, t) for i in rest for k, t in forms[i].items()]]
                      + [[(i, k, forms[i][k]) for i in rest if k in forms[i]] for k in JOINED], step[3], hits)
-        return hits
 
     def _joined(self, docs, corpus, hits):
         """Add to hits what texts give when they are read one after another."""
@@ -471,9 +613,10 @@ class CopyCheck:
 
     def text(self, text):
         """True when a text made from several behaviours repeats text of the app."""
-        if not self.excerpts:
+        if not self.texts:
             return False
-        return any(_windows([self._form(text, step)], step[3], self.budget)[0] for step in self._prepare())
+        return any(_windows([self._form(t, step)], step[3], self.budget)[0]
+                   for t in dict.fromkeys((text, decode(text, self._clock))) for step in self._prepare())
 
 
 # ------------------------------------------------------------------------------------------------ the judgement
@@ -482,12 +625,14 @@ class Judgement:
     """What study check says about the behaviours of a study. fields: read_fields() of each; names: how messages call
     it; codes: {index: error codes}; stale: indexes; errors and warnings: findings; notChecked: {evidence id: why its
     freshness was not judged}; unknown: cited records the tool cannot look at here; unread: cited studies whose
-    study.json cannot be used, taken as not the user's own; copies: the CopyCheck."""
+    study.json cannot be used, taken as not the user's own; copies: the CopyCheck; compared: what it had to compare
+    with, {"records", "excerpts", "dataStrings"}, or None when every study in scope is the user's own; damaged: what
+    is wrong with the evidence in scope."""
 
     def __init__(self):
         self.fields, self.names, self.codes, self.stale = [], [], {}, set()
         self.errors, self.warnings, self.notChecked, self.unknown = [], [], {}, 0  # noqa: N815 (the JSON name)
-        self.copies, self.unread = None, []
+        self.copies, self.unread, self.compared, self.damaged = None, [], None, []
 
 
 def _few(names):
@@ -495,13 +640,45 @@ def _few(names):
 
 
 def _index(root, sid):
-    """{evidence id: (study id, record)} of the whole store; an id in several studies belongs to sid when it holds
-    it, else to the first."""
-    store = evidence.load_all(root)
-    out = {}
-    for holder in sorted(store, key=lambda s: (s != sid, s)):
-        for r in store[holder]:
+    """({evidence id: (study id, record)} of the whole store, {study id: lines that are no record}); an id in several
+    studies belongs to sid when it holds it, else to the first."""
+    out, bad = {}, {}
+    for holder in sorted(evidence.study_ids(root), key=lambda s: (s != sid, s)):
+        records, bad[holder] = evidence.load_info(root, holder)
+        for r in records:
             out.setdefault(r["id"], (holder, r))
+    return out, bad
+
+
+def _damage(root, holder, store, bad):
+    """What keeps the evidence of a study from being read whole, or None."""
+    name = f".blueprint/studies/{holder}/{evidence.EVIDENCE_FILE}"
+    try:
+        data = evidence.read_bytes(evidence.study_dir(root, holder) / evidence.EVIDENCE_FILE)
+    except ValueError as e:
+        return f"{name} {e}"
+    if data is None:
+        return f"{name} is missing"
+    odd = bad.get(holder, 0) + sum(1 for h, r in store.values() if h == holder
+                                   and not isinstance(r["source"].get("excerpt"), (str, type(None))))
+    if odd:
+        return f"{odd} line(s) of {name} cannot be read as evidence"
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return f"{name} is not UTF-8 text"
+    return None
+
+
+def _strings(data):
+    """The strings of WINDOW characters or more in the data of a record."""
+    out, todo = [], [data]
+    while todo:
+        v = todo.pop()
+        if isinstance(v, str) and len(v) >= WINDOW:
+            out.append(v)
+        elif isinstance(v, (dict, list)):
+            todo += v.values() if isinstance(v, dict) else v
     return out
 
 
@@ -529,23 +706,63 @@ def _states(root, study, cited, resolvers, j):
     return states
 
 
-def _copy_check(root, study, store, cited, j):
-    """The CopyCheck of a study: the excerpts of the study itself when it is not the user's own, and those of the
-    records it cites unless both studies are. A study whose record cannot be read is not the user's own."""
+def _copy_check(root, study, store, bad, cited, j):
+    """The CopyCheck of a study: the texts of the study itself when it is not the user's own, and those of the records
+    it cites unless both studies are. A study whose record cannot be read is not the user's own. Fills in j.unread,
+    j.compared and j.damaged."""
     sid = study["id"]
     mine = {sid: study["target"].get("own") is True}
-    scope = [] if mine[sid] else [r for holder, r in store.values() if holder == sid]
-    for holder, rec in cited.values():
+    scope = {} if mine[sid] else {e: r for e, (holder, r) in store.items() if holder == sid}
+    for e, (holder, rec) in cited.items():
         if holder not in mine:
             obj = evidence.read_study(root, holder)[0]
             mine[holder] = obj is not None and obj["target"].get("own") is True
             if obj is None:
                 j.unread = sorted([*j.unread, holder])
         if not (mine[sid] and mine[holder]):
-            scope.append(rec)
-    excerpts = [r["source"].get("excerpt") for r in scope]
-    tool = [r["key"] for r in scope if isinstance(r.get("by"), str) and r["by"].startswith(("tool:", "import:"))]
-    return CopyCheck([e for e in excerpts if isinstance(e, str)], [r["key"] for r in scope], tool)
+            scope[e] = rec
+    if all(mine.values()):
+        return CopyCheck((), (), ())
+    scope = list(scope.values())
+    j.damaged = [d for d in (_damage(root, h, store, bad) for h in sorted(mine) if not mine[h]) if d]
+    excerpts = [e for e in (r["source"].get("excerpt") for r in scope) if isinstance(e, str) and e]
+    strings = [t for r in scope for t in _strings(r.get("data"))]
+    shown = [r["key"] for r in scope if _by_tool(r) and not _is_identifier(r)]  # keys taken from the screen
+    j.compared = {"records": len(scope), "excerpts": len(excerpts), "dataStrings": len(strings)}
+    return CopyCheck(excerpts + strings + shown, [r["key"] for r in scope],
+                     [r["key"] for r in scope if _by_tool(r) and _is_identifier(r)])
+
+
+def compared_line(j):
+    """How much the copied-text check had to compare with; None when every study in scope is the user's own."""
+    if j.compared is None:
+        return None
+    c = j.compared
+    more = f" and {c['dataStrings']} long texts in their data" if c["dataStrings"] else ""
+    if c["excerpts"]:
+        return f"Compared with the excerpts of {c['excerpts']} of {c['records']} records{more}."
+    return (f"No record in scope holds an excerpt (0 of {c['records']}), so "
+            + (f"only {c['dataStrings']} long texts in their data were compared." if more else
+               "nothing was compared: text copied from the app cannot be found."))
+
+
+def open_lines(j):
+    """What check and adopt could not find out, one line each."""
+    lines = []
+    if j.notChecked:
+        lines.append(f"{len(j.notChecked)} cited records were not checked for freshness ("
+                     + ", ".join(sorted(set(j.notChecked.values()))) + "); that says nothing about them.")
+    if j.unknown:
+        lines.append(f"The freshness of {j.unknown} cited records is unknown: the tool cannot look at their source "
+                     "from here.")
+    if j.unread:
+        lines.append(f"study.json of {_few(j.unread)} cannot be used, so the text of that app counts as not your own.")
+    return lines
+
+
+def open_data(j):
+    """The same for --json."""
+    return {"notChecked": j.notChecked, "unknown": j.unknown, "unreadStudies": j.unread, "compared": j.compared}
 
 
 def judge(root, study, behaviours, resolvers=None):
@@ -554,9 +771,9 @@ def judge(root, study, behaviours, resolvers=None):
     sid = study["id"]
     j.fields = [read_fields(b) for b in behaviours]
     j.names = [f["id"] or f"behaviours[{i}]" for i, f in enumerate(j.fields)]
-    store = _index(root, sid)
+    store, bad = _index(root, sid)
     cited = {e: store[e] for f in j.fields for e in f["evidence"] if e in store}
-    j.copies = _copy_check(root, study, store, cited, j)
+    j.copies = _copy_check(root, study, store, bad, cited, j)
     states = _states(root, study, cited, resolvers, j)
     try:
         copied, unfinished = j.copies.behaviours(j.fields), False
@@ -616,8 +833,22 @@ def judge(root, study, behaviours, resolvers=None):
                   next="cite ids that " + run_hint(root, "evidence list", "commands/evidence") + " shows")
         if evidence.all_changed(states.get(e, "missing") for e in f["evidence"]):
             j.stale.add(i)
-            W("all its evidence is stale or missing: what it was learned from has changed or is gone",
-              code="behaviour-stale", next="study the target again and review the behaviour")
+            lost = sum(e not in store for e in f["evidence"])
+            if lost == len(f["evidence"]):
+                W("all its evidence is in no study", code="behaviour-stale",
+                  next="cite ids that " + run_hint(root, "evidence list", "commands/evidence") + " shows")
+            else:
+                W("all its evidence is stale or missing: what it was learned from has changed or is gone"
+                  + (f" ({lost} of {len(f['evidence'])} ids are in no study)" if lost else ""),
+                  code="behaviour-stale", next="study the target again and review the behaviour")
+        rests = [cited[e][1] for e in f["evidence"] if e in cited]
+        if f["basis"] == "observed" and rests and all(r["basis"] == "inferred" or r.get("coverage") == "partial"
+                                                      for r in rests):
+            W("its basis is observed, but it rests only on inferred or partial records", code="behaviour-basis",
+              next="cite a record that shows it, or set basis to inferred")
+        if j.damaged:
+            E("; ".join(j.damaged) + "; text copied from the studied app may go unseen", code=DAMAGED,
+              next=f"restore that file, or study the app again with --replace, then {core.AGAIN}")
         if unfinished:
             E(UNFINISHED, code="behaviour-copied-text", next="shorten behaviours.json or split the study, then "
               + core.AGAIN)
@@ -625,6 +856,10 @@ def judge(root, study, behaviours, resolvers=None):
             E(f"{', '.join(sorted(copied[i]))} repeats {WINDOW} or more characters in a row of the studied app's "
               "text (alone, or read together with the behaviours next to it)", code="behaviour-copied-text",
               next="describe the behaviour in your own words; name a route or class exactly as its evidence key does")
+    if j.compared and not j.compared["excerpts"]:
+        j.warnings.append({"level": "warning", "code": NOTHING, "message": f"study {sid}: {compared_line(j)}",
+                           "entry": f"study {sid}", "next": "read the texts against the app yourself before they are "
+                           "adopted"})
     return j
 
 
@@ -634,21 +869,13 @@ def _check(args, root):
     j = judge(root, study, items, getattr(args, "resolvers", None))
     counts = evidence.behaviour_counts(items)
     lines = [f"{f['level']}: {f['message']}\n  next: {f['next']}" for f in j.errors + j.warnings]
-    if j.notChecked:
-        lines.append(f"{len(j.notChecked)} cited records were not checked for freshness ("
-                     + ", ".join(sorted(set(j.notChecked.values()))) + "); that says nothing about them.")
-    if j.unknown:
-        lines.append(f"The freshness of {j.unknown} cited records is unknown: the tool cannot look at their source "
-                     "from here.")
-    if j.unread:
-        lines.append(f"study.json of {_few(j.unread)} cannot be used, so the text of that app counts as not your own.")
-    if j.copies.excerpts:
-        lines.append(NOT_CAUGHT)
+    lines += open_lines(j)
+    if j.compared:
+        lines += [compared_line(j), "Not caught by the copied-text check:", *(f"  - {x}" for x in LIMITS_OF_CHECK)]
     total = ", ".join(f"{n} {s}" for s, n in counts.items())
     lines.append(f"{'OK: ' if not j.errors else ''}{len(items)} behaviours ({total}). {len(j.errors)} error(s), "
                  f"{len(j.warnings)} warning(s).")
-    emit(args, args.cmd, {"errors": j.errors, "warnings": j.warnings, "notChecked": j.notChecked,
-                          "unknown": j.unknown, "unreadStudies": j.unread}, lines)
+    emit(args, args.cmd, {"errors": j.errors, "warnings": j.warnings, **open_data(j)}, lines)
     return 1 if j.errors else 0
 
 

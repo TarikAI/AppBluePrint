@@ -177,7 +177,6 @@ TRIGGERS = [  # evidence kind, key, trigger kind, area, when (6.12 steps 1 to 3)
     ("mobile.screen", "org.example.Activity", "screen", "activity", "The user opens the Activity screen"),
     ("mobile.screen", "HTMLViewController", "screen", "html", "The user opens the HTML screen"),
     ("mobile.screen", "Activity", "screen", "activity", "The user opens the Activity screen"),
-    ("flow.screen", "Sign in", "screen", "sign", "The user opens the Sign in screen"),
     ("mobile.deeplink", "https://example.test/invite/x", "deeplink", "invite",
      "The app is opened with a link to https://example.test/invite/x"),
     ("mobile.deeplink", "snag://open", "deeplink", "open", "The app is opened with a link to snag://open"),
@@ -230,6 +229,26 @@ class SynthTest(Base):
                     "trigger": {"kind": trigger, "key": key}, "basis": "inferred", "uncertainty": "high",
                     "uncertaintyNote": "Written by synth from the trigger only; the agent must state the result.",
                     "evidence": [rec["id"]], "status": "candidate"}, 0))
+
+    def test_a_screen_named_by_what_it_shows(self):
+        """9.1: no text of the screen in a behaviour. The place in the flow names it, else the id of the record."""
+        def step(n, screen):
+            return fact("flow.step", f"{n} click button 'Go'", data={"screen": screen, "next": None})
+        ids = self.make([fact("flow.screen", COPY, excerpt=COPY), fact("flow.screen", "Lost", excerpt="Lost"),
+                         step(12, COPY), step(3, COPY), step(4, "Other"), fact("flow.step", "x click", data=5),
+                         fact("flow.step", "1 click", data={"screen": None})])
+        self.assertEqual(self.run_cmd("synth")[1]["added"], 2)
+        got = {b["trigger"]["key"]: b for b in self.read()}
+        lone, nth = ids["flow.screen", "Lost"], ids["flow.step", "3 click button 'Go'"]
+        self.assertEqual(set(got), {"step 3", lone})
+        self.assertEqual({k: got["step 3"][k] for k in ("area", "title", "when", "trigger", "evidence")}, {
+            "area": "general", "title": "The screen in step 3", "when": "The user reaches the screen in step 3",
+            "trigger": {"kind": "screen", "key": "step 3"}, "evidence": sorted([ids["flow.screen", COPY], nth])})
+        self.assertEqual((got[lone]["title"], got[lone]["when"], got[lone]["evidence"]),
+                         (f"The screen of {lone}", f"The user reaches the screen of {lone}", [lone]))
+        self.assertNotIn("shutter", self.beh_path().read_text(encoding="utf-8"))
+        self.assertEqual(self.check()["errors"], [])
+        self.assertEqual(self.run_cmd("synth")[1], {"added": 0, "kept": 2, "leftOut": 0})  # the same id each time
 
     def test_what_is_no_trigger(self):
         ids = self.make([fact("source.entry", "server.js", data={"via": "main"}), fact("source.env", "TOKEN"),
@@ -449,14 +468,16 @@ class CheckTest(Base):
         before = self.snapshot()
         data = self.check()
         self.assertEqual(data, {"errors": [], "warnings": [], "notChecked": {}, "unknown": 1,  # outside the project
-                                "unreadStudies": []})
+                                "unreadStudies": [], "compared": {"records": 1, "excerpts": 1, "dataStrings": 0}})
         self.assertEqual(self.snapshot(), before)
         text = self.run_cmd("check", json=False)[1]
         self.assertIn("OK: 1 behaviours (0 candidate, 1 reviewed, 0 rejected)", text)
         self.assertIn("The freshness of 1 cited records is unknown", text)
         self.assertNotIn("not checked", text)
         self.assertNotIn("study.json", text)
-        self.assertIn(synth.NOT_CAUGHT, text)
+        self.assertIn("Compared with the excerpts of 1 of 1 records.", text)
+        for line in synth.LIMITS_OF_CHECK:
+            self.assertIn("  - " + line, text)
         inside = self.make([fact("note.a", "a")], sid="S-in", own=True, target=self.inside())["note.a", "a"]
         self.assertEqual(self.check(self.beh(evidence=[inside]))["unknown"], 0)
         self.assertNotIn("freshness", self.run_cmd("check", json=False)[1])
@@ -464,9 +485,11 @@ class CheckTest(Base):
         self.assertNotIn("OK", self.run_cmd("check", json=False)[1])
 
     def test_an_id_in_two_studies(self):
-        rec = {"id": "ev-1"}
-        with mock.patch.object(evidence, "load_all", lambda root: {"S-b": [rec], "S-a": [rec], "S-c": [rec]}):
-            self.assertEqual([synth._index(self.root, s)["ev-1"][0] for s in ("S-c", "S-x")], ["S-c", "S-a"])
+        with mock.patch.object(evidence, "study_ids", lambda root: ["S-b", "S-a", "S-c"]), \
+                mock.patch.object(evidence, "load_info", lambda root, sid: ([{"id": "ev-1"}], len(sid))):
+            for sid, want in (("S-c", "S-c"), ("S-x", "S-a")):
+                store, bad = synth._index(self.root, sid)
+                self.assertEqual((store["ev-1"][0], bad), (want, {"S-a": 3, "S-b": 3, "S-c": 3}))
 
     def test_what_a_finding_says(self):
         gone = ["ev-%016x" % n for n in range(7)]
@@ -594,14 +617,50 @@ class CheckTest(Base):
         data = self.check(sid="S-file")
         self.assertEqual(([w["code"] for w in data["warnings"]], data["errors"]), (["behaviour-stale"], []))
 
-    def test_documents_an_engine_question_superseded_reads_as_fresh(self):
-        """NOT a rule of this workstream: how evidence.freshness_check answers TODAY. A superseded record of a
-        single-file target carries the digest of the old bytes, yet it reads as fresh because the target matches the
-        study's new digest. 5.5 says it shows as stale. When the engine changes, delete this test."""
+    @unittest.expectedFailure
+    def test_superseded_reads_as_stale(self):
+        """5.5, an open item of the engine: evidence.freshness_check says "fresh" of a superseded record of a
+        single-file target, because the target matches the study's new digest. Remove the decorator when it is fixed."""
         rec = self.replaced_file_study()
         study = evidence.load_study(self.root, "S-file")
-        self.assertNotEqual(rec["source"]["digest"], study["target"]["digest"])
-        self.assertEqual(evidence.freshness_check(self.root, study, [rec])[0], {rec["id"]: "fresh"})
+        self.assertEqual(evidence.freshness_check(self.root, study, [rec])[0], {rec["id"]: "stale"})
+
+    def test_evidence_that_is_in_no_study_is_said(self):
+        gone = "ev-" + "0" * 16
+        self.replaced_file_study()
+        ev = self.read("S-file")[0]["evidence"][0]
+        for cited, want, other in (([gone], "all its evidence is in no study", "has changed"),
+                                   ([ev, gone], "has changed or is gone (1 of 2 ids are in no study)", "all its evidence "
+                                    "is in no study"),
+                                   ([ev], "has changed or is gone", "in no study")):
+            self.write(self.beh(evidence=cited), sid="S-file")
+            found = [w for w in self.check(sid="S-file")["warnings"] if w["code"] == "behaviour-stale"]
+            self.assertIn(want, found[0]["message"])
+            self.assertNotIn(other, found[0]["message"])
+
+    def test_observed_on_weak_records_is_a_warning(self):
+        def rec(key, basis, coverage="complete"):
+            r = evidence.make_record("S-app", "note.w", key, "A note.", basis, {"artifact": ".", "path": None,
+                                                                                "digest": None}, by="agent:x",
+                                     coverage=coverage, limitations=["cut"] if coverage == "partial" else [])
+            evidence.add(self.root, "S-app", r)
+            return r["id"]
+        weak, part, good = rec("a", "inferred"), rec("b", "observed", "partial"), rec("c", "observed")
+        for cited, basis, want in (([weak], "observed", 1), ([part, weak], "observed", 1), ([good, weak], "observed", 0),
+                                   ([weak], "inferred", 0), ([], "observed", 0)):
+            found = self.check(self.beh(evidence=cited, basis=basis))["warnings"]
+            self.assertEqual([w["code"] for w in found if w["code"] == "behaviour-basis"], ["behaviour-basis"] * want)
+
+    def test_a_list_copied_from_another_study_is_refused(self):
+        for named in ("S-other", None, 5):
+            self.beh_path().write_text(json.dumps({"study": named, "behaviours": [self.beh()]}), encoding="utf-8")
+            before = self.snapshot()
+            for sub in ("check", "adopt", "synth"):
+                e = self.refused("bad-study", 1, self.run_cmd, sub)
+                self.assertNotIn("S-other", e.message + e.next)
+            self.assertEqual(self.snapshot(), before)
+        self.beh_path().write_text(json.dumps({"behaviours": [self.beh()]}), encoding="utf-8")
+        self.assertEqual(self.check()["errors"], [])  # a list that names no study is not a copy
 
 
 # ------------------------------------------------------------------------------------------------ copied text
@@ -646,6 +705,115 @@ class CopiedTextTest(Base):
                     chr(0x1D41A + ord(c) - 97) if c.islower() else c for c in COPY)}.items():
             with self.subTest(name):
                 self.assert_caught(self.beh(then=text))
+
+    def test_an_excerpt_is_source_and_a_behaviour_is_what_a_person_reads(self):
+        fr = "Votre rapport a été envoyé au gérant du chantier pour être approuvé"
+        ar = "تم إرسال التقرير الخاص بك إلى مدير الموقع للموافقة عليه في أقرب وقت"
+        en = "Your report\u2019s been sent to the site manager for approval \U0001f600"
+
+        def esc(t, form):
+            return "".join(c if c.isascii() else form(c) for c in t)
+        forms = {
+            "js": json.dumps, "braces": lambda t: esc(t, lambda c: "\\u{%x}" % ord(c)),
+            "wide": lambda t: esc(t, lambda c: "\\U%08x" % ord(c)),
+            "bytes": lambda t: "".join("\\x%02x" % ord(c) if c == " " else c for c in t),
+            "decimal": lambda t: esc(t, lambda c: "&#%d;" % ord(c)), "hex": lambda t: esc(t, lambda c: "&#x%x;" % ord(c)),
+            "named": lambda t: t.replace(" ", "&nbsp;").replace("é", "&eacute;"),
+            "twice": lambda t: t.replace(" ", "&amp;nbsp;"),
+            "percent": lambda t: "".join("%%%02X" % b for b in t.encode("utf-8")),
+            "percent twice": lambda t: t.replace(" ", "%2520"),
+            "lines": lambda t: t.replace(" ", "\\n"), "tabs": lambda t: t.replace(" ", "\\t"),
+            "slash": lambda t: t.replace(" ", " \\'"),
+            "tags": lambda t: "".join(f"<b class='zz{n}'>{w}</b> " for n, w in enumerate(t.split()))}
+        for text in (fr, ar, en):
+            for name, form in forms.items():
+                with self.subTest(name, text=text[:5]):
+                    self.assertNotEqual(form(text), text)
+                    for app, own in ((form(text), text), (text, form(text)), (form(text), form(text))):
+                        check = synth.CopyCheck([app], [], [])
+                        f = synth.read_fields(self.beh(then=own))
+                        self.assertEqual(check.behaviours([f]), {0: {"then"}})
+                        self.assertTrue(synth.CopyCheck([app], [], []).text(own))
+        self.make([fact("source.route", "POST /snags", excerpt=json.dumps(fr))], replace=True)
+        self.assert_caught(self.beh(then=fr))  # through the store as well
+        for odd in ("\\u{ffffffff}", "&#xffffffff;", "%ff%fe", "\\ud800", "&;", "<", "%", "\\", "<b", "&#", "\\u12"):
+            synth.decode(odd).encode("utf-8")  # nothing raises, nothing is left that cannot be written
+        self.assertEqual(synth.decode("\\u{110000}a"), "a")
+        self.assertEqual(synth.decode("a \u2028 b"), "a \u2028 b")
+        self.assertEqual(synth.decode("5 < 6 & 7 > 2, 100% sure"), "5   2, 100% sure")  # read as a tag; raw is compared too
+
+    def test_text_of_the_screen_is_no_identifier(self):
+        """M4: a key counts as a name in code only for the kinds that hold one."""
+        for kind in ("flow.screen", "flow.step", "web.i18n-key", "data.plist-key", "new.kind"):
+            self.ev = self.make([fact(kind, COPY)], replace=True)[kind, COPY]
+            self.write(self.beh(title=COPY, trigger={"kind": "screen", "key": COPY}))
+            message = self.check()["errors"][0]["message"]
+            self.assertIn("title", message, kind)
+            for field in ("title", "given", "when", "then", "mustNot"):
+                self.assert_caught(self.beh(**{field: COPY}))
+        wordy = "GET /a b c d e " + "f" * 40  # more words than an identifier has
+        self.ev = self.make([fact("source.route", wordy)], replace=True)["source.route", wordy]
+        self.assertEqual(self.codes(self.beh(then=wordy)), ["behaviour-copied-text"])
+        name = "GET /b c d e/" + "f" * 40
+        self.ev = self.make([fact("source.route", name)], replace=True)["source.route", name]
+        self.assertEqual(self.codes(self.beh(then=name)), [])
+
+    def test_text_in_the_data_of_a_record(self):
+        for data in ({"text": COPY}, {"a": [{"b": [COPY]}]}, {"text": COPY[:41]}):
+            self.ev = self.make([fact("web.flag", "zz", data=data)], replace=True)["web.flag", "zz"]
+            self.assert_caught(self.beh(then=COPY))
+        self.assertIn("only 1 long texts in their data were compared", self.run_cmd("check", json=False)[1])
+        self.make([fact("web.flag", "zz", data={"text": COPY[:39]}, claim=COPY, excerpt="x")], sid="S-short")
+        self.write(self.beh(then=COPY, evidence=[evidence.load(self.root, "S-short")[0]["id"]]), sid="S-short")
+        data = self.check(sid="S-short")  # a claim is not compared, and that is in the list of limits
+        self.assertEqual((data["errors"], data["compared"]["dataStrings"]), ([], 0))
+        self.assertTrue(any("claim" in x for x in synth.LIMITS_OF_CHECK))
+
+    def test_damaged_evidence_is_an_error_for_every_behaviour(self):
+        ids = self.make([fact("source.route", "GET /x"), fact("source.route", "GET /y", excerpt=COPY)], replace=True)
+        self.ev = ids["source.route", "GET /x"]
+        mine = self.make([fact("note.x", "k", excerpt="z")], sid="S-mine", own=True)["note.x", "k"]
+        items = self.beh(then=COPY), self.beh("B-two")
+        path = self.root / ".blueprint/studies/S-app/evidence.jsonl"
+        good = path.read_bytes()
+        whole = good.decode("utf-8")
+        name = ".blueprint/studies/S-app/evidence.jsonl"
+        lines = [json.loads(x) for x in whole.splitlines()]
+        for r in lines:
+            if r["key"] == "GET /y":
+                r["source"]["excerpt"] = [COPY]
+        listed = "".join(json.dumps(r) + "\n" for r in lines).encode("utf-8")
+        for data, want in ((whole.replace(COPY + '"', COPY).encode("utf-8"), "1 line(s) of " + name),
+                           (whole.encode("utf-16"), "line(s) of " + name), (listed, "1 line(s) of " + name),
+                           (good.replace(b"shutter", b"shutt\xffr"), name + " is not UTF-8 text"),
+                           (None, name + " is missing"), ("folder", name + " is a folder")):
+            with self.subTest(want):
+                path.unlink()
+                if data == "folder":
+                    path.mkdir()
+                elif data:
+                    path.write_bytes(data)
+                errors = [e for e in self.check(*items)["errors"] if e["code"] == "evidence-damaged"]
+                self.assertEqual([e["entry"].rsplit("/", 1)[1] for e in errors], ["B-one", "B-two"])
+                self.assertIn(want, errors[0]["message"])
+                self.assertIn("--replace", errors[0]["next"])
+                before = self.plan_path.read_bytes()
+                data = self.adopt(write=True)
+                self.assertEqual((data["features"], data["unknowns"], data["written"]), ([], [], False))
+                self.assertIn("evidence-damaged", data["skipped"][0]["reason"])
+                self.assertEqual(self.plan_path.read_bytes(), before)
+                self.write(self.beh(evidence=[mine]), sid="S-mine")
+                self.assertEqual(self.check(sid="S-mine")["errors"], [])  # it has nothing to do with that study
+                if path.is_dir():
+                    path.rmdir()
+                path.write_bytes(good)
+        path.write_text(whole.replace(COPY + '"', COPY), encoding="utf-8")
+        self.write(self.beh(evidence=[mine, self.ev]), sid="S-mine")  # cites the damaged study
+        self.assertEqual([e["code"] for e in self.check(sid="S-mine")["errors"]], ["evidence-damaged"])
+        path = self.root / ".blueprint/studies/S-mine/evidence.jsonl"
+        path.write_text(path.read_text(encoding="utf-8") + "{\n", encoding="utf-8")
+        self.write(self.beh(evidence=[mine]), sid="S-mine")
+        self.assertEqual(self.check(sid="S-mine")["errors"], [])  # the user's own app: nothing is compared
 
     def test_text_split_over_fields_and_behaviours(self):
         a, b, c = COPY[:22], COPY[22:44], COPY[44:]
@@ -741,7 +909,21 @@ class CopiedTextTest(Base):
         self.make([fact("source.route", "GET /plans", excerpt=f"{self.root / 'x.js'} " + COPY)], sid="S-none")
         self.write(self.beh(evidence=[evidence.load(self.root, "S-none")[0]["id"]], then=COPY), sid="S-none")
         self.assertEqual(self.check(sid="S-none")["errors"], [])  # no excerpt at all: documented as not caught
-        self.assertNotIn(synth.NOT_CAUGHT, self.run_cmd("check", sid="S-none", json=False)[1])
+        data = self.check(sid="S-none")
+        self.assertEqual([w["code"] for w in data["warnings"]], ["nothing-compared"])  # but it is said
+        self.assertEqual(data["compared"], {"records": 1, "excerpts": 0, "dataStrings": 0})
+        text = self.run_cmd("check", sid="S-none", json=False)[1]
+        self.assertIn("nothing was compared", text)
+        self.assertIn(synth.LIMITS_OF_CHECK[0], text)
+        self.assertEqual(self.adopt(sid="S-none")["compared"], data["compared"])
+        self.assertIn("nothing was compared", self.run_cmd("adopt", sid="S-none", json=False)[1])
+        self.make([fact("note.x", "k")], sid="S-mine", own=True)
+        self.write(self.beh(evidence=[evidence.load(self.root, "S-mine")[0]["id"]]), sid="S-mine")
+        data = self.check(sid="S-mine")
+        self.assertEqual((data["compared"], data["warnings"]), (None, []))  # the user's own app
+        for sub in ("check", "adopt"):
+            text = self.run_cmd(sub, sid="S-mine", json=False)[1]
+            self.assertNotIn("ompared", text)
 
     def test_what_synth_writes_passes(self):
         long = "org.example.snagging.TheVeryLongScreenNameOfTheSnagDetailEditorPageActivity"
@@ -764,9 +946,30 @@ class CopiedTextTest(Base):
         for text in ("Photographing a defect by its shutter button comes before giving it to a trade", COPY[:35],
                      " really ".join(" ".join(words[i:i + 4]) for i in range(0, len(words), 4))):
             self.assertEqual(self.copied(self.beh(then=text)), [])
-        for word in ("paraphrase", "translation", "shorter than 40", "no excerpt", "evidence keys"):
-            self.assertIn(word, synth.__doc__)
-            self.assertIn(word, synth.NOT_CAUGHT)
+        limits = "\n".join(synth.LIMITS_OF_CHECK)
+        for word in ("paraphrase", "translation", "another order", "shorter than 40", "no excerpt", "claim",
+                     "another evidence key", "does not cite", "next to each other", "look-alike", "escapes"):
+            self.assertIn(word, limits)
+        self.assertIn("LIMITS_OF_CHECK", synth.__doc__)
+
+    def test_plain_names_of_areas_are_no_copy(self):
+        nav = ("Dashboard", "Projects", "Snags", "Reports", "Settings", "Profile")
+        self.make([fact("source.route", "POST /snags", excerpt="const nav = " + json.dumps([w.lower() for w in nav]))],
+                  replace=True)
+        items = [self.beh(f"B-{n}", title=w, area=w.lower()) for n, w in enumerate(nav)]
+        self.assertEqual(self.copied(*items), [])
+        for n, w in enumerate(nav):
+            items[n] = self.beh(f"B-{n}", title=w, area="the menu")
+        self.assertEqual(len(self.copied(*items)), 6)  # titles that are not the names of their areas
+        self.make([fact("source.route", "POST /snags", excerpt="x" * 21 + " " + "y" * 21)], replace=True)
+        self.assert_caught(self.beh("B-1", area="x" * 21), self.beh("B-2", area="y" * 21))  # too long for a name
+
+    def test_the_clock_starts_with_the_first_comparison(self):
+        with mock.patch.object(safety, "Budget") as made:
+            check = synth.CopyCheck([COPY], [], [])
+            made.assert_not_called()
+            check.behaviours([])
+            made.assert_called_once()
 
     def test_a_check_that_cannot_finish_fails_closed(self):
         mine = self.make([fact("note.x", "k")], sid="S-mine", own=True)["note.x", "k"]
@@ -784,7 +987,9 @@ class CopiedTextTest(Base):
             def check_time(self):
                 self.n += 1
         for fn, want in ((lambda b: synth._windows(["x" * 50] * 2, ["x" * 50] * 3, b), 2 + 3 + 2),
-                         (lambda b: synth._Keys({"ab"}).delete("a" * 10000, b), 1 + 3)):
+                         (lambda b: synth._Keys({"ab"}).delete("a" * 200000, b), 4),
+                         (lambda b: synth.fold("a" * 200000, b.check_time), 4),
+                         (lambda b: synth.decode("&lt;" * 10000, b.check_time), 3)):
             count = Count()
             fn(count)
             self.assertEqual(count.n, want)  # every scan looks at the clock
@@ -834,11 +1039,24 @@ class CopiedTextTest(Base):
         self.assertEqual(k.delete("say get /a/b or get /a, get xxl", safety.Budget()), "say or , l")
         self.assertEqual(synth._Keys({"abc", "bcd"}).delete("abcd", safety.Budget()), "d")
         self.assertEqual(synth._Keys(()).delete("a  b", safety.Budget()), "a  b")
+        import random
+        rng = random.Random(3)
+        for _ in range(300):
+            known = {"".join(rng.choice("ab") for _ in range(rng.randrange(1, 9))) for _ in range(rng.randrange(1, 12))}
+            text, at, want = "".join(rng.choice("abc") for _ in range(60)), 0, ""
+            while at < len(text):
+                size = max((len(v) for v in known if text.startswith(v, at)), default=0)
+                want += "" if size else text[at]
+                at += size or 1
+            self.assertEqual(synth._Keys(known).delete(text, safety.Budget()), want)
+        with mock.patch.object(synth, "_PIECE", 3):
+            self.assertEqual(synth._Keys({"abcdef", "x"}).delete("1abcdef2x3", safety.Budget()), "123")
+            self.assertEqual(synth.fold("e\u0301 a b\ufb01 c"), "e a bfi c")
 
 
 class TimingTest(Base):
-    """No regular expression scans foreign text in these modules (test_no_regex says so); the scans that do are here,
-    each with its worst cases at 5 MiB, inside the 10 s bound of 6.2."""
+    """Every scan of foreign text in the two modules with its worst cases at 5 MiB, inside the 10 s bound of 6.2. The
+    regular expressions are here too: test_the_patterns_are_in_the_table says which there are."""
 
     BOUND = 10.0
 
@@ -848,9 +1066,24 @@ class TimingTest(Base):
         self.assertLess(time.monotonic() - started, self.BOUND, fn)
         return out
 
-    def test_no_regex(self):
-        for path in SOURCES:
-            self.assertNotRegex(path.read_text(encoding="utf-8"), r"(?m)^\s*(import re\b|from re\b)")
+    def test_the_patterns_are_in_the_table(self):
+        """The patterns run through safety.finditer (windows); re itself is called once, on 60 characters."""
+        used = [re.findall(r"safety\.finditer\((\w+)|\bre\.(\w+)\((\w+)", p.read_text(encoding="utf-8"))
+                for p in SOURCES]
+        self.assertEqual(used, [[("_ESCAPE", "", "")], [("rx", "", ""), ("", "match", "_HOLE")]])
+        self.assertIn("for rx in (_NAMED, _AUTH):", SOURCES[1].read_text(encoding="utf-8"))
+
+    def test_every_pattern_is_linear(self):
+        n = FIVE_MIB
+        for bit in ("<", "<a", "<" + "a" * 999, "&", "&a", "&#", "&amp;", "%2", "%41", "%25", "\\", "\\u", "\\u{", "\\u{1",
+                    "\\u0041", "&lt;b&gt;", "\\u005c"):
+            with self.subTest(bit):
+                self.timed(synth.decode, (bit * (n // len(bit) + 1))[:n])
+        for bit in ("token", "token ", "token-" + "a" * 40 + '"' * 4 + " " * 8, "pass", "secret_", "api key ", "cookie" + " " * 8,
+                    "authorization ", "authorization" + " " * 8 + "header" + " " * 8, "authorization basic ", "a", " ",
+                    "token={a} ", "token=<a> ", "%3a", "api_"):
+            with self.subTest(bit):
+                self.timed(adopt._credential, (bit * (n // len(bit) + 1))[:n])
 
     def test_every_scan_is_linear(self):
         excerpts = [COPY] + [("a" * n + "b" * 160)[:160] for n in range(160)]
@@ -862,6 +1095,21 @@ class TimingTest(Base):
                     form = self.timed(step, text)
                     self.timed(synth._windows, [form], [step(e) for e in excerpts], safety.Budget())
                 self.timed(synth._Keys({"a" * k for k in range(1, 9)} | {"aaaaaaaaaaaaaaab"}).delete, text, safety.Budget())
+        for keys, bit in (({"a" * k + "b" for k in range(4, 200)}, "a"), ({"a" * k for k in range(4, 200)}, "a" * 199 + "b"),
+                          ({f"get /api/v1/{c}{d}" for c in "abcdefghijklm" for d in "abcdefghijklmn"}, "get "),
+                          ({f"get /api/v1/{c}{d}" for c in "abcdefghijklm" for d in "abcdefghijklmn"}, "get /api/v1/")):
+            with self.subTest(bit[:9]):
+                self.timed(synth._Keys(keys).delete, (bit * (n // len(bit) + 1))[:n], safety.Budget())
+        self.timed(synth.fold, "\ufdfa" * (n // 3))  # one character that becomes eighteen; 5 MiB as UTF-8
+
+    def test_the_whole_check_at_one_mebibyte(self):
+        """A single field of 1 MiB copied from 1 MiB of the app, in the form that costs most: escapes on both sides."""
+        text = ("Votre rapport est envoy\\u00e9 %d&nbsp;" * 40000)[:FIVE_MIB // 5]
+        check = synth.CopyCheck([text], ["GET /api/v1/a"], [])
+        f = synth.read_fields(dict(then=text, id="B-one"))
+        started = time.monotonic()
+        self.assertEqual(check.behaviours([f]), {0: {"then"}})
+        self.assertLess(time.monotonic() - started, 60)
 
     def test_many_behaviours_citing_the_same_thousand_records(self):
         ids = sorted(self.make([fact("source.route", f"GET /r{i}/{{id}}", excerpt=f"line {i} " + "of the app " * 12)
@@ -916,7 +1164,9 @@ class AdoptTest(Base):
                  "evidenceAgainst": [], "from": "S-app/B-ask"}
         twin = dict(asked, id="U-close-a-snag-2", blocks=["F-trades"], **{"from": "S-app/B-high"})
         self.assertEqual(data, {"features": [first, second], "unknowns": [asked, twin], "skipped": [], "written": True,
-                                "problems": []})
+                                "refusal": None, "problems": [], "next": None, "filesWithoutFeature": [],
+                                "notChecked": {}, "unknown": 1, "unreadStudies": [],
+                                "compared": {"records": 1, "excerpts": 1, "dataStrings": 0}})
         self.assertEqual(list(data["features"][0]), list(first))  # the order of the fields too
         plan = self.read_plan()
         self.assertEqual((plan["features"], plan["unknowns"]), ([first, second], [asked, twin]))
@@ -983,7 +1233,8 @@ class AdoptTest(Base):
                 (self.beh("B-k", area="--"), "its area has no letter a to z and no digit to make a feature id from; "
                                              "rename the area in behaviours.json"),
                 (self.beh("B-l", area="認証", then="Use " + FT.SECRETS["aws-key"]),
-                 "its text holds a credential-like string; remove it from behaviours.json"),
+                 "its text holds a credential-like string (a known form, or a value after a name such as password or "
+                 "token); remove it from behaviours.json"),
                 (self.beh("B-f", status="candidate"), "status is candidate, not reviewed"),
                 (self.beh("B-g", status="rejected"), "status is rejected, not reviewed"),
                 (self.beh("B-h", status=["reviewed"]), "status is not reviewed"),
@@ -1097,6 +1348,11 @@ class AdoptTest(Base):
             e = self.refused("plan-invalid", 1, self.adopt, write=True)
             self.assertEqual((f"{n} planned files" in e.message, e.message.count("file src/"),
                               f"and {n - 5} more" in e.message, " more" in e.message), (True, 5, n > 5, n > 5))
+            self.assertEqual(self.adopt()["filesWithoutFeature"], [f"file src/{i}.js" for i in range(n)])  # all
+            self.assertNotIn("F-...", e.next)
+            self.assertIn('"features": ["F-snags"]', e.next)
+        data = self.adopt()
+        self.assertEqual((data["refusal"], data["next"]), ("plan-invalid", e.next))  # the way out in the preview too
         self.plan(roster=roster("lead"), features=[{"id": "F-old", "title": "T", "statement": "S", "kind": "add",
                                                     "owner": "ghost"}])
         self.assertTrue(self.adopt(write=True)["written"])  # an error the plan already had is not this change's
@@ -1104,6 +1360,48 @@ class AdoptTest(Base):
         e = self.refused("plan-invalid", 1, self.adopt, self.beh(basis="inferred"), write=True)
         self.assertNotIn("name no feature", e.message)
         self.assertIn("F-snags", e.message)
+        self.assertIn("rename the area in behaviours.json", e.next)
+        self.assertNotIn("files and patterns", e.next)
+
+    def test_two_areas_with_one_id(self):
+        a, b = "x" * 40 + " one", "x" * 40 + " two"
+        self.write(self.beh("B-1", area=a), self.beh("B-2", area=b), self.beh("B-3"))
+        before = self.snapshot()
+        data = self.adopt()
+        self.assertEqual((data["refusal"], data["filesWithoutFeature"]), ("area-clash", []))
+        self.assertIn(f"the areas {a}, {b} all give the feature id F-{'x' * 40}", data["problems"][0])
+        e = self.refused("area-clash", 1, self.adopt, write=True)
+        self.assertEqual((e.next, "validate:" in e.message), (data["next"], False))
+        self.assertEqual(self.snapshot(), before)
+        self.assertTrue(self.adopt(behaviour=["B-3"], write=True)["written"])  # the clash is not in this change
+        self.refused("area-clash", 1, self.adopt, behaviour=["B-1"], write=True)
+        for other in ("Snag  List", "snag-list", "SNAG LIST!"):  # one name, written in several ways
+            self.assertIsNone(self.adopt(self.beh("B-1", area="snag list"), self.beh("B-2", area=other))["refusal"])
+        for no in ({"status": "candidate"}, {"then": "Use " + FT.SECRETS["aws-key"]}):  # not adopted, so not named
+            self.assertIsNone(self.adopt(self.beh("B-1", area=a), self.beh("B-2", area=b, **no))["refusal"])
+
+    def test_what_could_not_be_checked_is_said(self):
+        limit = {self.ev: "time-limit"}
+        self.write(self.beh())
+        with mock.patch.object(evidence, "freshness_check", lambda *x, **k: ({self.ev: "unknown"}, limit)):
+            data = self.adopt()
+            self.assertEqual((data["notChecked"], data["unknown"], len(data["features"])), (limit, 0, 1))
+            self.assertIn("1 cited records were not checked for freshness (time-limit)",
+                          self.run_cmd("adopt", json=False)[1])
+        text = self.run_cmd("adopt", json=False)[1]
+        self.assertIn("The freshness of 1 cited records is unknown", text)
+        self.assertIn("Compared with the excerpts of 1 of 1 records.", text)
+        two = self.make([fact("note.x", "k"), fact("note.x", "l")], sid="S-two", own=True)
+        (self.root / ".blueprint/studies/S-two/study.json").write_text("{", encoding="utf-8")
+        self.write(self.beh(evidence=[self.ev, *two.values()]))
+        for data in (self.check(), self.adopt()):
+            self.assertEqual(data["unreadStudies"], ["S-two"])  # once, though two of its records are cited
+        self.assertIn("study.json of S-two cannot be used", self.run_cmd("adopt", json=False)[1])
+
+    def test_the_text_output_names_the_unknowns(self):
+        self.write(self.beh(basis="inferred"))
+        self.assertIn(f"\nunknown U-log-a-snag: Confirm: WHEN A user saves a snag THEN {OWN}\n",
+                      self.run_cmd("adopt", json=False)[1])
 
     def test_text_that_may_not_enter_the_plan(self):
         key = FT.SECRETS["aws-key"]
@@ -1122,6 +1420,39 @@ class AdoptTest(Base):
         self.assertNotIn("features", self.read_plan())
         self.assertEqual(self.adopt(self.beh(then="Line one\n\tline two"))["features"][0]["criteria"][0]["expected"],
                          "Line one\n\tline two")
+
+    def test_credentials_and_addresses_by_name(self):
+        at = "@"
+        named = ("Signs in with password=hunter2Secret!", "The password: Tr0ub4dor&3 is accepted",
+                 "Sends Authorization: Basic dXNlcjpodW50ZXIy", "Sends authorization header bearer dXNlcjpodW50ZXIy",
+                 "Sets Cookie: sid=1234", "PASSWD = x1", 'It posts {"api_key": "k1"}', "api-key%3Dk1", "clientSecret: k1",
+                 "access token : k1", "pin=1234", "password&#61;k1", "pass\\u0077ord: k1", "password: {k1}k2",
+                 "token=<k1", "session_id=5")
+        mails = ("Signs in as jane.doe" + at + "acme.example.com", "/u/jane.doe%40acme.example.com",
+                 "jane.doe&#64;acme.example.com", "jane.doe\\u0040acme.example.com")
+        key = FT.SECRETS["aws-key"]
+        for texts, why in ((named, "credential-like"), (mails, "e-mail address"), ((key[:4] + "\u200b" + key[4:],),
+                                                                                  "credential-like")):
+            for text in texts:
+                for field in ("title", "given", "then", "mustNot"):
+                    data = self.adopt(self.beh(**{field: text}), write=True)
+                    self.assertEqual((data["features"], len(data["skipped"])), ([], 1), text)
+                    self.assertIn(why, data["skipped"][0]["reason"], text)
+                    self.assertNotIn(text, json.dumps(data))
+        for fine in ("A wrong password shows an error", "The token expires after an hour", "password: {password}",
+                     "Sends Authorization: Bearer <access token>, then waits", "token=${TOKEN}", "Mentions @lead in a note",
+                     "The compass: north is up", "Cookies are kept", "The spin: fast", "Asks for the PIN"):
+            self.assertEqual(self.adopt(self.beh(then=fine))["skipped"], [], fine)
+
+    def test_line_breaks_and_format_characters(self):
+        for field in ("title", "area"):
+            for text in ("Log\n# Head", "Log\tit", "Log\rit"):
+                data = self.adopt(self.beh(**{field: text}))
+                self.assertIn("its title or area holds a line break", data["skipped"][0]["reason"])
+        for field in ("area", "title", "given", "when", "then", "mustNot"):
+            for c in "\u202e\u200b\u2066\u00ad\ufeff":
+                data = self.adopt(self.beh(**{field: f"Log{c} it"}))
+                self.assertIn("invisible format character", data["skipped"][0]["reason"], (field, ascii(c)))
 
     def test_text_is_judged_raw_and_as_json_writes_it(self):
         for json_only in (True, False):
@@ -1144,7 +1475,7 @@ class AdoptTest(Base):
         self.plan()
         long = [self.beh("B-0", title="t" * 230), parts[0], parts[1], parts[2]]
         self.assertEqual([f["id"] for f in self.adopt(*long)["features"]], ["F-other"])  # judged before the cut
-        with mock.patch.object(adopt, "_unfit", lambda root, *t: "cut" if any(len(x) == 300 for x in t) else None):
+        with mock.patch.object(adopt, "_unfit", lambda root, *t: "cut" if any(len(x) == 300 - len("Learned from study S-app: ") for x in t) else None):
             data = self.adopt(self.beh("B-0", title="t" * 280), self.beh("B-1"))  # and after it
             self.assertEqual({s["reason"] for s in data["skipped"]}, {"cut"})
         key = FT.SECRETS["slack"]
@@ -1282,8 +1613,10 @@ class EndToEndTest(Base):
         self.write(dict(b, status="reviewed"))
         r = self.cli("study", "check", "S-app", "--json")
         self.assertEqual((r.returncode, json.loads(r.stdout)["data"]["errors"][0]["code"]), (1, "behaviour-incomplete"))
-        self.write(dict(b, status="reviewed", then="The snag is returned", basis="observed", uncertainty="low"))
+        good = dict(b, status="reviewed", then="The snag is returned", basis="observed", uncertainty="low")
+        self.write(good, dict(good, id="B-copy", then=COPY))  # the control: a copy that must be left out
         r = self.cli("study", "adopt", "S-app", "--owner", "lead", "--write")
+        self.assertIn("skipped B-copy: study check: behaviour-copied-text", r.stdout)
         self.assertEqual(r.returncode, 0, r.stderr)
         r = self.cli("validate", "--json")
         found = json.loads(r.stdout)["data"]
@@ -1294,7 +1627,7 @@ class EndToEndTest(Base):
         for name in (".blueprint/blueprint.json", ".blueprint/log.jsonl", ".blueprint/studies/S-app/behaviours.json"):
             self.assertEqual(leaks(texts[name], machine), [], name)
             self.assertTrue(leaks(texts[name] + str(self.root), machine))  # the control: the scan would see one
-            self.assertNotIn(COPY, texts[name])
+            self.assertEqual(COPY in texts[name], "behaviours" in name, name)  # it stays where its author wrote it
         r = self.cli("study", "adopt", "S-app", "--owner", "ghost", "--json")
         self.assertEqual((r.returncode, json.loads(r.stdout)["error"]["code"]), (1, "unknown-roster"))
         self.assertNotIn("ghost", r.stdout)

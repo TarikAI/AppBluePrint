@@ -9,39 +9,74 @@ is read again and the change is computed on what it holds now, so an edit made m
 once, atomically, with the log line in the same hold. Nothing to adopt: nothing is written and nothing is logged, so a
 second run changes no byte.
 
-Text goes into the plan as the behaviour has it or not at all: a behaviour whose text holds a credential-like string, a
-path of this machine or a control character is skipped, never rewritten. The texts made by joining (the statement, the
-question) are judged as well, before and after they are cut. A change that would give the plan a new validation error
-is refused.
+Text goes into the plan as the behaviour has it or not at all: a behaviour whose text holds a credential, an e-mail
+address, a path of this machine, a control or format character or, in its title or area, a line break is skipped, never
+rewritten. The texts made by joining (the statement, the question) are judged as well, before and after they are cut.
+A change that would give the plan a new validation error is refused, and so is one that would put two areas into one
+feature because their names give the same id.
+
+Adopted is what the plan holds: a behaviour whose criterion was deleted from the plan by hand is adopted again by the
+next run, unless its status is set to rejected.
 """
 import json
+import re
 import sys
+import unicodedata
 
 from bp import core, evidence, features, unknowns
 from bp import plan as bplan
 from bp.core import BlueprintError, emit, run_hint
 from bp.migrate import plan_version
-from bp.study import safety, synth
+from bp.study import jsscan, safety, synth
 
 LEVEL_OF = {"endpoint": "integration", "ipc": "integration", "command": "integration", "route": "e2e",
             "screen": "e2e", "deeplink": "e2e", "event": "unit", "other": "unit"}
 TEXT_MAX = 300
 SHOWN = 5  # files, ids or errors a message names before "and N more"
 LAST_CRITERION = 999  # C[0-9]{1,3}
+CLASH = "area-clash"  # two areas whose names give one feature id
+# a name that announces a credential, then : or = and a value. Token forms are safety.SECRET_PATTERNS, not here.
+# Patterns as text: safety.finditer runs them window by window
+_NAMED = (r"""(?i)(?:passw(?:or)?d|passphrase|passcode|(?<![a-z])(?:pwd|pass|pin|otp)(?![a-z])|secret|token"""
+          r"""|api[_ -]?key|access[_ -]?key|private[_ -]?key|credential|authorization|cookie|session[_ -]?id)"""
+          r"""[\w-]{0,40}["'`\\]{0,4}\s{0,8}(?:[:=]|%3a|%3d)\s{0,8}["'`\\]{0,4}"""
+          r"""(?:(?:basic|bearer|digest|token)(?:\s{1,8}|(?![\w-])))?["'`\\]{0,4}"""
+          r"""(?!(?:basic|bearer|digest|token)(?![\w-]))([^\s,;.)])""")
+_AUTH = r"(?i)authorization\s{1,8}(?:header\s{1,8})?(?:basic|bearer|digest)\s{1,8}(\S)\S{7}"
+# what stands for a value: {token}, ${token}, {{ token }}, <your token>
+_HOLE = r"""(?:\$?\{{1,2}[\w .-]{1,40}\}{1,2}|<[\w .-]{1,40}>)(?=[\s.,;)"'`\\]|$)"""
 REVIEW = 'Next: review the draft features, plan their files, remove "draft", then run '
 
 
 # ------------------------------------------------------------------------------------------------ what may be adopted
 
+def _credential(text):
+    """Whether text holds a value after a name that announces a credential."""
+    for rx in (_NAMED, _AUTH):
+        for at, m in safety.finditer(rx, text):
+            value = at + m.start(1) - m.start()
+            if not re.match(_HOLE, text[value:value + 60]):
+                return True
+    return False
+
+
 def _unfit(root, *texts):
-    """Why texts may not go into the plan, or None: judged one by one, joined, and as JSON writes them."""
-    for t in (*texts, "".join(texts), " ".join(texts)):
-        if safety.scrub(t)[1] or safety.scrub(json.dumps(t))[1]:
-            return "its text holds a credential-like string; remove it from behaviours.json"
+    """Why texts may not go into the plan, or None: judged one by one, joined, as JSON writes them, and as a person
+    would read them (decoded, without format characters)."""
+    shown = [safety.clean_text("".join(c for c in t if unicodedata.category(c) != "Cf")) for t in texts]
+    whole = "".join(shown)  # a token may be cut in two; a name and its value are not glued to other words
+    for t in dict.fromkeys((*shown, whole, " ".join(shown), *map(synth.decode, shown))):
+        if safety.scrub(t)[1] or safety.scrub(json.dumps(t))[1] or t is not whole and _credential(t):
+            return ("its text holds a credential-like string (a known form, or a value after a name such as password "
+                    "or token); remove it from behaviours.json")
+        if jsscan.hide_emails(t) != t:
+            return "its text holds an e-mail address; remove it from behaviours.json"
     if evidence.typed_path(root, "\n".join(texts)):  # behaviours.json is typed by a person or an agent
         return "its text holds a path of this machine; remove it from behaviours.json"
     if any(synth.has_control(t, "\n\r\t") for t in texts):
         return "its text holds a control character; remove it from behaviours.json"
+    if any(unicodedata.category(c) == "Cf" for t in texts for c in t):
+        return "its text holds an invisible format character; remove it from behaviours.json"
     return None
 
 
@@ -54,7 +89,7 @@ def _uncertain(f):
 
 
 def judged_items(root, study, behaviours, resolvers):
-    """(items, CopyCheck): per behaviour its fields, its name, `early` (why it is no input at all) and `refused` (why
+    """(items, Judgement): per behaviour its fields, its name, `early` (why it is no input at all) and `refused` (why
     it may not be adopted). Everything here is done before the lock."""
     j = synth.judge(root, study, behaviours, resolvers)
     items, judged = [], {}
@@ -73,11 +108,25 @@ def judged_items(root, study, behaviours, resolvers):
             if words not in judged:
                 judged[words] = _unfit(root, *words)
             refused = judged[words]
+            if not refused and any(synth.has_control(f[k]) for k in ("area", "title")):
+                refused = "its title or area holds a line break or a tab; put it on one line in behaviours.json"
             if not refused and not any(c.isascii() and c.isalnum() for c in f["area"]):
                 refused = ("its area has no letter a to z and no digit to make a feature id from; rename the area in "
                            "behaviours.json")
         items.append({"name": j.names[i], "fields": f, "early": early, "refused": refused})
-    return items, j.copies
+    return items, j
+
+
+def _same_id(items):
+    """{feature id: the areas that give it} where areas with different names give one id. Case, spaces and punctuation
+    make no other name. Only areas that may stand in the plan are named."""
+    areas = {}
+    for item in items:
+        f = item["fields"]
+        if item["early"] is None and item["refused"] is None:
+            name = " ".join("".join(c if c.isalnum() else " " for c in f["area"].casefold()).split())
+            areas.setdefault("F-" + core.slug(f["area"]), {}).setdefault(name, safety.one_line(f["area"])[:80])
+    return {fid: sorted(names.values()) for fid, names in areas.items() if len(names) > 1}
 
 
 # ------------------------------------------------------------------------------------------------ the change (6.13)
@@ -146,9 +195,10 @@ def change(raw, study, items, owner, milestone, bad_text):
                     continue
                 made.append(_criterion(sid, number + len(made), f))
             used.append(item)
-        statement = f"Learned from study {sid}: " + "; ".join(i["fields"]["title"] for i in used)
+        titles, lead = "; ".join(i["fields"]["title"] for i in used), f"Learned from study {sid}: "
+        statement = lead + titles
         if not there:
-            why = bad_text(statement) or bad_text(statement[:TEXT_MAX])
+            why = bad_text(titles) or bad_text(titles[:TEXT_MAX - len(lead)])
             if why:
                 for item in used:
                     skip(item, why)
@@ -238,28 +288,44 @@ def _some(texts):
     return ", ".join(safety.one_line(t) for t in texts[:SHOWN]) + more
 
 
-def _new_errors(root, before, after):
-    """What a change adds to the errors of a plan (both as check_plan returns them), as texts: the files and patterns
-    that would lack a feature in one text with their number, every other error in its own."""
-    old = _errors(before, root)
-    new = {k: m for k, m in _errors(after, root).items() if k not in old}
-    bare = [entry for code, entry in new if code == "file-no-feature"]
-    return ([f"{len(bare)} planned files and patterns name no feature and are not infrastructure: {_some(bare)}"]
-            if bare else []) + [safety.one_line(m) for (code, _), m in new.items() if code != "file-no-feature"]
+class Refusal:
+    """What keeps a change out of the plan, for the preview and the write alike: code (None when nothing does),
+    problems (texts), files (every entry that would lack a feature) and next (the way out)."""
 
+    def __init__(self, root, before, after, out, clashes):
+        """before and after as check_plan returns them; clashes: _same_id() of the features the change touches."""
+        old = _errors(before, root)
+        new = {k: m for k, m in _errors(after, root).items() if k not in old}
+        ids = list(dict.fromkeys([f["id"] for f in out["features"]]
+                                 + [b for u in out["unknowns"] for b in u["blocks"]]))
+        self.files = [entry for code, entry in new if code == "file-no-feature"]
+        ways, self.problems = [], []
+        for fid, names in clashes.items():
+            self.problems.append(f"the areas {_some(names)} all give the feature id {fid}")
+        if clashes:
+            ways.append("in behaviours.json give those behaviours one area, or areas whose ids differ")
+        if self.files:
+            self.problems.append(f"{len(self.files)} planned files and patterns name no feature and are not "
+                                 f"infrastructure: {_some(self.files)}")
+            ways.append('in .blueprint/blueprint.json give each of those files and patterns the feature it serves, '
+                        f'such as "features": ["{ids[0]}"] (this adoption has {_some(ids)}), or "infrastructure": true')
+        taken = [safety.one_line(m) for (code, _), m in new.items() if code == "unknown-blocks"]
+        if taken:
+            self.problems += taken
+            ways.append("rename the area in behaviours.json: its feature id is the id of a phase or milestone")
+        rest = [safety.one_line(m) for (code, _), m in new.items() if code not in ("file-no-feature", "unknown-blocks")]
+        if rest:
+            self.problems += rest
+            ways.append("fix the errors named in .blueprint/blueprint.json")
+        self.code = CLASH if clashes else "plan-invalid" if self.problems else None
+        self.next = None
+        if ways:
+            self.next = f"{'; '.join(ways)}; then {core.AGAIN}, and after it: {run_hint(root, 'validate')}"
 
-def _way_out(root, out):
-    """How to make a refused change valid. No command marks files, so this is an edit, then a command that checks it."""
-    ids = _some(list(dict.fromkeys([f["id"] for f in out["features"]] + [b for u in out["unknowns"]
-                                                                         for b in u["blocks"]])))
-    return (f'in .blueprint/blueprint.json give each of those files and patterns "features": ["F-..."] (this adoption '
-            f'has {ids}) or "infrastructure": true, and fix any other error named; then {core.AGAIN}, and after it: '
-            + run_hint(root, "validate"))
-
-
-def _refuse_invalid(root, out, problems):
-    return BlueprintError("plan-invalid", f"the plan would no longer pass validate: {'; '.join(problems[:SHOWN])}; "
-                          "nothing was written", entry="blueprint.json", next=_way_out(root, out))
+    def error(self):
+        lead = "" if self.code == CLASH else "the plan would no longer pass validate: "
+        return BlueprintError(self.code, f"{lead}{'; '.join(self.problems[:SHOWN])}; nothing was written",
+                              entry="blueprint.json", next=self.next)
 
 
 def _wanted(args):
@@ -305,7 +371,8 @@ def command(sub, args, root):
         return raw, plan
 
     raw, plan = read_plan()  # refusals that need no hashing come first
-    items, copies = judged_items(root, study, behaviours, getattr(args, "resolvers", None))
+    items, j = judged_items(root, study, behaviours, getattr(args, "resolvers", None))
+    same_id = _same_id(items)
     if wanted:
         have = {i["name"] for i in items}
         items = [i for i in items if i["name"] in wanted]
@@ -317,7 +384,7 @@ def command(sub, args, root):
         if text not in verdicts:
             why = _unfit(root, text)
             try:
-                if not why and copies.text(text):
+                if not why and j.copies.text(text):
                     why = ("the titles of its area, read one after another, repeat text of the studied app; reword "
                            "them")
             except safety.Stop:
@@ -327,24 +394,27 @@ def command(sub, args, root):
 
     def compute(raw, plan):
         new, out = change(raw, study, items, args.owner, args.milestone, bad_text)
-        changed = bool(out["features"] or out["unknowns"])
-        return new, out, changed, _new_errors(root, plan, bplan.check_plan(new, root)) if changed else []
+        touched = {f["id"] for f in out["features"]} | {b for u in out["unknowns"] for b in u["blocks"]}
+        return new, out, bool(touched), Refusal(root, plan, bplan.check_plan(new, root) if touched else plan, out,
+                                                {k: v for k, v in same_id.items() if k in touched})
 
-    new, out, changed, problems = compute(raw, plan)  # also warms bad_text, so the hold below stays short
+    new, out, changed, refusal = compute(raw, plan)  # also warms bad_text, so the hold below stays short
     written = False
     if args.write and changed:
         with core.state_lock(root):
-            new, out, changed, problems = compute(*read_plan())
-            if problems:
-                raise _refuse_invalid(root, out, problems)
+            new, out, changed, refusal = compute(*read_plan())
+            if refusal.code:
+                raise refusal.error()
             if changed:
                 _write(root, new, {"event": "adopt", "study": sid, "features": [f["id"] for f in out["features"]],
                                    "unknowns": [u["id"] for u in out["unknowns"]]})
                 written = True
-    emit(args, args.cmd, dict(out, written=written, problems=problems), _lines(root, out, changed, written, problems))
+    emit(args, args.cmd, dict(out, written=written, refusal=refusal.code, problems=refusal.problems, next=refusal.next,
+                              filesWithoutFeature=refusal.files, **synth.open_data(j)),
+         _lines(root, out, changed, written, refusal, j))
 
 
-def _lines(root, out, changed, written, problems):
+def _lines(root, out, changed, written, refusal, j):
     def one(v):  # an existing draft is hand-edited, so its title or a criterion may be anything
         return safety.one_line(v) if isinstance(v, str) else ""
     lines = []
@@ -354,13 +424,14 @@ def _lines(root, out, changed, written, problems):
                   for c in _section(f, "criteria")]
     lines += [f"unknown {u['id']}: {one(u['question'])}" for u in out["unknowns"]]
     lines += [f"skipped {s['behaviour']}: {s['reason']}" for s in out["skipped"]]
+    lines += synth.open_lines(j) + ([synth.compared_line(j)] if j.compared else [])
     if written:
         lines.append(f"Written to blueprint.json: {len(out['features'])} features, {len(out['unknowns'])} unknowns.")
     elif changed:
         lines.append(f"Not written: {len(out['features'])} features, {len(out['unknowns'])} unknowns. Add --write to "
                      "write them into blueprint.json.")
-        if problems:
-            lines += [f"--write would refuse this: {p}" for p in problems] + ["To fix it: " + _way_out(root, out)]
+        if refusal.code:
+            lines += [f"--write would refuse this: {p}" for p in refusal.problems] + ["To fix it: " + refusal.next]
             return lines
     else:
         lines.append("Nothing to adopt; nothing was written.")
