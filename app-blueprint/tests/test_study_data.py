@@ -2804,6 +2804,12 @@ class ChildEndTest(ChildProject):
             self.assertEqual((study["coverage"]["stoppedBy"], self.keys("data.table")), (stopped, keys), code)
             self.assertLess(time.monotonic() - started, 30)
 
+    def test_a_child_that_ended_itself_first_is_a_time_limit(self):
+        path = self.sql("a.db", "CREATE TABLE t (a)")
+        with mock.patch.object(datafiles, "_CHILD", "raise SystemExit(75)"):
+            coverage = self.study(path)["coverage"]
+        self.assertEqual((coverage["stoppedBy"], coverage["skipped"]), ("time-limit", {}))
+
     def test_an_interpreter_that_is_not_an_absolute_path_is_not_started(self):
         for executable in ("python", os.path.join("bin", "python"), "", None):
             with mock.patch.object(datafiles.sys, "executable", executable), \
