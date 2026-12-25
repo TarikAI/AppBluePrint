@@ -511,7 +511,7 @@ def _certain_host(host):
     url = jsscan._split_url("x://" + host)
     numbers = host.split(".")
     return url is not None and (host.lower() == "localhost" or ":" in host or len(numbers) == 4 and all(
-        n.isascii() and n.isdigit() and len(n) < 4 and int(n) < 256 for n in numbers))
+        n.isascii() and n.isdigit() and int(n) < 256 for n in numbers))
 
 
 def _is_version(text):
@@ -529,10 +529,8 @@ def _without_user(name):
     """A name without "://", without the user part before its host. None when it cannot be told whether it has one, or
     where that ends: pkg@next.js is a package or a host behind a name."""
     first, slash, rest = name.partition("/")
-    if first in ("", ".", "..") or first[0] == "@":
-        return name
     user, at, host = first.rpartition("@")
-    if at and _certain_host(host):
+    if at and user and _certain_host(host):
         return None if "@" in rest else host + slash + rest
     prefix, colon, _ = first.partition(":")
     if colon and prefix not in _REGISTRIES and "@" in rest:       # the "/" can be one of the password
@@ -1400,9 +1398,9 @@ class _File:
         limits = [*self.limits, *limits]
         rid = self.em.emit(kind, key, claim, path=self.rel, digest=self.digest, data=data, limitations=limits,
                            coverage="partial" if limits else "complete", **extra)
-        if rid is not None and why == "folder":
+        if why == "folder":
             self.em._bare.add(rid)              # counted and said by the engine, as an excerpt it left out itself
-        elif rid is not None and why == "secret":
+        elif why == "secret":
             self.study.bare.add(rid)
 
     def spans(self):
@@ -1424,7 +1422,6 @@ class _File:
         found, pos = set(), self.src.line_start(start)[1]
         while pos <= end:
             if pos not in self.verdicts:
-                self.em.budget.check_time()
                 stop = self.text.find("\n", pos)
                 stop = stop if stop >= 0 else len(self.text)
                 named = evidence.names_folder(self.text[pos:stop], self.study.forms)

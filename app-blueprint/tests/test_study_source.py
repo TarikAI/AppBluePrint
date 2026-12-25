@@ -1197,7 +1197,7 @@ class LeakTest(Base):
                 ("bob:w@localhost/x", "localhost/x"), ("bob@localhost/x", "localhost/x"), ("bob:w@h.test:81/x", "h.test:81/x"), ("bob:w@10.0.0.1/x", "10.0.0.1/x"),
                 ("w@LOCALHOST", "LOCALHOST"), ("raw!bob:w@localhost/x", "raw!localhost/x"), ("npm:w@localhost/x", "localhost/x"), ("b:w!z@localhost/x", "localhost/x"),
                 *((x, None) for x in ("bob:w@h.test/x", "bob:p/w@localhost/x", "bob:p/@h.test/x", "bob:p/w@h.test:81/x", "w@intranet/x", "w@h.test/x", "bob:w%40localhost/x",
-                                      "bob:w@300.0.0.1/x", "bob:w@1.0.0.1.1/x", "w@localhost/a@b.test", "/go/bob:w@local/x", "https://h.test/bob:w@local/x", "https://bob:w/x", "https://bob:w/x@h.test", "https://bob:w%40h.test/x",
+                                      "bob:w@300.0.0.1/x", "bob:w@10.0.0.\u00b2/x", "w@localhost/a@b/c", "file://bob:w/x", "bob:w@1.0.0.1.1/x", "w@localhost/a@b.test", "/go/bob:w@local/x", "https://h.test/bob:w@local/x", "https://bob:w/x", "https://bob:w/x@h.test", "https://bob:w%40h.test/x",
                                       "raw:@s/p@w/x", "git@h.test:org/x", "x:y:w@h.test/x",
                                       # left out rather than given another name
                                       "pkg@next.js/x", "std@v1.co/x", "npm:pkg@next.js/x", "@s/pkg@next.js/x")),
@@ -1208,7 +1208,8 @@ class LeakTest(Base):
                 ("data:text/javascript;base64,QUJD", "data:text/javascript"), ("DATA:,x", "DATA:"), ("data:w", "data:"), ("data:text/w", "data:"), ("data:w/x,y", "data:"),
                 ("x!data:text/plain,w", "x!data:text/plain"), ("raw:data:,w", "raw:data:"), ("raw:DATA:image/svg+xml;utf8,w", "raw:DATA:image/svg+xml"),
                 ("data:text/home/w;base64,x", "data:"), ("data:text/,x", "data:"), ("data:text/a b,x", "data:"), ("data:text,x", "data:"), ("data:Text/HTML,x", "data:Text/HTML"),
-                ("https://h.test/data:text/plain,w", None), ("/data:id", "/data:id"), ("metadata:w", "metadata:w"), ("b:w@data:,x", None), ("./x?u=data:,w", "./x")):
+                ("https://h.test/data:text/plain,w", None), ("/data:id", "/data:id"), ("metadata:w", "metadata:w"), ("metadata:w,x", "metadata:w,x"), ("raw:data:w", "raw:data:"), ("bob:w@localhost/x!data:,x", "localhost/x!data:"),
+                ("https://u:p/w@h!data:,x", None), ("a?b=w!./c", "a"), ("a/{id}/b", "a/{id}/b"), ("@localhost/x", "@localhost/x"), ("@w@localhost/x", "localhost/x"), ("b:w@data:,x", None), ("./x?u=data:,w", "./x")):
             self.assertEqual(source._clean(name), want, name)
 
     def test_no_address_token_or_mail_of_the_target_is_stored(self):
@@ -1250,9 +1251,9 @@ class LeakTest(Base):
         self.assertNotIn(word, self.stored())
         self.assertFalse([n for n in self.cov["notes"] if "excerpt" in n])
         self.lane({"s.sql": f"create /* {word} */ table if not exists s.\"MyNotes\" (a text default $${word}$$, b text default E'it\\'s {word}');\n",
-                   "p.prisma": f'model A {{ // {word}\n  id Int @default("{word}")\n  @@map("Odd")\n}}\nview B {{\n}}'})
+                   "p.prisma": f'model A {{ // {word}\n  id Int @default("{word}")\n  @@map("Odd")\n}}\nview B {{\n}}\n    model C {{\n}}'})
         self.assertEqual({r["key"]: r["source"]["excerpt"] for r in self.recs if r["kind"] == "source.table"},
-                         {"mynotes": 'create table if not exists s."MyNotes"', "odd": 'model A { ... @@map("Odd")', "b": "view B {"})
+                         {"mynotes": 'create table if not exists s."MyNotes"', "odd": 'model A { ... @@map("Odd")', "b": "view B {", "c": "model C {"})
         self.assertNotIn(word, self.stored())
         routes = {
             "a.js": (f"this.app\n  .get(\n  '/x;s={word}/y?{word}', auth('{word}'), h)", "GET /x/y", "app .get( '/x/y'"),
@@ -1281,12 +1282,12 @@ class LeakTest(Base):
                "c.js": f"f({home}/, process.env.A)", "d.js": f"process.env.A // {self.root.as_posix()}/x", "e.py": f"'{home}'; getenv('A')",
                "f.js": f"process.env.A;{' ' * 5000}{home}", "g.js": f"app\n .get('/ok',\nh); // {home}\nprocess.env.B",
                "h.js": f"app // {home}\n .get('/no', h)", "i.sql": f"create table t (a int); -- {home}", "j.prisma": f'model M {{\n  @@map("m2") // {home}\n}}',
-               "k.py": f"@app.route('/p', x=1,\n methods=['PUT']) # {home}"}
+               "k.py": f"@app.route('/p', x=1,\n methods=['PUT']) # {home}", "l.js": f"app\n .get( // {home}\n '/l', h)"}
         self.lane(bad)
         rows = {(r["source"]["path"], r["key"]): r["source"]["excerpt"] for r in self.recs if r["source"]["line"]}
         self.assertEqual({k: v for k, v in rows.items() if v}, {("g.js", "GET /ok"): "app .get('/ok'", ("g.js", "B"): "process.env.B"})
-        self.assertEqual(len(rows), 12)
-        self.note("10 excerpts named a folder of this machine and were left out")
+        self.assertEqual(len(rows), 13)
+        self.note("11 excerpts named a folder of this machine and were left out")
         self.assertNotIn(self.LOGIN, self.stored())
         shutil.rmtree(self.repo)
         secret = {"a.js": f"process.env.A; f('{key}')", "b.js": f"process.env.A // {url}", "c.vue": f"process.env.A; '{key}'",
@@ -1296,9 +1297,12 @@ class LeakTest(Base):
                          {"a.js": None, "b.js": None, "c.vue": None, "d.js": None, "e.js": "process.env.A"})
         self.note("3 excerpts were left out: the line holds a credential-like string")
         shutil.rmtree(self.repo)
-        self.lane({"a.js": f"process.env.A; f('{key}') // {home}"})
-        self.note("1 excerpt named a folder of this machine and was left out")
+        self.lane({"a.js": f"process.env.A; f('{key}') // {home}", "b.js": f"app // {key}\n .get( // {home}\n'/b', h)", "c.js": f"app.get( // {key}\n'/c', h) // {home}"})
+        self.note("3 excerpts named a folder of this machine and were left out")
         self.assertFalse([n for n in self.cov["notes"] if "credential-like" in n])
+        with mock.patch.dict(safety.LIMITS, evidencePerKind=1):        # only a record that is kept counts
+            self.lane({"a.js": "".join(f"process.env.K{n}; f('{key}');" for n in range(3)), "b.js": "", "c.js": ""})
+        self.note("1 excerpt was left out: the line holds a credential-like string")
 
     def test_an_import_with_a_query_names_its_file(self):
         self.lane({"a.js": "import './b.svg?raw'; import './c?x=1'; import './no?x'", "b.svg": "", "c.js": ""})
