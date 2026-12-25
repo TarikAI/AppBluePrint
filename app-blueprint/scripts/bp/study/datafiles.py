@@ -191,8 +191,7 @@ class _Secrets:
     """The secret spans of one whole text, found once."""
 
     def __init__(self, text):
-        # the private helper is the one the other lanes use until the engine gives it a public name
-        self.spans = [(start, end) for start, end, _ in safety.Prepared(text)._secret_spans()]
+        self.spans = [(start, end) for start, end, _ in safety.Prepared(text).secret_spans()]
         self.starts = [start for start, _ in self.spans]
 
     def overlaps(self, start, end):

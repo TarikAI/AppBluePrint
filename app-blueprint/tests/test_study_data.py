@@ -902,12 +902,13 @@ service S {
 
 SECRETS = [FT.SECRETS[k] for k in ("aws-key", "google-api-key", "jwt", "stripe-live", "slack", "github-token")]
 SECRETS += [FT.SECRETS["bearer"], PEM]
+URL_SECRET = "db://u:" + FT.URL_PASSWORD + "@h"     # url-password: only the password is the secret
 
 
 def hostile_files():
     """Every secret pattern in names, defaults, comments, descriptions and examples of every format."""
     a, g, j, st, sl, gh, be, pem = SECRETS
-    flat = [a, g, j, st, sl, gh]
+    flat = [a, g, j, st, sl, gh, URL_SECRET]
     files = {}
     paths = {f"/x/{s}": {"get": {"operationId": s, "tags": [s], "description": s}} for s in flat}
     files["api.json"] = json.dumps({"openapi": "3", "info": {"description": pem + " " + be}, "paths": paths,
@@ -927,7 +928,7 @@ def hostile_files():
 
 class LeakTest(TempProject):
     def assert_clean(self, text):
-        for s in SECRETS + [FT.TOKEN, FT.PEM_BODY]:
+        for s in SECRETS + [FT.TOKEN, FT.PEM_BODY, FT.URL_PASSWORD]:
             for form in walk_strings(s):
                 self.assertNotIn(form, text, s[:6])
 
@@ -942,7 +943,7 @@ class LeakTest(TempProject):
         for name, text in hostile_files().items():
             self.put(name, text)
         self.sql("s.db", *[f'CREATE TABLE "{s}" ("{s}" "{s}" DEFAULT \'{s}\')'
-                           for s in SECRETS[:6]], f'CREATE TABLE p ("{PEM}" INT, "{FT.SECRETS["bearer"]}" TEXT)')
+                           for s in SECRETS[:6] + [URL_SECRET]], f'CREATE TABLE p ("{PEM}" INT, "{FT.SECRETS["bearer"]}" TEXT)')
         r = self.cli("study", "data", self.tmp / "target", "--id", "S-t", "--own")
         self.assertEqual(r.returncode, 0, r.stderr)
         r2 = self.cli("study", "data", self.tmp / "target", "--id", "S-u", "--own", "--json")
@@ -1121,6 +1122,7 @@ class MutationFuzzTest(TempProject):
 
 # every regex of the two modules: pattern -> (how, literal prefix, filler of its class, terminator)
 REGEX_CASES = {
+    r"\d+ records? that named a folder of this machine (?:was|were) not stored": ("fullmatch", "1", "1", "!"),
     r"\s+": ("match", " ", " ", "a"),
     r"[\w$]+": ("match", "a", "$", "!"),
     r"\w+": ("match", "a", "a", "!"),
@@ -1455,6 +1457,17 @@ class CompareTest(CompareBase):
         self.compare(replace=True)
         for r in self.records("S-a-vs-b"):
             self.assertEqual(compare.UNREAD_NOTE in r["limitations"], r["kind"] == "compare.added")
+
+    def test_a_fact_the_engine_refused_may_only_be_unread(self):
+        # the second file names a folder of this machine where the first does not: that record is not stored
+        def api(value):
+            return json.dumps({"openapi": "3.0.0", "paths": {"/a": {"get": {"operationId": value}}}})
+        for value, sid in (("readA", "S-a"), (str(self.tmp / "target"), "S-b")):
+            self.study(self.put("api.json", api(value)).parent, sid, replace=True)
+        self.assertEqual((self.facts("S-a") != {}, self.facts("S-b")), (True, {}))
+        self.compare(replace=True)
+        removed = [r for r in self.records("S-a-vs-b") if r["kind"] == "compare.removed"]
+        self.assertEqual([r["limitations"] for r in removed], [[compare.UNREAD_NOTE]])
 
     def test_damaged_lines_are_counted_and_said(self):
         self.versions()
@@ -1864,12 +1877,14 @@ SPLIT_SECRETS = [
 ]
 NAME_SECRETS = [FT.SECRETS[k] for k in ("aws-key", "google-api-key", "jwt", "stripe-live", "slack",
                                         "github-token", "bearer")] + SPLIT_SECRETS
+# url-password, with and without the separators a tokenizer cuts at
+NAME_SECRETS += ["db://u:" + p + "@h" for p in (FT.URL_PASSWORD, "fixtureurlpassword0000")]
 
 
 def fragments(secret):
     """The secret and every piece a tokenizer could make of it that is long enough to matter."""
     pieces = [p for p in re.split(r"[\s.\-]+", secret) if len(p) >= 10 and p != "PRIVATE"]
-    return [secret] + pieces
+    return [secret] + pieces + re.findall(r":([^:/@]{10,})@", secret)
 
 
 def name_files(secret, folder):

@@ -6,6 +6,7 @@ a damaged file is bad-study, and nothing is reported as gone when the side that 
 saying so.
 """
 import os
+import re
 import types
 
 from bp import core, evidence
@@ -28,6 +29,8 @@ ID_PART = 21
 STATEMENT_CUT = 180
 STATEMENT_READ = 2_000                  # a longer statement was not written by the tool
 SHOWN = 20
+# the note of a study whose engine refused records (Emitter.finish): those facts are missing from it
+REFUSED_NOTE = re.compile(r"\d+ records? that named a folder of this machine (?:was|were) not stored")
 BEHAVIOUR_FIELDS = ("given", "when", "then", "mustNot")
 PARTIAL_FILE_NOTE = "one of the studies did not read all of that file"
 TRUNCATED_NOTE = "one side was truncated; a missing fact may only be unscanned"
@@ -60,6 +63,9 @@ def _incomplete(study):
     truncated = coverage.get("truncated") is not False
     skipped = coverage.get("skipped")
     unread = not isinstance(skipped, dict) or any(k != "unsupported" for k in skipped)
+    notes = coverage.get("notes")
+    unread = unread or not isinstance(notes, list) or any(isinstance(n, str) and REFUSED_NOTE.fullmatch(n)
+                                                          for n in notes)
     return truncated, truncated or unread
 
 
@@ -95,7 +101,7 @@ def _source(rec):
     line, offset, excerpt = src.get("line"), src.get("offset"), src.get("excerpt")
     if not isinstance(artifact, str) or not artifact or "/" in artifact or "\\" in artifact:
         return None
-    if path is not None and not evidence._safe_rel(path):
+    if path is not None and not evidence.safe_rel(path):
         return None
     return {"artifact": artifact, "path": path,
             "line": line if type(line) is int and line >= 1 else None,
