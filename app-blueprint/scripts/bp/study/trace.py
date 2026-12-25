@@ -16,7 +16,7 @@ from pathlib import Path
 
 from bp import core, evidence
 from bp.core import BlueprintError
-from bp.study import engine, keys, safety
+from bp.study import engine, jsscan, keys, safety
 from bp.version import TOOL_VERSION
 
 KINDS = {"trace.file": "a file a traced seed uses, is used by, or is tested by"}
@@ -26,6 +26,7 @@ DEPTH_MAX = 6
 USED_BY_DEPTH = 2
 TEST_DEPTH = 2
 SEEDS_MAX = 20
+LINKS_MAX = 20         # route records a trace.file record links to
 SEED_LEN = 500
 PATH_MAX = 4096
 DEFINITION = r"\b(?:def|function|fn|class|func|const|let|var|interface|type|struct)\s+"  # then the seed, whole
@@ -50,19 +51,19 @@ def trace(root, seed, sid, depth=3):
     if isinstance(depth, bool) or not isinstance(depth, int) or not 1 <= depth <= DEPTH_MAX:
         raise _usage(f"--depth must be a whole number from 1 to {DEPTH_MAX}")
     seed = safety.clean_text(seed).strip() if isinstance(seed, str) else ""
-    if not seed or len(seed) > SEED_LEN or evidence._CONTROL.search(seed):
+    if not seed or len(seed) > SEED_LEN or evidence.CONTROL.search(seed):
         raise _usage(f"the seed must be one line of 1 to {SEED_LEN} characters: a route, a path, a symbol or a text")
     if evidence.machine_path(root, seed):  # a studied folder outside the project is not known here, nor is it searched
         raise _usage("the seed names a path on this machine; give a path relative to the studied folder")
     study = evidence.load_study(root, sid)
-    graph = _Graph(root, sid)
+    graph = _Graph(root, sid, study)
     records = [r for r in evidence.load(root, sid) if r.get("superseded") is not True]
     limits = list(graph.limits)
     coverage = study.get("coverage")
     if isinstance(coverage, dict) and coverage.get("truncated") is True:
         limits.append("the study was stopped by a limit, so its import graph may not be complete")
 
-    route_keys = _route_keys(graph, seed)
+    route_keys = _route_keys(graph, seed, limits)
     seeds = sorted(p for p, found in graph.routes.items() if route_keys & set(found))
     if not seeds:
         seeds = _path_seed(graph, study, seed)
@@ -83,7 +84,8 @@ def trace(root, seed, sid, depth=3):
     if missing:
         limits.append(f"{missing} imports of these files name no file of the target (packages, standard libraries or "
                       "files that are not there)")
-    shown = safety.final(seed)
+    # an e-mail address, a query value or a password in the seed is looked for and not stored (jsscan.mask)
+    shown = safety.final(jsscan.mask(seed))
     result = {"seed": shown, "files": files, "env": _touched(records, "source.env", inside),
               "tables": _touched(records, "source.table", inside), "limitations": limits}
     new = _records(sid, shown, files, records, route_keys, limits, cut)
@@ -101,10 +103,14 @@ def _usage(message):
 class _Graph:
     """graph.json, type-checked: only relative paths as the tool stores them, and text where text is expected."""
 
-    def __init__(self, root, sid):
+    def __init__(self, root, sid, study):
         self.path = evidence.study_dir(root, sid) / GRAPH
         self.stamp = _stamp(self.path)
         if self.stamp is None:
+            refused = _refused_graph(study)
+            if refused:
+                raise BlueprintError("target-unsupported", f"study {sid} has no import graph: {refused[0]}",
+                                     entry=f"study {sid}", next=refused[1])
             raise BlueprintError("target-unsupported", f"study {sid} has no import graph; run study source on its "
                                  "target first", entry=f"study {sid}",
                                  next="run study source on the studied folder, then run the same command again")
@@ -112,16 +118,16 @@ class _Graph:
         try:
             if stat.S_ISREG(self.stamp[0]) and self.stamp[1] > cap:
                 raise ValueError(f"is larger than {cap // safety.MIB} MiB")
-            data = evidence._read_bytes(self.path)
+            data = evidence.read_bytes(self.path)
             obj = evidence.loads(data.decode("utf-8")) if data is not None else None
         except UnicodeDecodeError:
-            raise evidence._bad_study(root, sid, GRAPH, "is not UTF-8 text") from None
+            raise evidence.bad_study(root, sid, GRAPH, "is not UTF-8 text") from None
         except ValueError as e:
             why = str(e)
-            raise evidence._bad_study(root, sid, GRAPH, why if why.startswith(("is ", "cannot ")) else
+            raise evidence.bad_study(root, sid, GRAPH, why if why.startswith(("is ", "cannot ")) else
                                       "is not valid JSON") from None
         if not isinstance(obj, dict):
-            raise evidence._bad_study(root, sid, GRAPH, "is not a JSON object")
+            raise evidence.bad_study(root, sid, GRAPH, "is not a JSON object")
         self.damaged, self._good, self._budget, stopped = False, {}, safety.Budget(), []
         self.imports, self.routes, self.unresolved, self.tests, self.files = {}, {}, {}, set(), set()
         try:
@@ -147,7 +153,7 @@ class _Graph:
             return False
         if v not in self._good:
             self._budget.check_time()
-            self._good[v] = (evidence._safe_rel(v) and v != "." and not evidence._DRIVE_PATH.search(v)
+            self._good[v] = (evidence.safe_rel(v) and v != "." and not evidence.DRIVE_PATH.search(v)
                              and safety.final(safety.clean_text(v)) == v)
         return self._good[v]
 
@@ -170,6 +176,23 @@ class _Graph:
         return out
 
 
+def _refused_graph(study):
+    """(why, what to do) when the notes of the study say that its graph was made and not stored, else None. The words
+    are ours: study.json is a file a user can edit, and its note stands there to be read."""
+    coverage = study.get("coverage")
+    notes = coverage.get("notes") if isinstance(coverage, dict) else None
+    for note in notes if isinstance(notes, list) else ():
+        if isinstance(note, str) and note.startswith(GRAPH + " ") and note.endswith(" was not stored"):
+            if " named a folder of this machine in " in note:
+                return ("it named a folder of this machine and was not stored; the notes of the study say where",
+                        "take the folder's path out of that file (or study a copy in another folder), run study source "
+                        "again, then run the same command again")
+            if " is larger than " in note:
+                return (f"it was larger than {safety.LIMITS['laneFileBytes'] // safety.MIB} MiB and was not stored",
+                        "run study source on a part of the folder, then trace in that study")
+    return None
+
+
 def _stamp(path):
     """What tells one version of a file from another, or None when nothing is there."""
     try:
@@ -185,19 +208,24 @@ def _template(path):
     return _PARAMETER.sub(r"{\1}", path)
 
 
-def _route_keys(graph, seed):
+def _route_keys(graph, seed, limits):
     """The route keys of the graph the seed names: the same path, whatever its parameters are called; a method, when
     given, must be the same or the route's must be ANY."""
     m = _ROUTE.fullmatch(seed)
     method = m.group(1).upper() if m and m.group(1) else None
     if m is None or method not in (None, "ANY") + keys.METHODS:
         return set()
-    path, out = _template(keys.path_template(m.group(2))), set()
-    for found in graph.routes.values():
-        for key in found:
-            has, _, where = key.partition(" ")
-            if _template(where) == path and (method is None or has in (method, "ANY")):
-                out.add(key)
+    path, out, budget = _template(keys.path_template(m.group(2))), set(), safety.Budget()
+    try:
+        for found in graph.routes.values():
+            for n, key in enumerate(found):
+                if not n & 255:
+                    budget.check_time()
+                has, _, where = key.partition(" ")
+                if _template(where) == path and (method is None or has in (method, "ANY")):
+                    out.add(key)
+    except safety.Stop as e:
+        limits.append(f"the search for the route was stopped by the {e.stoppedBy}")
     return out
 
 
@@ -316,7 +344,7 @@ def _digests(records):
     """{path: the digest the study's records give the file}."""
     out = {}
     for rec in records:
-        path, digest = _path_of(rec), evidence._digest_of(rec)
+        path, digest = _path_of(rec), evidence.digest_of(rec)
         if path is not None and digest is not None and rec["kind"] != "trace.file":
             out.setdefault(path, digest)
     return out
@@ -333,6 +361,9 @@ def _records(sid, seed, files, records, route_keys, limits, cut):
     seeds = {f["path"] for f in files if f["role"] == "seed"}
     links = sorted(r["id"] for r in records
                    if r["kind"] == "source.route" and r["key"] in route_keys and _path_of(r) in seeds)
+    if len(links) > LINKS_MAX:              # every record holds them all
+        limits.append(f"{len(links)} route records match the seed; each record links to the first {LINKS_MAX}")
+        links = links[:LINKS_MAX]
     old = sum(r["kind"] == "trace.file" for r in records)
     room = max(0, min(safety.LIMITS["evidencePerKind"] - old, safety.LIMITS["evidence"] - len(records)))
     if len(files) > room:
@@ -379,7 +410,7 @@ def _write(root, sid, graph, rel, result, new):
             raise BlueprintError("state-busy", f"study {sid} was written again while it was traced; nothing was "
                                  "written",
                                  entry=f"study {sid}", next=core.AGAIN)
-        folder = evidence._ensure_dir(root, sid)
+        folder = evidence.ensure_dir(root, sid)
         traces = folder / "traces"
         for path, name, good in ((folder / evidence.EVIDENCE_FILE, evidence.EVIDENCE_FILE, stat.S_ISREG),
                                  (traces, "traces", stat.S_ISDIR), (folder / rel, rel, stat.S_ISREG)):
