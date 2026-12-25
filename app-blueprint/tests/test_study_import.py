@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from urllib.parse import unquote
 from pathlib import Path
 from unittest import mock
 
@@ -464,7 +465,9 @@ class ReaFixtureTest(Project):
                 self.assertEqual(r["source"][k], v, f"{want['key']} {k}")
             self.assertEqual((r["coverage"], r["by"]), ("unknown", "import:rea"))
             if "limitations" in want:
-                self.assertEqual(r["limitations"], want["limitations"])
+                # the fixture still names the dropped link; a dropped link is now only counted
+                self.assertEqual(r["limitations"],
+                                 [importers.DROPPED.format(1) if x == FT.REA_DROPPED else x for x in want["limitations"]])
             for x in want.get("limitations_include", []):
                 self.assertIn(x, r["limitations"])
             if "links" in want:
@@ -544,13 +547,11 @@ class ReaBehaviourTest(Project):
         self.assertEqual([ids[x] for x in got["list_strings:1"]["links"]], ["list_strings:2"])
         two = got["list_strings:2"]
         self.assertEqual([ids[x] for x in two["links"]], ["list_strings:1", "list_strings:2"])
-        self.assertEqual(two["limitations"], [NOTE, "link ev-404 not in this bundle; dropped",
-                                              "link not understood; dropped", "link ev-bad not in this bundle; dropped"])
+        self.assertEqual(two["limitations"], [NOTE, "link not understood; dropped",
+                                              importers.DROPPED.format(2)])
         self.assertEqual(got["list_strings:4"]["limitations"], [NOTE, "link not understood; dropped"])
         self.assertEqual(got["list_strings:5"]["limitations"], [NOTE])
-        seven = got["list_strings:7"]["limitations"]
-        self.assertEqual(len(seven), 22)
-        self.assertEqual(seven[-1], "more links not in this bundle; dropped")
+        self.assertEqual(got["list_strings:7"]["limitations"], [NOTE, importers.DROPPED.format(200)])
 
     def test_links_past_the_cap(self):
         records = [rec(i) for i in range(1, 110)] + [rec(500, links=[f"ev-{i}" for i in range(1, 110)])]
@@ -1782,7 +1783,7 @@ class RepeatedRecordTest(Project):
         with mock.patch.object(engine.Emitter, "emit", refusing):
             _, got = self.rea([rec(1), rec(2, links=["ev-1"])])
         self.assertEqual([(r["key"], r["links"]) for r in got], [("list_strings:2", [])])
-        self.assertEqual(got[0]["limitations"], [NOTE, "link ev-1 not in this bundle; dropped"])
+        self.assertEqual(got[0]["limitations"], [NOTE, importers.DROPPED.format(1)])
 
     def test_a_stop_links_what_was_read(self):
         real, calls = importers._Rea._record, []
@@ -1798,7 +1799,7 @@ class RepeatedRecordTest(Project):
         got = {r["key"]: r for r in got}
         self.assertEqual(study["coverage"]["stoppedBy"], "time-limit")
         self.assertEqual(got["list_strings:2"]["links"], [got["list_strings:1"]["id"]])
-        self.assertEqual(got["list_strings:2"]["limitations"], [NOTE, "link ev-3 not in this bundle; dropped"])
+        self.assertEqual(got["list_strings:2"]["limitations"], [NOTE, importers.DROPPED.format(1)])
 
 
 def yml(**values):
@@ -2395,6 +2396,8 @@ REGEX_CASES = {  # pattern -> (prefix, filler, terminator)
     importers._ASSIGNED.pattern: [("a", "a", "!"), ("a=", "a", "/"), ("password", " ", "!"), ("a", "=", "a"),
                                   ("a", "\"", "!"), ("a", "]", "!")],
     importers._CAMEL.pattern: [("A", "A", "a"), ("a", "a", "!"), ("1", "1", "a")],
+    importers._AUTHORITY.pattern: [("//", "a", "!"), ("a", "a.", "!"), ("a.", "a", "!"), ("//", "//", "!"),
+                                   ("h.aa:", "1", "!"), (" ", "a.a ", "!")],
     importers._TOKEN_SEGMENT.pattern: [("a", "a", "!"), ("a1", "1", ":"), ("a1:", "a", "!")],
     importers._NAME.pattern: [("a", "a", "!")],
     importers._EMBEDDED.pattern: [("http://", "a", " "), ("h", "http:", "/"), ("h", "ttp", "!")],
@@ -2539,6 +2542,88 @@ class CommandTest(Project):
         self.assertEqual(json.loads(r.stdout)["error"]["code"], "target-unsupported")
         self.cli("import", bundle, "--from", "rea", code=3)
         self.assertEqual(leaks(self.stored(), machine_strings(self.tmp)), [])
+
+
+def encoded(path, rounds=1):
+    """path with the first character of its last segment percent encoded, so no folder is read in it as written."""
+    head, _, last = path.rstrip("/").rpartition("/")
+    out = "%%%02X" % ord(last[0]) if last[0].isascii() else last[0]
+    for _ in range(rounds - 1):
+        out = out.replace("%", "%25")
+    return head + "/" + out + last[1:]
+
+
+class SecondReviewTest(Project):
+    """The second review of the pull request."""
+
+    folders = SecondRoundTest.folders
+    spellings = SecondRoundTest.spellings
+
+    def assertNoFolderDecoded(self):
+        """The folders as plain text in anything stored, as written and percent decoded up to three times."""
+        text = self.stored()
+        for _ in range(4):
+            stored = text.lower().replace("\\\\", "/")
+            for folder in self.folders():
+                for form in evidence.path_forms(str(folder)) | self.spellings(folder):
+                    self.assertNotIn(form.rstrip("/\\").replace("\\", "/").lower(), stored, str(folder))
+            text = unquote(text)
+
+    def planted(self):
+        """Each known folder as a URL path may spell it, a file below it: written and encoded."""
+        out = []
+        for folder in self.folders():
+            path = str(folder).replace("\\", "/").rstrip("/")
+            path = "/" + path[0] + path[2:] if path[1:2] == ":" else path
+            path = path.replace(" ", "%20")
+            out += [path + "/build/x", encoded(path) + "/build/x", encoded(path, 3) + "/x",
+                    path.replace("/", "%2F") + "/x"]
+        return out
+
+    def test_the_text_of_a_dropped_link_is_not_stored(self):
+        links = self.planted() + ["ev-404", 7]
+        _, records = self.rea([rec(1, links=links)])
+        self.assertEqual(records[0]["limitations"], [NOTE, "link not understood; dropped",
+                                                     importers.DROPPED.format(len(links) - 1)])
+        self.assertNoFolderDecoded()
+
+    def test_no_folder_is_stored_however_it_is_encoded(self):
+        paths = self.planted()
+        urls = ["https://h.test" + p for p in paths] + ["https://h.test/%2F" + p.lstrip("/") for p in paths] \
+            + ["h.test" + p for p in paths]
+        records = [rec(1)]
+        for i, url in enumerate(urls):
+            records += [rec(10 * i + 2, url), rec(10 * i + 3, {"a": [url], url: 1}), rec(10 * i + 4, limitations=[url]),
+                        rec(10 * i + 5, limitations=["see " + url]), rec(10 * i + 6, authority=url),
+                        rec(10 * i + 7, operation="op", subject={"name": "n"},
+                            locations=[{"kind": "address", "address": url}])]
+        self.rea(records, [{"unknown_id": f"u{i}", "question": "what is " + url + " for"} for i, url in enumerate(urls)]
+                 + [{"unknown_id": url, "question": "q"} for url in urls])
+        self.assertNoFolderDecoded()
+        literals = "".join('a("%s");\n' % u for u in urls[:len(paths)] + ["/api" + p for p in paths])
+        links = "".join(intent('<data android:scheme="s" android:host="h" android:pathPrefix="%s"/>' % p)
+                        for p in paths)
+        self.tree("jadx", {"sources/a.java": literals, "resources/AndroidManifest.xml": manifest(
+            '<application><activity android:name=".A">%s</activity></application>' % links)})
+        self.assertNoFolderDecoded()
+        steps = [step(i, "click", target=u, screen="on " + u) for i, u in enumerate(urls)]
+        steps += [step(1000 + i, "navigate", url=u) for i, u in enumerate(urls[:len(paths)])]
+        steps.append(step(2000, requests=[request(u, requestShape={u: 1}) for u in urls]
+                          + [request("https://h.test/q?%s=1" % u) for u in paths]))
+        har = {"log": {"entries": [{"request": {"method": "GET", "url": u}, "response": {"status": 200}}
+                                   for u in urls[:len(paths)]]}}
+        self.cap(steps, har=har)
+        self.assertNoFolderDecoded()
+
+    def test_a_record_beside_one_with_a_folder_is_kept(self):
+        url = "https://h.test" + encoded(self.planted()[0].rsplit("/build/x", 1)[0]) + "/build/x"
+        _, records = self.rea([rec(1, {"u": url, "v": "https://h.test/fine"})])
+        self.assertEqual(records[0]["data"]["result"], {"u": "<path>", "v": "https://h.test/fine"})
+        _, records = self.cap([step(1, "click", target=url, screen="Home")])
+        got = by_kind(records)
+        self.assertEqual(list(got["flow.screen"]), ["Home"])
+        self.assertEqual(got["flow.step"]["1 click"]["limitations"], [capture.NO_LABEL])
+        self.assertNoFolderDecoded()
 
 
 if __name__ == "__main__":

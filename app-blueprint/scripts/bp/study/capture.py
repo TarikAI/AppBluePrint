@@ -203,6 +203,64 @@ def _looks_encoded(text):
             and any(c.isdigit() for c in text) and any(c.isupper() for c in text) and any(c.islower() for c in text))
 
 
+# '//host', or a host name before its path: what follows is also looked at alone, since a folder that is not on a drive
+# is not looked for behind a host name
+_AUTHORITY = re.compile(r"//[^/\\\s\"'<>`]{1,512}(?=/)"
+                        r"|(?<![\w.%-])(?:[\w-]{1,63}\.){1,10}[A-Za-z]{2,24}(?::[0-9]{1,5})?(?=/)")
+
+
+def names_machine(text, forms):
+    """True when a text names a folder of this machine (forms: evidence.known_folders): as written and percent decoded
+    (one to three rounds), and each time also with the host of every URL taken away."""
+    for _ in range(4):
+        if evidence.names_folder(text, forms) or evidence.names_folder(_AUTHORITY.sub("\n", text), forms):
+            return True
+        again = unquote(text)
+        if again == text:
+            break
+        text = again
+    return False
+
+
+class _Guard:
+    """The emitter as a lane uses it. A record any field of which names a folder of this machine is not stored: the
+    last word, after each field has been treated by its own rule."""
+
+    def __init__(self, em):
+        self.em = em
+        self.forms = evidence.known_folders(em.target.root, em.target.folders)
+        self.refused = 0
+
+    def __getattr__(self, name):
+        return getattr(self.em, name)
+
+    def holds(self, value):
+        """True when a string of value, keys included, names a folder of this machine."""
+        stack = [value]
+        while stack:
+            v = stack.pop()
+            if isinstance(v, str):
+                if names_machine(v, self.forms):
+                    return True
+            elif isinstance(v, dict):
+                stack.extend(v)
+                stack.extend(v.values())
+            elif isinstance(v, (list, tuple)):
+                stack.extend(v)
+        return False
+
+    def emit(self, kind, key, claim, **kwargs):
+        if self.holds([key, claim] + [kwargs.get(k) for k in ("data", "limitations", "artifact", "path")]):
+            self.refused += 1
+            return None
+        return self.em.emit(kind, key, claim, **kwargs)
+
+    def note_refused(self):
+        if self.refused:
+            self.em.note(f"{self.refused} records were not stored: a value names a folder of this computer",
+                         force=True)
+
+
 # ------------------------------------------------------------------------------------------------ JSON
 
 def _parse(text):
@@ -474,6 +532,8 @@ class _Flow:
         if text is None:
             return None
         kept = hide_assigned(hide_paths(text))
+        if self.em.holds(kept):
+            return None
         if kept != text or "<secret:" in kept or "****" in kept:
             self.replaced += 1
         return safety.one_line(redact(kept)) or None
@@ -509,12 +569,8 @@ class _Flow:
         if not host or len(host) > 255 or not all(c.isalnum() or c in ".-_:[]" for c in host):
             self.counts["urls"] += 1
             return ""
-        root, folders = self.em.target.root, self.em.target.folders
-
         def a_folder(route):
-            # with the host, and alone: a folder that is not on a drive is not looked for behind a host name
-            return evidence.machine_path(root, f"http://{host}{route}", folders) \
-                or evidence.machine_path(root, unquote(route), folders)
+            return self.em.holds([f"http://{host}{route}", route])
 
         if a_folder(path):
             self.counts["folder"] += 1
@@ -768,6 +824,7 @@ def run(target, em, opts):
         em.skip(".", "malformed", "the capture file changed while it was studied")
         return
     digest = target.digest_of(".", data)
+    em = _Guard(em)
     _secrets(em, text, _strings(doc, em.budget), digest, ".")
     flow = _Flow(em)
     requests = _Requests()
@@ -786,6 +843,7 @@ def run(target, em, opts):
             _har(em, flow, opts["har"])
     finally:
         flow.note()
+        em.note_refused()
 
 
 def _understood(step):

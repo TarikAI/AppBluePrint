@@ -25,6 +25,7 @@ from bp.study import engine, jsscan, keys, safety
 
 NOTE = "imported from rea; not re-checked by app-blueprint"
 BAD_LINK = "link not understood; dropped"
+DROPPED = "links to records that are not in this bundle, dropped: {}"
 DOCTYPE = "DOCTYPE or ENTITY refused"
 BY_TOOL = {"jadx": "decompiled by JADX", "apktool": "decoded by apktool"}
 SDK_PREFIXES = ("com/google/firebase", "com/facebook", "io/sentry", "com/stripe", "okhttp3", "retrofit2",
@@ -43,7 +44,6 @@ PIECE = 4 * 1024 * 1024   # a longer text is searched for secrets in pieces, the
 ROOM = 3200               # characters of a rea result kept, so data stays under 4,096 bytes
 DEPTH_MAX = 40
 LINKS_MAX = 100           # links kept per record
-DROPPED_MAX = 20          # dropped links named per record
 LIMITATIONS_MAX = 20
 VALUE_MAX = 512           # an attribute of a manifest; a longer one is not stored
 LINK_PRODUCT = 500        # scheme x host x path combinations of one intent filter
@@ -183,6 +183,64 @@ def _looks_encoded(text):
             and any(c.isdigit() for c in text) and any(c.isupper() for c in text) and any(c.islower() for c in text))
 
 
+# '//host', or a host name before its path: what follows is also looked at alone, since a folder that is not on a drive
+# is not looked for behind a host name
+_AUTHORITY = re.compile(r"//[^/\\\s\"'<>`]{1,512}(?=/)"
+                        r"|(?<![\w.%-])(?:[\w-]{1,63}\.){1,10}[A-Za-z]{2,24}(?::[0-9]{1,5})?(?=/)")
+
+
+def names_machine(text, forms):
+    """True when a text names a folder of this machine (forms: evidence.known_folders): as written and percent decoded
+    (one to three rounds), and each time also with the host of every URL taken away."""
+    for _ in range(4):
+        if evidence.names_folder(text, forms) or evidence.names_folder(_AUTHORITY.sub("\n", text), forms):
+            return True
+        again = unquote(text)
+        if again == text:
+            break
+        text = again
+    return False
+
+
+class _Guard:
+    """The emitter as a lane uses it. A record any field of which names a folder of this machine is not stored: the
+    last word, after each field has been treated by its own rule."""
+
+    def __init__(self, em):
+        self.em = em
+        self.forms = evidence.known_folders(em.target.root, em.target.folders)
+        self.refused = 0
+
+    def __getattr__(self, name):
+        return getattr(self.em, name)
+
+    def holds(self, value):
+        """True when a string of value, keys included, names a folder of this machine."""
+        stack = [value]
+        while stack:
+            v = stack.pop()
+            if isinstance(v, str):
+                if names_machine(v, self.forms):
+                    return True
+            elif isinstance(v, dict):
+                stack.extend(v)
+                stack.extend(v.values())
+            elif isinstance(v, (list, tuple)):
+                stack.extend(v)
+        return False
+
+    def emit(self, kind, key, claim, **kwargs):
+        if self.holds([key, claim] + [kwargs.get(k) for k in ("data", "limitations", "artifact", "path")]):
+            self.refused += 1
+            return None
+        return self.em.emit(kind, key, claim, **kwargs)
+
+    def note_refused(self):
+        if self.refused:
+            self.em.note(f"{self.refused} records were not stored: a value names a folder of this computer",
+                         force=True)
+
+
 # ------------------------------------------------------------------------------------------------ text
 
 def _no_files(path):
@@ -284,8 +342,9 @@ class _Result:
     addresses and URLs (host and path template) are kept, any other string is its length; under a credential name
     everything is replaced."""
 
-    def __init__(self, budget, room=ROOM):
+    def __init__(self, budget, room=ROOM, holds=lambda value: False):
         self.budget, self.room = budget, room
+        self.holds = holds  # names a folder of this machine
         self.cut = False
         self.replaced = False
         self.dropped = 0      # keys that held a secret
@@ -308,7 +367,8 @@ class _Result:
                 self.key_open = False
             return safety.PLACEHOLDER
         self.opens_key(value)
-        return clean(value)
+        out = clean(value)
+        return "<path>" if self.holds(out) else out
 
     def name(self, value):
         """A string of the result as stored: a name, a URL or its length."""
@@ -325,7 +385,9 @@ class _Result:
             out = safety.clean_text(value)
             scrubbed = safety.scrub(out)[0]
             url = _url(scrubbed)
-            if url is not None:
+            if self.holds(out):
+                out = "<path>"
+            elif url is not None:
                 out = hide_assigned(url)
             elif _looks_encoded(scrubbed):
                 out = "<encoded text not stored>"
@@ -529,6 +591,7 @@ class _Rea(_Lane):
         return self._read(data) is not None
 
     def run(self, target, em, opts):
+        em = _Guard(em)
         em.budget.started -= self._parsed  # the time limit includes the parse that detection did
         self._parsed = 0.0
         try:
@@ -560,6 +623,7 @@ class _Rea(_Lane):
                                             "number")):
                 if counts[name]:
                     em.note(text_.format(counts[name]), force=True)
+            em.note_refused()
 
     def _record(self, em, record, counts):
         """The emit arguments of one record, without links; None when it is not understood."""
@@ -618,7 +682,7 @@ class _Rea(_Lane):
                                                  _label(provider.get("version"), 40)) if x) or None}
         room = ROOM
         while True:
-            result = _Result(em.budget, room)
+            result = _Result(em.budget, room, em.holds)
             body = {"rea": meta, "result": result.walk(record.get("normalized_result"))}
             if address is not None:
                 body["address"] = address
@@ -628,7 +692,7 @@ class _Rea(_Lane):
         counts["keys"] += result.dropped
 
         listed = record.get("limitations")
-        kept, block = [], _Result(em.budget)  # a key block may run over several limitations
+        kept, block = [], _Result(em.budget, holds=em.holds)  # a key block may run over several limitations
         for i, x in enumerate(listed if isinstance(listed, list) else []):
             if len(kept) >= LIMITATIONS_MAX:
                 kept.append(f"{len(listed) - i} more rea limitations not kept")
@@ -688,23 +752,20 @@ class _Rea(_Lane):
         """(our ids, limitations) of a record's evidence_links (the second pass)."""
         if not isinstance(listed, list):
             return [], [BAD_LINK]
-        links, dropped, more = {}, {}, 0
+        links, dropped, more, gone = {}, {}, 0, 0
         for entry in listed:  # in memory already: bounded by the file, and run when the time is up too
             if isinstance(entry, dict):
                 entry = entry.get("evidence_id")
             if not isinstance(entry, str):
-                text = BAD_LINK
-            elif entry in ids:
-                if len(links) < LINKS_MAX or ids[entry] in links:
-                    links[ids[entry]] = None
-                else:
-                    more += 1
-                continue
-            elif len(dropped) < DROPPED_MAX:
-                text = f"link {_label(entry, 80) or '(blank)'} not in this bundle; dropped"
+                dropped[BAD_LINK] = None
+            elif entry not in ids:
+                gone += 1  # counted, never stored as text: it may be anything
+            elif len(links) < LINKS_MAX or ids[entry] in links:
+                links[ids[entry]] = None
             else:
-                text = "more links not in this bundle; dropped"
-            dropped[text] = None
+                more += 1
+        if gone:
+            dropped[DROPPED.format(gone)] = None
         if more:
             counts["links"] += 1
             dropped[f"more than {LINKS_MAX} links; the rest dropped"] = None
@@ -773,6 +834,7 @@ class _Android(_Lane):
             **{"secret.embedded": "a credential-like string embedded in a file"}), formats)
 
     def run(self, target, em, opts):
+        em = _Guard(em)
         state = {"packages": {}, "binary": 0, "too-large": 0, "other": 0, "literals": 0, "escaped": 0, "folder": 0, "partial": False,
                  "strings": None}
         finished = False
@@ -796,6 +858,7 @@ class _Android(_Lane):
             if not finished:
                 em.note(STOPPED, force=True)
             self.sdks(em, state, finished)
+            em.note_refused()
 
     def sdks(self, em, state, finished):
         partial = not finished or state["partial"] or bool(em.coverage["skipped"])  # anything not read
@@ -882,7 +945,7 @@ class _Android(_Lane):
             if value not in found or found[value][2] and not commented:
                 _, sep, rest = value.partition("://")
                 route = "/" + rest.partition("/")[2] if sep else value
-                if evidence.machine_path(em.target.root, unquote(route), em.target.folders):
+                if em.holds(route):
                     state["folder"] += 1
                     continue
                 appended = wanted is None and _APPEND.match(text, end) is not None
