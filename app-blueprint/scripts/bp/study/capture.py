@@ -1140,7 +1140,9 @@ def _har_entry(em, flow, i, entry, requests, pieces):
         if mime is None:
             continue
         # searched as written: a key's shape may need its capitals
-        if flow.holds_typed(mime) or safety.scrub(container["mimeType"].split(";", 1)[0])[1]:
+        if safety.scrub(container["mimeType"].split(";", 1)[0])[1]:
+            flow.counts["secrets"] += 1
+        elif flow.holds_typed(mime):
             flow.counts["typed"] += 1
         else:
             requests.endpoints[key][side].add(mime)

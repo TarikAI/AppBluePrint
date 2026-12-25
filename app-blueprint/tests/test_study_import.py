@@ -2189,6 +2189,14 @@ class BoundaryTest(Project):
             self.assertEqual("2 navigate h.test/orders/list" in by_kind(records)["flow.step"], not many, n)
             self.assertEqual(capture.MANY_VALUES in str(records), many, n)
 
+    def test_a_secret_in_a_mime_type_is_counted_as_one(self):
+        har = {"log": {"entries": [{"request": {"method": "GET", "url": "https://h.test/a"},
+                                    "response": {"status": 200, "content": {"mimeType": "x/" + HIDDEN["aws-key"]}}}]}}
+        study, _ = self.cap([step(1)], har=har)
+        notes = " ".join(study["coverage"]["notes"])
+        self.assertIn("credential-like", notes)
+        self.assertNotIn("typed in the flow", notes)
+
     def test_a_typed_value_left_out_of_a_mime_type_is_counted(self):
         har = {"log": {"entries": [{"request": {"method": "GET", "url": "https://h.test/a"},
                                     "response": {"status": 200, "content": {"mimeType": "x/Hunter22secret"}}}]}}
