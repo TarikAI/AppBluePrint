@@ -385,6 +385,8 @@ class FixtureTest(Project):
         for (kind, key), (line, excerpt) in want.items():
             r = one(records, kind, key)
             self.assertEqual((r["source"]["line"], r["source"]["excerpt"]), (line, excerpt))
+        self.assertEqual([r["source"]["excerpt"] for r in records if r["key"] == "electron-updater"
+                          and r["source"]["path"] == "main.js"], ['require("electron-updater"'])
         for r in records:
             text = FA.ELECTRON_FILES[r["source"]["path"]]
             self.assertEqual(r["source"]["digest"], evidence.sha256_bytes(text.encode()))
@@ -511,12 +513,12 @@ class FixtureTest(Project):
         self.put("own/resources/app.asar.unpacked/x.js", b"")
         self.put("own/resources/other/app/x.js", b"")
         self.assertFalse(desktop.detect(self.tmp / "in/own"))
-        self.assertEqual(len(run_lane(self.tmp / "in/own")[0]["missing"]), 1)
+        self.assertEqual(run_lane(self.tmp / "in/own")[0]["missing"], ["resources/app.asar or resources/app/"])
         self.put("file/resources/app", b"")  # a file named app, a folder named app.asar
         self.put("file/resources/app.asar/x", b"")
         self.assertFalse(desktop.detect(self.tmp / "in/file"))
         cov, records, _ = run_lane(self.tmp / "in/file")
-        self.assertEqual((records, cov["skipped"], len(cov["missing"])), ([], {}, 1))
+        self.assertEqual((records, cov["skipped"], cov["missing"]), ([], {}, ["resources/app.asar or resources/app/"]))
         self.assertTrue(desktop.detect(self.put("X.ASAR", b"")))
         self.assertFalse(desktop.detect(self.put("x.asar.txt", b"")))
         self.put("inner/a/Contents/resources/app/x", b"")
@@ -802,6 +804,8 @@ class ScriptTest(Project):
         self.assertEqual(one(records, "desktop.protocol", "th+3")["source"]["line"], 2)
         _, records = self.js("registerSchemesAsPrivileged([{ x: 'canary', scheme: 'two' }])")
         self.assertEqual(one(records, "desktop.protocol")["source"]["excerpt"], "scheme: 'two'")
+        _, records = self.js("registerSchemesAsPrivileged([\n{ x: 1,\nscheme: 'three' }])")
+        self.assertEqual(one(records, "desktop.protocol")["source"]["line"], 3)
         _, records = self.js("registerSchemesAsPrivileged([{ scheme: 'a' }, { scheme: 'b' }]);"
                              "registerSchemesAsPrivileged([{ scheme: 'c' }]); contextBridge.exposeInMainWorld('w', { x: 1 })")
         self.assertEqual(keys(records, "desktop.protocol"), ["a", "b", "c"])
