@@ -1179,7 +1179,7 @@ class PageTest(Project):
                                                               "noframes", "template")),
                      f"<template><template></template>{dead}</template>", f"<title></style>{dead}</title>",
                      f"<div data-x='{dead}'>", f'<div a=1 data-x = "{dead}" b>', f"<!-- {dead} -->", f"<!-- {dead} --!>",
-                     f"<!-- a > {dead} -->", f"<p title='<!--'>", "<p title=\"<textarea>\">", "<p title='<script>'>",
+                     f"<!-- a > {dead} -->", f"<!--!>{dead}-->", f"<!---!>{dead}-->", "<!----!>", f"<p title='<!--'>", "<p title=\"<textarea>\">", "<p title='<script>'>",
                      "<p it's>", "<p a=b'c>", "<p a='>' b=\"it's\">", "<!doctype html>", "<?xml version='1.0'?>", "</p a='<!--'>",
                      "<!-->", "<!--->", "<!---->", "a < b <3 </>", "<br/>", "<title/></title>", "<svg><title/><style/></svg>",
                      "<svg><title>a</title></svg>", "</template>", "</svg>", "<svg/>"):
@@ -1191,7 +1191,7 @@ class PageTest(Project):
         for tag in ("<script data-type='x'>", "<script data-src='a.js'>", "<script type>", "<script type=''>",
                     "<script type=module>", "<script type=\"Text/JavaScript\">", "<script type='&#109;odule'>",
                     "<script type='application/x-javascript'>", "<script language=JavaScript>", "<script a='>'>",
-                    "<script a=\"<!--\">", "<script/type=module>", "<script\n>", "<script type=module nomodule>",
+                    "<script a=\"<!--\">", "<script type=module language=vbscript>", "<script/type=module>", "<script\n>", "<script type=module nomodule>",
                     "<script type=module type=json>", "<script xtype=json x-src=b>", "<script a='type=json'>"):
             with self.subTest(tag=tag):
                 cov, records = self.page(f"{tag}{self.RUN}; fetch('/api/x')</script>")
@@ -1204,7 +1204,7 @@ class PageTest(Project):
         for tag, there in (("type=text/plain src=a.js", False), ("nomodule src=a.js", False), ("type=module src=a.js", True),
                            ("data-src=b.js src=a.js", True), ("src=a.js src=b.js", True), ("src = 'a.js'", True),
                            ("a='src=b.js' src=a.js", True), ("src='\na\n.js '", True),
-                           ("src='" + "a/../" * 500 + "a.js'", None), ("src='data:," + "x" * 3000 + "'", "url")):
+                           ("src='" + "a/../" * 500 + "a.js'", None), ("src='http%3A//h.example.test/a.js'", "url"), ("src='data:," + "x" * 3000 + "'", "url")):
             with self.subTest(tag=tag):
                 cov, records = self.page(f"<script {tag}></script>", **{"ui/a.js": "", "ui/b.js": ""})
                 self.assertEqual("renderer:ui/a.js" in keys(records, "desktop.process"), there is True)
@@ -1736,13 +1736,13 @@ class PrivacyTest(Project):
                           "path.join('./.', '/jordan7/p.js')", "'.//jordan7/p.js'", "path.join(__dirname, 'c:', 'jordan7')",
                           "path.join('file:', '', '', 'jordan7', 'p.js')", "path.join('C%3A', 'jordan7', 'p.js')",
                           "path.join(__dirname, '../../..', 'jordan7/p.js')", "'%2Fhome%2Fjordan7/p.js'",
-                          "path.join('https:', '//jordan7/p.js')", "path.join('u:jordan7', '@h/p.js')"):
+                          "path.join('https:', '//jordan7/p.js')", "path.join('user:jordan7', '@h/p.js')"):
                 with self.subTest(value=value):
                     cov, records = self.js("ipcMain.on('x');" + window("preload: " + value))
                     self.assertNotIn("jordan7", self.stored())
                     self.assertEqual((keys(records, "desktop.process"), len(cov["notes"])), ([], 1))
             for main in (".//jordan7/m.js", "./C:/jordan7/m.js", "./file:/jordan7/m.js", "../../jordan7/m.js", "C:jordan7/m.js",
-                         "%2Fhome%2Fjordan7%2Fm.js", ".\\\\jordan7\\m.js"):
+                         "%2Fhome%2Fjordan7%2Fm.js", ".\\\\jordan7\\m.js", "/jordan7/m.js", "C:/jordan7/m.js"):
                 with self.subTest(main=main):
                     cov, records = self.app({"package.json": json.dumps({"name": "a", "version": "1", "main": main})})
                     self.assertNotIn("jordan7", self.stored())
@@ -1999,6 +1999,9 @@ class LinearTest(Project):
             self.assertGreater(calls({"m.js": text}), plain + more, name)
         self.assertGreater(calls({"m.js": "".join(f"ipcMain.on('{i}');" for i in range(300))}), base + 599)
         self.assertGreater(calls({"p.html": "<script>1</script>" * 300}), base + 299)
+        page = calls({"p.html": ""})
+        self.assertGreater(calls({"p.html": "<b>" * 5120}), page + 18)
+        self.assertGreater(calls({"p.html": "<a c='' " + "b " * 5120 + ">"}), page + 3)
         self.assertGreater(calls({"package.json": package(dependencies={str(i): 1 for i in range(2560)})}),
                            calls({"package.json": package()}) + 9)
 

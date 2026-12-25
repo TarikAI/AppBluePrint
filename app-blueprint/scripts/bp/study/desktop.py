@@ -1726,7 +1726,7 @@ def _loads(f, source, offset):
     if not path:
         return False
     name, rooted = _decoded(path), path.startswith("/")
-    if f.strays(path, rooted) or (name.startswith("/") and not rooted):
+    if f.strays(path, rooted):
         f.leave("local")
         return True
     if path.startswith("//") or ":" in path.partition("/")[0] or _url(name):
