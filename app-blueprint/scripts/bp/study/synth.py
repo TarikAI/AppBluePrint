@@ -31,6 +31,7 @@ Evidence of an app that is not the user's own and that cannot be read whole is a
 a check that cannot finish inside its time limit (fail closed). When there was nothing to compare with, a warning says
 so.
 """
+import array
 import bisect
 import html
 import os
@@ -379,7 +380,8 @@ _FOLD, _LETTERS = _Fold(), _Letters()
 
 # as text: safety.finditer runs it window by window
 _ESCAPE = (r"""\\u\{[0-9A-Fa-f]{1,8}\}|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|\\x[0-9A-Fa-f]{2}"""
-           r"""|(?:\\\\){1,500}|\\[ntrbfv0'"`/]|&(?:#[0-9A-Za-z]|[A-Za-z][0-9A-Za-z])[0-9A-Za-z]{0,30};?"""
+           r"""|(?:\\\\){1,500}|(?:\\[ntrbfv0]){1,500}|(?:\\['"`/]){1,500}"""
+           r"""|&(?:#[0-9A-Za-z]|[A-Za-z][0-9A-Za-z])[0-9A-Za-z]{0,30};?"""
            r"""|(?:%[0-9A-Fa-f]{2}){1,300}|<[^<>]{1,1000}>""")
 _ROUNDS = 5         # escapes inside escapes ("&amp;nbsp;", "%2520") that decode() undoes
 _PIECE = 64 * 1024  # characters handled between two looks at the clock
@@ -396,9 +398,7 @@ def _unescaped(s):
     if s[1] in "uUx":  # _ESCAPE matches these only with their digits
         code = int(s[2:].strip("{}"), 16)
         return chr(code) if code < 0x110000 else ""
-    if s[1] == "\\":  # a run of escaped backslashes
-        return s[1::2]
-    return " " if s[1] in "ntrbfv0" else s[1]
+    return " " if s[1] in "ntrbfv0" else s[1::2]  # a run of blanks, or of escaped quotes or backslashes
 
 
 def decode(text, clock=lambda: None):
@@ -512,13 +512,14 @@ def _windows(docs, corpus, budget):
     of the corpus are kept in a set and looked up: only those whose block has the same 10 characters before it, or
     after it, as in docs (every window has 10 on one side of its block)."""
     half, side, before = WINDOW // 2, WINDOW // 4, WINDOW // 2 - 1
-    blocks, first, again, near, known, found = set(), {}, set(), set(), set(), []
+    blocks, first, near, seen, known, places, found = set(), {}, set(), set(), set(), [], []
     for text in docs:
         budget.check_time()
         blocks.update(text[i:i + half] for i in range(0, len(text) - half + 1, half))
     for text in corpus:
         budget.check_time()
-        for i in [i for i in range(len(text) - half + 1) if text[i:i + half] in blocks]:
+        places.append(array.array("Q", [i for i in range(len(text) - half + 1) if text[i:i + half] in blocks]))
+        for i in places[-1]:
             block = text[i:i + half]
             if block not in first or first[block][1] < before <= i:  # better one with room before it
                 first[block] = (text, i)
@@ -535,24 +536,26 @@ def _windows(docs, corpus, budget):
                     runs.append((p - back, end))
                 if back < min(before, p) or end < min(p, last):
                     left.append(p)
-                    again.add(block)
                     near.update((text[max(0, p - side):p + half], text[p:p + half + side]))
                 p = max(p, end - end % half)  # the blocks up to there are settled
             p += half
         found.append((runs, left))
-    for text in corpus if again else ():
+    for text, at in zip(corpus, places) if near else ():
         budget.check_time()
         left = right = 0  # the next window to keep of those that reach further to the left, or to the right
-        for i in [i for i in range(len(text) - half + 1) if text[i:i + half] in again]:
+        for i in at:
             if text[max(0, i - side):i + half] in near:
+                seen.add(text[max(0, i - side):i + half])
                 start, left = max(left, i - before), max(left, min(i - side, len(text) - WINDOW) + 1)
                 known.update(text[s:s + WINDOW] for s in range(start, left))
             if text[i:i + half + side] in near:
+                seen.add(text[i:i + half + side])
                 start, right = max(right, i - side), max(right, min(i, len(text) - WINDOW) + 1)
                 known.update(text[s:s + WINDOW] for s in range(start, right))
     out = []
     for text, (runs, left) in zip(docs, found):
         budget.check_time()
+        left = [p for p in left if text[max(0, p - side):p + half] in seen or text[p:p + half + side] in seen]
         starts = [s for p in left for s in range(max(0, p - before), min(p, len(text) - WINDOW) + 1)
                   if text[s:s + WINDOW] in known]
         done = 0

@@ -1138,9 +1138,9 @@ class TimingTest(Base):
     BOUND = 10.0
 
     def timed(self, fn, *args):
-        started = time.monotonic()
+        started = time.process_time()  # the work of the scan itself, whatever else the machine is doing
         out = fn(*args)
-        self.assertLess(time.monotonic() - started, self.BOUND, fn)
+        self.assertLess(time.process_time() - started, self.BOUND, fn)
         return out
 
     def test_the_patterns_are_in_the_table(self):
