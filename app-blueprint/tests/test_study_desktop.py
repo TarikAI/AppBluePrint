@@ -198,7 +198,7 @@ class ReaderTest(Project):
     def test_the_limits_are_these(self):
         self.assertEqual((asar.DEPTH, asar.NAME_MAX, asar.PATH_MAX, asar.JSON_VALUES), (64, 255, 1024, 2_000_000))
         self.assertEqual((desktop.NAME_MAX, desktop.DEPENDENCIES_BYTES, desktop.OBJECT_MAX, desktop.SHARE,
-                          desktop._TAG_MAX), (200, 3000, 2 ** 20, 4, 8192))
+                          desktop.FACTS_MAX, desktop._VALUE_MAX), (200, 3000, 2 ** 20, 4, 10_000, 2048))
         self.assertEqual([f[0] for f in asar.iter_files(raw_asar({"files": {"a": 1, "b": entry()}}), safety.Budget())],
                          ["b"])  # without a skip function
 
