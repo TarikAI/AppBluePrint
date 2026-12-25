@@ -1926,9 +1926,9 @@ class OneLineTest(Project):
         for name, text in dict({rel: unit * (size // len(unit))}, **(extra or {})).items():
             path = self.put(f"{root.name}/{name}", text)
             path.read_bytes()  # a system that scans a new file does it now, not inside the time taken
-        started = time.monotonic()
+        started = time.process_time()  # the work of this process: what else the machine does is not counted
         study, records = self.study(lane, root)
-        self.assertLess(time.monotonic() - started, 10, unit)
+        self.assertLess(time.process_time() - started, 10, unit)
         self.assertEqual((study["coverage"]["stoppedBy"], study["coverage"]["skipped"]), (None, {}), unit)
         return by_kind(records)
 
@@ -2172,6 +2172,53 @@ class SchemeTest(Project):
             self.assertEqual(links["good://"]["coverage"], "partial", bad)
             self.assertIn("some values of the manifest were not read", links["good://"]["limitations"], bad)
             self.assertEqual(list(records["mobile.screen"]), ["com.x.A"], bad)
+
+
+class BoundaryTest(Project):
+    def test_500_distinct_typed_values_are_searched_and_501_close_the_names(self):
+        for n, many in ((500, False), (501, True)):
+            steps = [step(1, "select", value=["v%04d" % i for i in range(n)]),
+                     step(2, "navigate", url="https://h.test/orders/list")]
+            study, records = self.cap(steps)
+            self.assertEqual("2 navigate h.test/orders/list" in by_kind(records)["flow.step"], not many, n)
+            self.assertEqual(capture.MANY_VALUES in str(records), many, n)
+
+    def test_a_typed_value_left_out_of_a_mime_type_is_counted(self):
+        har = {"log": {"entries": [{"request": {"method": "GET", "url": "https://h.test/a"},
+                                    "response": {"status": 200, "content": {"mimeType": "x/Hunter22secret"}}}]}}
+        study, _ = self.cap([step(1, "type", value="Hunter22secret")], har=har)
+        quiet, _ = self.cap([step(1, "type", value="Hunter22secret")])
+        self.assertEqual(len(study["coverage"]["notes"]), len(quiet["coverage"]["notes"]) + 1)
+
+    def test_type_steps_into_different_fields_are_learned_joined_too(self):
+        _, records = self.cap([step(1, "type", value="Hunt", target="one"), step(2, "type", value="er22", target="two"),
+                               step(3, "click", target="greet Hunter22")])
+        self.assertNotIn("hunter22", self.stored().lower())
+        self.assertIn("3 click greet <typed:8 chars>", by_kind(records)["flow.step"])
+
+    def test_comments_and_null_in_apktool_yml(self):
+        text = ("sdkInfo:\n# a comment at the margin\n\n  minSdkVersion: 21\n  targetSdkVersion: null\n"
+                "versionInfo:\n  versionName: ''\n  versionCode: 7\n")
+        _, records = self.tree("apktool", {"apktool.yml": text,
+                                           "AndroidManifest.xml": manifest("", 'package="com.x"')})
+        data = by_kind(records)["mobile.package"]["com.x"]["data"]
+        self.assertEqual(data, {"versionName": None, "versionCode": 7, "minSdk": 21, "targetSdk": None})
+
+    def test_a_repeated_escaped_literal_is_counted_each_time(self):
+        code = 'a = "/api/d\\q";\n' * 3 + 'b = "\\u002fapi/' + "".join("\\u%04x" % ord(c) for c in HIDDEN["aws-key"]) + '";\n'
+        study, _ = self.tree("jadx", {"sources/A.java": code + code.split("\n")[3] + "\n"})
+        self.assertIn("3 literals with an escape were not read as endpoints", study["coverage"]["notes"])
+        self.assertIn("2 literals or names held a credential-like string and were not recorded",
+                      study["coverage"]["notes"])
+
+    def test_each_kind_of_replacement_is_said(self):
+        for result in ({"a sentence as a key": 1}, {"password": "x"}, {"n": 1}):
+            _, records = self.rea([rec(1, result)])
+            self.assertEqual(importers.REPLACED in records[0]["limitations"], result != {"n": 1}, result)
+        long = self.put("long.json", '{"evidence_format": 2, "records": [{"operation": "o", "subject": {"name": "a"}, '
+                        '"normalized_result": [%s]}]}' % ("9" * 5000))
+        _, records = self.study("rea", long)
+        self.assertIn(importers.REPLACED, records[0]["limitations"])
 
 
 class CommandOutputTest(Project):
