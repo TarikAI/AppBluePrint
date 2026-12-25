@@ -1059,7 +1059,8 @@ class CopiedTextTest(Base):
 
             def check_time(self):
                 self.n += 1
-        for fn, want in ((lambda b: synth._windows(["x" * 50] * 2, ["x" * 50] * 3, b), 2 + 3 + 2),
+        for fn, want in ((lambda b: synth._windows(["x" * 50] * 2, ["x" * 50] * 3, b), 2 + 3 + 2 + 3 + 2),
+                         (lambda b: synth._windows(["z" * 50], ["x" * 50] * 3, b), 1 + 3 + 1 + 1),
                          (lambda b: synth._Keys({"ab"}).delete("a" * 200000, b), 4),
                          (lambda b: synth.fold("a" * 200000, b.check_time), 4),
                          (lambda b: synth.decode("&lt;" * 10000, b.check_time), 3)):
@@ -1096,12 +1097,15 @@ class CopiedTextTest(Base):
     def test_windows_finds_what_a_plain_search_finds(self):
         import random
         rng = random.Random(5)
-        for _ in range(150):
-            corpus = ["".join(rng.choice("ab") for _ in range(rng.randrange(0, 160))) for _ in range(4)]
+        for n in range(900):
+            corpus = ["".join(rng.choice("abcdefgh" if n % 3 else "ab") for _ in range(rng.randrange(0, 160))) for _ in range(4)]
             docs = []
             for _ in range(3):
                 src = rng.choice(corpus)
                 at = rng.randrange(0, len(src) + 1)
+                if n % 2:  # pieces of the corpus in another order: blocks known, windows not
+                    docs.append("".join(src[a:a + rng.randrange(15, 60)] for a in [at, at // 2, at // 3, 0]))
+                    continue
                 docs.append("".join(rng.choice("abc") for _ in range(rng.randrange(0, 30)))
                             + src[at:at + rng.randrange(0, 90)] + "c" * rng.randrange(0, 5))
             want = [[s for s in range(len(d) - 39) if any(d[s:s + 40] in c for c in corpus)] for d in docs]
@@ -1173,6 +1177,16 @@ class TimingTest(Base):
                           ({f"get /api/v1/{c}{d}" for c in "abcdefghijklm" for d in "abcdefghijklmn"}, "get /api/v1/")):
             with self.subTest(bit[:9]):
                 self.timed(synth._Keys(keys).delete, (bit * (n // len(bit) + 1))[:n], safety.Budget())
+        import random
+        rng = random.Random(1)
+        big = "".join(rng.choice("abcdefgh ") for _ in range(n))
+        words = [big[i:i + 20] for i in range(0, 160000, 20)]
+        shuffled = ["".join(rng.choice(words) for _ in range(n // 20)) for _ in range(2)]
+        for name, doc, corpus in (("all copied", big, [big]), ("copied in lines", big, [big[i:i + 160] for i in
+                                                                                       range(0, n, 160)]),
+                                  ("same words, another order", shuffled[0], shuffled[1:])):
+            with self.subTest(name):
+                self.timed(synth._windows, [doc], corpus, safety.Budget())
         self.timed(synth.fold, "\ufdfa" * (n // 3))  # one character that becomes eighteen; 5 MiB as UTF-8
 
     def test_the_whole_check_at_one_mebibyte(self):

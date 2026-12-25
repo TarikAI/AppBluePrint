@@ -489,28 +489,77 @@ class _Keys:
         return " ".join("".join(out).split())
 
 
+def _reach(text, p, other, i):
+    """How many characters from text[p] and from other[i] on are the same, compared in slices."""
+    n, size = 0, WINDOW
+    while text[p + n:p + n + size] == other[i + n:i + n + size]:
+        if len(text) <= p + n + size:
+            return len(text) - p
+        n, size = n + size, size * 2
+    while size > 1:
+        size = (size + 1) // 2
+        if text[p + n:p + n + size] == other[i + n:i + n + size]:
+            n += size
+    return n
+
+
 def _windows(docs, corpus, budget):
-    """For each text of docs, the starts of its 40-character windows that occur in a text of corpus. Any such window
-    holds a whole block of 20 characters that starts at a multiple of 20 in the text of docs, so of the corpus only
-    the windows around a known block are kept: one walk over docs by blocks, one over corpus, one over docs."""
-    half, blocks, known = WINDOW // 2, set(), set()
+    """For each text of docs, the starts of its 40-character windows that occur in a text of corpus.
+
+    Any such window holds one block of 20 characters that starts at a multiple of 20 in the text of docs; that block
+    stands for the windows that start at most 19 before it. The first place of a block in the corpus is followed as
+    far as the two texts agree, which settles a copy of any length at once. For the blocks this leaves open, windows
+    of the corpus are kept in a set and looked up: only those whose block has the same 10 characters before it, or
+    after it, as in docs (every window has 10 on one side of its block)."""
+    half, side, before = WINDOW // 2, WINDOW // 4, WINDOW // 2 - 1
+    blocks, first, again, near, known, found = set(), {}, set(), set(), set(), []
     for text in docs:
         budget.check_time()
         blocks.update(text[i:i + half] for i in range(0, len(text) - half + 1, half))
     for text in corpus:
         budget.check_time()
-        spans = []  # [first, last] block starts with no gap a window could not reach over
         for i in [i for i in range(len(text) - half + 1) if text[i:i + half] in blocks]:
-            if spans and i - half <= spans[-1][1]:
-                spans[-1][1] = i
-            else:
-                spans.append([i, i])
-        for first, end in spans:
-            known.update(text[s:s + WINDOW] for s in range(max(0, first - half), min(end, len(text) - WINDOW) + 1))
-    out = []
+            block = text[i:i + half]
+            if block not in first or first[block][1] < before <= i:  # better one with room before it
+                first[block] = (text, i)
     for text in docs:
         budget.check_time()
-        out.append([s for s in range(len(text) - WINDOW + 1) if text[s:s + WINDOW] in known] if known else [])
+        runs, left, p, last = [], [], 0, len(text) - WINDOW
+        while p <= last + half:
+            block = text[p:p + half]
+            if block in first:
+                other, i = first[block]
+                back = next(k for k in range(min(before, p, i), -1, -1) if text[p - k:p] == other[i - k:i])
+                end = p + _reach(text, p, other, i) - WINDOW  # the last window the two texts share
+                if p - back <= end:
+                    runs.append((p - back, end))
+                if back < min(before, p) or end < min(p, last):
+                    left.append(p)
+                    again.add(block)
+                    near.update((text[max(0, p - side):p + half], text[p:p + half + side]))
+                p = max(p, end - end % half)  # the blocks up to there are settled
+            p += half
+        found.append((runs, left))
+    for text in corpus if again else ():
+        budget.check_time()
+        left = right = 0  # the next window to keep of those that reach further to the left, or to the right
+        for i in [i for i in range(len(text) - half + 1) if text[i:i + half] in again]:
+            if text[max(0, i - side):i + half] in near:
+                start, left = max(left, i - before), max(left, min(i - side, len(text) - WINDOW) + 1)
+                known.update(text[s:s + WINDOW] for s in range(start, left))
+            if text[i:i + half + side] in near:
+                start, right = max(right, i - side), max(right, min(i, len(text) - WINDOW) + 1)
+                known.update(text[s:s + WINDOW] for s in range(start, right))
+    out = []
+    for text, (runs, left) in zip(docs, found):
+        budget.check_time()
+        starts = [s for p in left for s in range(max(0, p - before), min(p, len(text) - WINDOW) + 1)
+                  if text[s:s + WINDOW] in known]
+        done = 0
+        for start, end in runs:
+            starts += range(max(start, done), end + 1)
+            done = max(done, end + 1)
+        out.append(sorted(set(starts)) if left else starts)
     return out
 
 
