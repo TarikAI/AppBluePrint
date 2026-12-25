@@ -979,6 +979,219 @@ class LeakTest(Project):
         self.assertClean()
 
 
+# ------------------------------------------------------------------------------------------------ counts and notes
+
+class NoteTest(Project):
+    def test_each_thing_left_out_is_counted_in_its_note(self):
+        note = capture._COUNTED
+        aws = HIDDEN["aws-key"]
+        url = "https://a.test/"
+        cases = [
+            ([1], {"steps": 1}),
+            ([step(1), step(1, "wait")], {"repeat": 1}),
+            ([step(1, requests=[1])], {"requests": 1}),
+            ([step(1, requests=[request("https://a.test:x/")])], {"urls": 1, "requests": 1}),
+            ([step(1, requests=[request(url + "p" * 9000)])], {"urls": 1, "requests": 1}),
+            ([step(1, requests=[request(url, requestShape=3)])], {"shapes": 1}),
+            ([step(1, "click", target="key " + aws)], {"secrets": 1}),
+            ([step(1, requests=[request(url + aws)])], {"secrets": 1}),
+            ([step(1, requests=[request(url, requestShape={aws: 1})])], {"secrets": 1}),
+            ([step(1, requests=[request(url + "?bare")])], {"values": 1}),
+            ([step(1, requests=[request(url + "?123456=1")])], {"values": 1}),
+            ([step(1, requests=[request(url + "?" + "n" * 101 + "=1")])], {"values": 1}),
+            ([step(1, "type", value="Zebrafish"), step(2, "click", target="Zebrafish")], {"typed": 1}),
+            ([step(1, "type", value="Zebrafish", requests=[request(url + "Zebrafish")])], {"typed": 1}),
+            ([step(1, "type", value="Zebrafish", requests=[request(url + "?Zebrafish=1")])], {"typed": 1}),
+            ([step(1, "type", value="Zebrafish", requests=[request(url, requestShape={"Zebrafish": 1})])],
+             {"typed": 1}),
+            ([step(1, "navigate")], {"navigate": 1}),
+        ]
+        for steps, counts in cases:
+            with self.subTest(counts=counts, steps=str(steps)[:80]):
+                study, _ = self.cap(steps)
+                self.assertEqual(sorted(study["coverage"]["notes"]),
+                                 sorted(note[k].format(v) for k, v in counts.items()))
+
+    def test_har_counts(self):
+        def entry(url, **over):
+            return {"request": dict({"method": "GET", "url": url}, **over), "response": {"status": 200}}
+        aws = HIDDEN["aws-key"]
+        har = {"log": {"entries": [entry("https://a.test/x", queryString=[{"name": aws, "value": "1"}, {"name": "n"}]),
+                                   entry("data:x")]}}
+        study, records = self.cap([step(1, "wait")], har=har)
+        self.assertEqual(sorted(study["coverage"]["notes"]), sorted(
+            capture._COUNTED[k].format(1) for k in ("secrets", "values", "other")))
+        self.assertEqual(by_kind(records)["web.endpoint"]["GET a.test/x"]["data"]["queryParams"], [])
+        self.assertEqual(found_in(self.stored()), [])
+
+    def test_what_is_not_a_credential_or_an_id_is_kept(self):
+        _, records = self.cap([step(1, "click", target="sort=name page: 2", requests=[
+            request("https://a.test/password=abc1/sort=name", requestShape={"password=abc1": 1, "a": 1,
+                                                                           "11111": [{"b": 1}], "22222": [{"c": 1}],
+                                                                           HIDDEN["aws-key"]: 1})])])
+        got = by_kind(records)
+        self.assertIn("1 click sort=name page: 2", got["flow.step"])
+        key = "GET a.test/{id}/sort=name"
+        self.assertEqual(got["web.payload-shape"][key + " request"]["data"]["shape"],
+                         {"a": "number", "{id}": [{"b": "number", "c": "number"}]})
+        _, records = self.cap([step(1, requests=[request("https://a.test/", requestShape={"/home/x/y": 1})])])
+        self.assertEqual(by_kind(records)["web.payload-shape"]["GET a.test/ request"]["data"]["shape"],
+                         {"{id}": "number"})
+
+    def test_typed_values_ignore_case_beyond_ascii(self):
+        _, records = self.cap([step(1, "type", value="Ünï-Person"), step(2, "click", target="İİ ÜNÏ-PERSON end")])
+        self.assertIn("2 click İİ <typed:10 chars> end", by_kind(records)["flow.step"])
+
+    def test_a_damaged_encoding_marks_requests_and_shapes(self):
+        body = json.dumps({"format": "app-blueprint-capture/1", "steps": [step(1, "wait", note="~", requests=[
+            request("https://a.test/x", responseShape={"a": 1})])]}).encode().replace(b"~", b"\xff")
+        _, records = self.study(None, self.put("c.json", body))
+        self.assertEqual({(r["kind"], r["coverage"], tuple(r["limitations"])) for r in records},
+                         {(k, "partial", (safety.UTF8_NOTE,))
+                          for k in ("flow.step", "web.endpoint", "web.payload-shape")})
+
+    def test_a_file_that_changed_after_the_check(self):
+        for lane, key in ((capture._LANE, "capture"), (importers.LANES["rea"], "bundle")):
+            path = self.put(key, "{}")
+            budget = safety.Budget()
+            target = engine.Target(path, budget, root=self.root)
+            em = engine.Emitter("S-x", key, budget, "import:rea")
+            em.target, em.lane = target, lane.LANE
+            lane.run(target, em, {})
+            records, coverage = em.finish()
+            self.assertEqual((records, coverage["skipped"]), ([], {"malformed": 1}))
+
+    def test_rea_notes_skips_and_escaped_secrets(self):
+        aws = HIDDEN["aws-key"]
+        study, got = self.rea([rec(1, {aws: 1, "a@x.test": 1, "b@x.test": 2, "page=2": "sort=name"})], {"no": 1})
+        self.assertIn("2 keys of results held a credential-like string or repeated another and were not recorded",
+                      study["coverage"]["notes"])
+        self.assertEqual(study["coverage"]["skipped"], {"malformed": 1})
+        result = [r for r in got if r["kind"] == "rea.list-strings"][0]["data"]["result"]
+        self.assertEqual(result, {"*" * 8: 1, "page=2": "sort=name"})
+        escaped = "".join("\\u%04x" % ord(c) for c in HIDDEN["github-token"])
+        raw = json.dumps({"evidence_format": 2, "records": [rec(1, "@@")]}).replace("@@", escaped)
+        _, got = self.study("rea", self.put("e.json", raw))
+        self.assertIn("github-token@.", by_kind(got)["secret.embedded"])
+
+    def test_rea_damaged_encoding_marks_unknowns(self):
+        body = json.dumps({"evidence_format": 2, "records": [], "unknowns": [
+            {"unknown_id": "u", "question": "q~"}]}).encode().replace(b"~", b"\xff")
+        _, got = self.study("rea", self.put("b.json", body))
+        self.assertIn(safety.UTF8_NOTE, got[0]["limitations"])
+
+    def test_rea_long_and_unreadable_strings(self):
+        _, got = self.rea([rec(1, {"port": "https://h.test:bad/x", "host": "https://h_é^/x"})],
+                          [{"unknown_id": "u", "question": "w " * 40000}])
+        kinds = by_kind(got)
+        self.assertEqual(kinds["rea.unknown"]["u"]["claim"], "<long text not stored>")
+        self.assertEqual(list(kinds["rea.list-strings"].values())[0]["data"]["result"],
+                         {"port": "<url not stored>", "host": "<url not stored>"})
+
+    def test_rea_cut_is_exact(self):
+        deep = 1
+        for _ in range(50):
+            deep = [deep]
+        _, got = self.rea([rec(1, ["abcdefghij"] * 1000), rec(2, deep), rec(3, {"k%03d" % i: i for i in range(900)}),
+                           rec(4, None, limitations=["l%d" % i for i in range(30)])])
+        got = {r["key"]: r for r in got}
+        self.assertEqual(len(got["list_strings:1"]["data"]["result"]), 246)
+        inner, levels = got["list_strings:2"]["data"]["result"], 0
+        while isinstance(inner, list):
+            inner, levels = inner[0], levels + 1
+        self.assertEqual((inner, levels), ("...", importers.DEPTH_MAX))
+        self.assertEqual(len(got["list_strings:3"]["data"]["result"]), 200)
+        self.assertEqual(got["list_strings:4"]["limitations"],
+                         ["l%d" % i for i in range(20)] + ["10 more rea limitations not kept", NOTE])
+
+    def test_android_partial_reasons_one_at_a_time(self):
+        data = "".join('<data android:scheme="s%d" android:host="h%d" android:path="/p%d"/>' % (i, i, i)
+                       for i in range(7))
+        for body in ('<uses-permission android:name="%s"/>' % ("n" * 600),
+                     '<uses-permission android:name="%s"/>' % HIDDEN["aws-key"],
+                     '<application><activity android:name=".A">%s</activity></application>'
+                     % intent(data + data.replace("s", "t", 7) * 3)):
+            study, records = self.tree("jadx", {"resources/AndroidManifest.xml": manifest(body)})
+            self.assertEqual(by_kind(records)["mobile.package"]["com.x"]["coverage"], "partial", body[:60])
+        acts = "".join('<activity android:name=".A%d">%s</activity>' % (i, intent(data)) for i in range(20))
+        _, records = self.tree("jadx", {"resources/AndroidManifest.xml": manifest(
+            "<application>%s</application>" % acts)})
+        self.assertLessEqual(len(by_kind(records)["mobile.deeplink"]), importers.LINK_TOTAL)
+        self.assertEqual(by_kind(records)["mobile.package"]["com.x"]["coverage"], "partial")
+
+    def test_android_replaced_bytes_alone_make_the_histogram_partial(self):
+        for lane, files in (("jadx", {"sources/a.java": b"package io.sentry;\n//\xff\n"}),
+                            ("apktool", {"apktool.yml": "x",
+                                         "smali/a.smali": b".class Lio/sentry/A;\n.class Lio/sentry/B;\n#\xff\n"})):
+            _, records = self.tree(lane, files)
+            sdk = by_kind(records)["mobile.sdk"]["io/sentry"]
+            self.assertEqual((sdk["coverage"], sdk["data"]["classes"]), ("partial", 1))
+
+    def test_android_unreadable_files_and_missing_module_code(self):
+        _, records = self.tree("apktool", {"apktool.yml": b"\x00", "smali/a.smali": b"\x00",
+                                           "res/values/strings.xml": b"\x00"})
+        self.assertEqual(records, [])
+        study, _ = self.tree("jadx", {"app/src/main/AndroidManifest.xml": manifest("")})
+        self.assertEqual(study["coverage"]["missing"], ["app/src/main/java/"])
+
+    def test_source_endpoints_carry_their_line_as_excerpt(self):
+        _, records = self.tree("jadx", {"sources/a.java": 'x = 1;\ny = "/api/q"; // tail\n'})
+        source = by_kind(records)["mobile.endpoint"]["/api/q"]["source"]
+        self.assertEqual((source["line"], source["excerpt"]), (2, '"/api/q"'))
+
+
+class CommandOutputTest(Project):
+    def test_a_stopped_study_says_so_and_both_commands_return_0(self):
+        study = {"id": "S-x", "coverage": {"skipped": {}, "truncated": True, "stoppedBy": "time-limit"},
+                 "counts": {"evidence": 1, "secrets": 0}, "target": {"name": "n", "own": True}}
+        args = argparse.Namespace(template=False, path=str(self.tmp / "none"), har=None, id=None, authorization=None,
+                                  own=True, json=False, cmd="study capture", source="rea")
+        for module in (capture, importers):
+            out = io.StringIO()
+            with mock.patch.object(engine, "run_study", return_value=study), contextlib.redirect_stdout(out):
+                self.assertEqual(module.command("x", args, self.root), 0)
+            self.assertIn("Stopped by the time-limit", out.getvalue())
+
+
+class TimeCheckTest(Project):
+    """Every loop over foreign input looks at the clock: the places that do, by function."""
+
+    def test_the_places_that_look_at_the_clock(self):
+        seen = set()
+        real = safety.Budget.check_time
+
+        def spy(budget):
+            frame = sys._getframe(1)
+            if Path(frame.f_code.co_filename).name in ("capture.py", "importers.py"):
+                seen.add((Path(frame.f_code.co_filename).stem, frame.f_code.co_name, frame.f_lineno))
+            return real(budget)
+
+        many = {"k%d" % i: "v" for i in range(5000)}
+        steps = [step(1, "type", value="abcdef", requests=[request("https://a.test/?q=1", requestShape={"a": 1})])]
+        har = {"log": {"entries": [{"request": {"method": "GET", "url": "https://a.test/"},
+                                    "response": {"status": 200}}]}}
+        with mock.patch.object(safety.Budget, "check_time", spy):
+            self.cap(steps, har=har, extra=many)
+            self.rea([rec(1, ["y" * 70000, many], links=["ev-2"], limitations=["l"]),
+                      rec(2, list(range(100)), extra=many)], [{"unknown_id": "u", "question": "q"}])
+            self.tree("jadx", {"resources/AndroidManifest.xml": manifest("<application/>"),
+                               "sources/a.java": 'package a;\nx = "/api/q";\n'})
+            self.tree("apktool", {"apktool.yml": "versionCode: 1\n", "smali/a.smali":
+                                  '.class La/B;\nconst-string v0, "/api/q"\n'})
+        places = {}
+        for module, name, line in seen:
+            places[f"{module}.{name}"] = places.get(f"{module}.{name}", 0) + 1
+        self.assertEqual(places, PLACES)
+
+
+PLACES = {"capture._har": 1, "capture._secrets": 1, "capture._step_requests": 1, "capture._steps": 2,
+          "capture._strings": 1, "capture.clean": 1, "capture.learn": 1, "capture.query_names": 1,
+          "importers._facts": 1, "importers._found": 1, "importers._links": 1, "importers._node": 1,
+          "importers._record": 2, "importers._records": 4, "importers._strings": 1, "importers._unknowns": 1,
+          "importers.endpoints": 2, "importers.read": 1, "importers.smali": 1, "importers.source": 1,
+          "importers.text": 1, "importers.walk": 2, "importers.yml": 1}
+
+
 # ------------------------------------------------------------------------------------------------ generated sweeps
 
 JSON_VALUES = [None, True, 0, 1.5, "s", [], {}, [[{"a": [1]}]], {"a": {"b": [None]}}, -1, 10 ** 30]

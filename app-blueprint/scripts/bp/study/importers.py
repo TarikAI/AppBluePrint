@@ -425,10 +425,7 @@ class _Rea(_Lane):
                 body["address"] = address
             if len(canonical_json(body)) <= evidence.DATA_MAX:
                 break
-            if room <= 64:
-                body["result"], result.cut = None, True
-                break
-            room //= 2
+            room //= 2  # ends: with no room the result is empty
         counts["keys"] += result.dropped
 
         listed = record.get("limitations")
