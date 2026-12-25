@@ -2073,12 +2073,13 @@ class LinearTest(Project):
         """The page of 5 MiB that took ten seconds: 194,000 scripts below a folder of 1,000 characters."""
         text = "".join(f"<script src={w}>\n</script>" for w in itertools.islice(words(), 194000))
         self.assertGreater(len(text), 0.99 * FIVE_MIB)
-        path = self.put("s.asar", FA.asar_bytes({"package.json": package(), MemoryTest.LONG + "p.html": text})[0])
-        started = time.monotonic()
-        cov, _, _ = run_lane(path)
-        self.assertLess(time.monotonic() - started, 10.0)
-        self.assertEqual(cov["skipped"], {})
-        self.assertIn(desktop.LEFT["more"].format(194000 - desktop.FACTS_MAX), cov["notes"])
+        for base in ("", "<base href='" + "%62/" * 500 + "'>"):  # its folder is decoded once, not for each script
+            path = self.put("s.asar", FA.asar_bytes({"package.json": package(), MemoryTest.LONG + "p.html": base + text})[0])
+            started = time.monotonic()
+            cov, _, _ = run_lane(path)
+            self.assertLess(time.monotonic() - started, 10.0)
+            self.assertEqual(cov["skipped"], {})
+            self.assertIn(desktop.LEFT["more"].format(194000 - desktop.FACTS_MAX), cov["notes"])
 
     def test_a_header_with_very_many_entries(self):
         tree = {"files": {f"{i}.js": {"size": 0, "offset": "0"} for i in range(60000)}}

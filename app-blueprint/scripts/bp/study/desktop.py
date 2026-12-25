@@ -1723,9 +1723,9 @@ def _script_kind(attributes):
 
 
 def _base(f, source):
-    """(why, folder) of a <base href>: folder is what stands before each relative address of the page ("" for none); why
-    is "" or, when no script behind it can be told to be a file of the app, the reason in LEFT ("built": the address
-    is not understood). source: as for _loads()."""
+    """(why, folder) of a <base href>: folder, decoded once for all scripts, is what stands before each relative address
+    of the page ("" for none); why is "" or, when no script behind it can be told to be a file of the app, the reason in
+    LEFT ("built": the address is not understood). source: as for _loads()."""
     value, s, e, _ = source
     if f.secret(s, e) or len(value) > _VALUE_MAX:
         return "built", ""
@@ -1738,7 +1738,7 @@ def _base(f, source):
     if colon or _unfit(path) or any(c in "{}<>%" for c in _decoded(path)):  # an unknown scheme, or a place holder
         return "built", ""
     last = path.rpartition("/")[2]
-    return "", path + "/" if _decoded(last) in (".", "..") else path[:len(path) - len(last)]
+    return "", _decoded(path + "/" if _decoded(last) in (".", "..") else path[:len(path) - len(last)])
 
 
 def _loads(f, source, offset):
@@ -1770,7 +1770,7 @@ def _loads(f, source, offset):
         f.leave(why)
         return why == "local"
     if folder and not rooted:
-        name, rooted = _decoded(folder + path), folder.startswith("/")
+        name, rooted = folder + name, folder.startswith("/")
         if f.strays(folder + path, rooted):
             f.leave("local")
             return True
