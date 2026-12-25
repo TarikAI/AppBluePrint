@@ -2559,7 +2559,9 @@ class MachineGuardTest(TempProject):
                 em.note(f"note {n}")
             for _ in range(3):  # the same record three times is one record
                 em.emit("stub.file", str(self.root), "C.", path="a.js", digest=None)
-        self.assertEqual(self.notes(self.run_lane(run)), ["1 record that named a folder of this machine was not stored"])
+                em.emit("stub.file", "k", "C.", path="a.js", digest=None, excerpt=str(self.root))
+        self.assertEqual(self.notes(self.run_lane(run)), ["1 record that named a folder of this machine was not stored",
+                                                          self.ONE_BARE])
 
     def test_a_text_the_engine_cut(self):
         """Rule G: at every place of the cut, for the home, the project and a studied folder."""
