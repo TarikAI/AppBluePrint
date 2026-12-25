@@ -1618,8 +1618,9 @@ class MachinePatternTest(unittest.TestCase):
                                   ("two after an address", "x[::a]/p/q x[::a]/r/s ", ("/p/q", "/r/s")),
                                   ("two after a colour", "x[0m/p/q x[0m/r/s ", ("/p/q", "/r/s")),
                                   ("400 folders", "".join(f"a{f} " for f in many), many),
-                                  ("400 folders, one path", "a" + "".join(many), many)):
-            text, took = unit * (2 ** 20 // len(unit)), []
+                                  ("400 folders, one path", "a" + "".join(many), many),
+                                  ("two often, two at the end only", "a/p/q a/r/s ", ("/p/q", "/v/w", "/t/u", "/r/s"))):
+            text, took = unit * (2 ** 20 // len(unit)) + "a/t/u a/v/w" * name.startswith("two often"), []
             while len(took) < 3 and (not took or took[-1] >= 2):  # the best of three: a busy machine is not the rule's fault
                 started = time.process_time()
                 self.assertFalse(evidence.names_folder(text, forms), name)
@@ -2492,6 +2493,23 @@ class MachineGuardTest(TempProject):
         for claim, excerpt in (("One.", None), ("Two.", "first"), ("Three.", "second"), ("Four.", None)):
             rid = em.emit("stub.file", "k", claim, path="a.js", digest="sha256:" + "0" * 64, excerpt=excerpt)
         self.assertEqual((len(em.records), em.records[rid]["claim"], em.records[rid]["source"]["excerpt"]), (1, "One.", "first"))
+
+    def test_an_excerpt_cut_inside_a_name_is_judged_as_cut_for_a_second_emit_too(self):
+        """PR #28 round 3: an excerpt the engine cut inside a folder's name, given for a record that has none."""
+        place = "/work/bp-test/jordan"
+        cut, whole = "k" * 142 + f" {place}/x.js", f"see {place[:-3]}"  # 160 characters end at "jor"; "jor" as the line has it
+        for excerpt, want in ((cut, None), (whole, whole)):
+            for order in ((None, excerpt), (excerpt, None)):
+                for by_line in (False, True):
+                    em = engine.Emitter("S-a", ".", safety.Budget(), "tool:source@2.0.0")
+                    em._forms = (None, (place,))
+                    for text in order:
+                        em.text("a.js", text or "")
+                        how = {} if by_line else {"excerpt": text}
+                        rid = em.emit("stub.file", "k", "C.", path="a.js", digest="sha256:" + "0" * 64, line=1, **how)
+                    records, cov = em.finish()
+                    self.assertEqual([(r["id"], r["source"]["excerpt"]) for r in records], [(rid, want)], (order, by_line))
+                    self.assertEqual(self.notes({"coverage": cov}), [] if want else [self.ONE_BARE], (order, by_line))
 
     def test_an_excerpt_left_out_past_the_cap_is_not_counted(self):
         def run(target, em, opts):
