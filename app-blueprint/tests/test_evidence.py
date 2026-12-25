@@ -1308,6 +1308,53 @@ class KnownFolderTest(TempProject):
         for text in (folder, folder + "/x", folder + BS + "/x", f"see{BS}n{folder}/x"):
             self.assertTrue(self.hits(text, folder), text)
 
+    def test_a_host_in_brackets(self):
+        """PR #28 round 2: https://[::1]/home/<login>/x."""
+        bob = HOME_SEG + "/bob"
+        for host in ("[::1]", "[::]", "[fe80::a1]", "[2001:db8::1]", "[2001:DB8:0:0:0:0:2:f]", "[::ffff:10.0.0.1]", "[fe80::1%25eth0]",
+                     "me:pw@[::1]", "[::1]:5173"):
+            for text in (f"https://{host}{bob}/x", f"see http://{host}{bob}", f"//{host}{bob}", f"https://{host}/a{bob}"):
+                self.assertTrue(self.hits(text, bob), text)
+                self.assertFalse(self.hits(text.replace(bob, bob + "by"), bob), text)
+        for text in (f"[::1]{bob}", f"GET [fe80::2]{bob}", f"https://[::1]/c{bob}"):
+            self.assertTrue(self.hits(text, bob, "C:" + bob), text)
+        for text in (f"x[::1]{bob}", f"web/[::1]{bob}", f"[a:b1]{bob}", f"[:1]{bob}", f"[::x1]{bob}", f"[::1]x{bob}", f"[a::b c]x{bob}",
+                     f"https://[::1]:a/b{bob}", f"[::1] web{bob}", f"[::1]]a{bob}"):
+            self.assertFalse(self.hits(text, bob), text)
+
+    def test_a_colour_code_before_a_path(self):
+        """PR #28 round 2: what a program prints in colour; ESC as it is, written out, or gone (a stored line)."""
+        bob, esc = HOME_SEG + "/bob", chr(27)
+        ends = ("[0m", "[1;32m", "[m", "[K", "[38;5;12m", "[38:2::1:2:3m", "[01m" + esc + "[K")
+        for code in [esc + e for e in ends] + [chr(155) + "0m", esc + "[2J", esc + "[?25h", BS + "u001b[1;32m", BS + "x1b[0m", BS + "x1B[0m",
+                                              BS + "033[1;31m", BS + "e[0m", BS + "u{1b}[0m", "%1b[1;32m", "^[[0m", "^[[1;32m"]:
+            for text in (f"{code}{bob}/x", f"at {code}{bob}", f"seen{code}{bob}"):
+                self.assertTrue(self.hits(text, bob), repr(text))
+                self.assertFalse(self.hits(text.replace(bob, bob + "by"), bob), repr(text))
+            self.assertTrue(self.hits(f"{code}/c{bob}", "C:" + bob), repr(code))
+        for e in ends:
+            for text in (f"{esc}{e}{bob}/x", f"at {esc}{e}{bob}/x"):
+                self.assertTrue(self.hits(evidence.safety.one_line(text), bob), repr(text))
+        for text in (f"{esc}[0mweb{bob}", f"{esc}[0m web{bob}", f"{esc}[1;32mweb{bob}{esc}[0m/x", f" [0mweb{bob}", f"web/[0m{bob}", f"x[1m{bob}",
+                     f" [x1m{bob}", f" [0x{bob}", f" 0m{bob}", f"32m{bob}", f"web[id{bob}", f" [2J{bob}", f"m{bob}",
+                     f"{esc}[0m {bob[1:]}", f"{esc}0m{bob}"):
+            self.assertFalse(self.hits(text, bob), repr(text))
+
+    def test_several_folders_give_what_each_alone_gives(self):
+        """F1: the matches of all folders are visited in one pass; no folder changes the answer for another."""
+        rng, bob = random.Random(12), HOME_SEG + "/bob"
+        forms = (bob, "/p/q", "/p/q-r", "/s/app", "c:/p/q", "d:/w")
+        parts = [bob, "/p/q", "-r", "/s/app", "/w", "C:", "/c", "/d", "a", "web", " ", "[", "]", "/", "(", ")", "@", ":", "5173", "..",
+                 "http://", "x/" * 40, "[::1]", " [0m"]
+        seen = set()
+        for _ in range(4000):
+            text = "".join(rng.choice(parts) for _ in range(rng.randrange(1, 14)))
+            some, cut = tuple(rng.sample(forms, rng.randrange(2, 6))), rng.random() < .3
+            want = any(evidence.names_folder(text, (f,), cut) for f in some)
+            seen.add(want)
+            self.assertEqual(evidence.names_folder(text, some, cut), want, (text, some, cut))
+        self.assertEqual(seen, {True, False})
+
     def test_the_walk_back_gives_what_a_plain_one_gives(self):
         """The path around a match is walked in blocks and once; a slow walk is the measure."""
         rng, ends = random.Random(11), re.compile(r"[^\w.~+@%$#*()\[\]{}/-]|[\[({](?![\w\[({]|\.\.\.\w)|(?<=\])\(")
@@ -1488,6 +1535,22 @@ class AddedExcerptTest(TempProject):
         rec, err = self.add(text, 1)
         self.assertEqual((rec["source"]["excerpt"], err), ("one", ""))
         self.assertNotIn(place, "".join(project_text(self.root).values()))
+
+
+    def test_an_excerpt_cut_inside_the_name_of_a_folder(self):
+        """PR #28 round 2: at every place of the cut. The folder is invented: the real ones lie in one another."""
+        from bp.commands import evidence as cmd
+        place = "/work/bp-test/jordan"
+        need = place.rfind("/") + 2
+        with mock.patch.object(evidence, "known_folders", lambda root, folders=(): (place,)):
+            for reach in range(1, len(place) + 1):  # so many characters of the place are kept
+                line = "k" * (159 - reach) + " " + place[:reach]
+                for rest, bare in ((place[reach:] + "/x.js", reach >= need), ("", reach == len(place))):  # cut; the line ends there
+                    self.put("src/a.js", f"{line}{rest}\n")
+                    with contextlib.redirect_stderr(io.StringIO()) as err:
+                        got = cmd._source(self.root, "src/a.js", 1)
+                    self.assertEqual((got["excerpt"], got["line"], got["digest"] is None), (None if bare else line, 1, False), (reach, rest))
+                    self.assertEqual("names a folder of this machine" in err.getvalue(), bare, (reach, rest))
 
 
 class RecordFieldTypesTest(TempProject):

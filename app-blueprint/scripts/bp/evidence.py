@@ -17,6 +17,7 @@ Imports core, version and study.safety only (contract 1.2); asar freshness reach
 import bisect
 import functools
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -1373,6 +1374,9 @@ _ESCAPED = re.compile(r"""\\(?:[nrt0"']|u[0-9A-Fa-f]{4})(?=\\?/)""")   # an esca
 _NOT_PATH = re.compile(r"[^\w.~+@%$#*()\[\]{}/\x00-]|(?<![\w\[({])(?<!\w\.\.\.)[\[({]|\((?=\])")   # ends a path, backwards
 _CLOSES = {"(": ")", "[": "]", "{": "}"}
 _PORT = re.compile(r"[0-9]{1,5}/")
+_ADDRESS = re.compile(r"\[(?=[^:\]]{0,4}:[^:\]]{0,4}:)[0-9A-Fa-f:.]{2,45}(?:%[\w.~%-]{1,64})?\]/")   # a host in brackets: [::1]/
+_COLOUR = re.compile(   # a colour code of a terminal before a path; ESC may be written out, or gone (a stored line: " [0m")
+    r"(?i)(?:\x1b\[|\x9b|(?:/(?:u001b|u\{1b\}|x1b|033|e)|%1b|\^\[|^|[\s\x00])\[(?=[0-9;:]{0,32}[mk]\Z))[0-?]{0,32}[a-z]\Z")
 _ON_DRIVE = re.compile(r"(?:([A-Za-z]):|/(?:mnt/|cygdrive/)?([A-Za-z]))(/.*)?")
 _USER_FOLDER = re.compile(r"/(Users|users|home)/([^/]+)")
 _SHARED_USERS = frozenset(("public", "shared", "default", "default user", "all users"))
@@ -1453,7 +1457,8 @@ def known_folders(root, folders=()):
 
 class _PathText:
     """A text (as _plain gives it) in which folders are looked for. The path around a match is walked once, however
-    many matches lie in it: linear."""
+    many matches lie in it, and the matches of all folders are visited in the order of the text, so a walked piece is
+    added at (or next to) the end of the lists: linear, however many folders occur."""
 
     def __init__(self, t):
         self.t = t
@@ -1487,6 +1492,10 @@ class _PathText:
         """True unless p lies inside a plain relative path: one whose first segment begins with a letter, a digit or
         "_" (frontend/src/app). The host of a URL is no such segment, with or without a port."""
         t = self.t
+        near = max(0, p - 48)
+        if t[p - 1:p].isalpha() and (t.rfind("[", near, p) >= 0 or t.rfind("\x9b", near, p) >= 0) \
+                and _COLOUR.search(t, near, p):
+            return True
         begin = first = self._begin(p)
         while first < min(p, begin + 8) and t[first] in _CLOSES and t.find(_CLOSES[t[first]], first, min(p, first + 256)) < 0:
             first += 1  # a bracket that is still open at p is not of the path: (web/src/app)
@@ -1496,6 +1505,11 @@ class _PathText:
             return False
         if _PORT.match(t, begin):
             return True
+        opened = t.rfind("[", max(0, begin - 48), begin)
+        if opened >= 0 and _ADDRESS.match(t, opened):  # https://[::1]/...
+            before = self._begin(opened)
+            if before == opened or t[before:opened] == "/" or t[opened - 1] == "@":
+                return True
         host = self._begin(begin - 1)  # //user:password@host/...
         return 0 < host < begin - 1 and t[host] == "/" and t[host - 1] == ":"
 
@@ -1509,16 +1523,25 @@ class _PathText:
         at = i - 2 - t.endswith("$", 0, i)
         return at >= 0 and t.startswith("/" + letter, at) and self._counts(at)
 
-    def names(self, letter, below, cut):
+    def names(self, forms, cut):
+        """True when one of forms, (drive letter or "", what stands below it), is named."""
         t = self.t
-        i = t.find(below)
-        while i >= 0:
+        found = [(i, below, letter) for letter, below in forms for i in (t.find(below),) if i >= 0]
+        heapq.heapify(found)  # the next match of each form, the first in the text on top
+        while found:
+            i, below, letter = found[0]
             if not _GOES_ON.match(t, i + len(below)) and self._place(i, letter):
                 return True
             i = t.find(below, i + 1)
-        least = below.rfind("/") + 2
-        if cut and t.find(below[:least], max(0, len(t) - len(below))) >= 0:
-            return any(t.endswith(below[:n]) and self._place(len(t) - n, letter) for n in range(least, len(below)))
+            if i >= 0:
+                heapq.heapreplace(found, (i, below, letter))
+            else:
+                heapq.heappop(found)
+        for letter, below in forms if cut else ():
+            least = below.rfind("/") + 2
+            if t.find(below[:least], max(0, len(t) - len(below))) >= 0 and any(
+                    t.endswith(below[:n]) and self._place(len(t) - n, letter) for n in range(least, len(below))):
+                return True
         return False
 
 
@@ -1536,15 +1559,16 @@ def names_folder(text, forms, cut=False):
         t = _plain(reading)
         if "/" not in t:
             continue
-        small = _PathText(t.lower())
-        exact = small if _ANY_CASE else _PathText(t)
+        small, exact = [], []  # the forms looked for without case, and as written
         for form in forms:
             if "%" in form and "%" not in t:
                 continue
-            letter, below = ("", form) if form[0] == "/" else (form[0], form[2:])
-            where = small if letter else exact
-            if (cut or below in where.t) and where.names(letter, below, cut):
-                return True
+            if form[0] == "/":
+                (small if _ANY_CASE else exact).append(("", form))
+            else:
+                small.append((form[0], form[2:]))
+        if small and _PathText(t.lower()).names(small, cut) or exact and _PathText(t).names(exact, cut):
+            return True
     return False
 
 

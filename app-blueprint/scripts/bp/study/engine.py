@@ -231,6 +231,7 @@ class Emitter:
         self._named = set()
         self._forms = None     # (target, the known folders' forms)
         self._refused = set()  # ids of records that named a folder of this machine
+        self._bare = set()     # ids of records stored without their excerpt, which did
         self._unsaid = set()   # notes and missing parts that did
         self.coverage = evidence.empty_coverage()
 
@@ -254,15 +255,15 @@ class Emitter:
             self._forms = (t, evidence.known_folders(t.root if t else None, t.folders if t else ()))
         return evidence.names_folder(text, self._forms[1], cut)
 
-    def _names_machine(self, rec, excerpt_cut):
+    def _names_machine(self, rec):
+        """True when anything of a record but its excerpt names a folder of this machine."""
         lims = rec["limitations"]
         ends = [rec["key"]] if evidence.KEY_CUT in lims else []  # the texts that were cut
         ends += [rec["claim"]] if evidence.CLAIM_CUT in lims else []
-        ends += [rec["source"]["excerpt"]] if excerpt_cut else []
         ends += [v for v in rec["data"].values() if isinstance(v, str)] if evidence.DATA_TRIMMED in lims else []
         if any(self._on_machine(v, True) for v in ends):
             return True
-        stack = [rec["key"], rec["claim"], rec["source"]["excerpt"], rec["by"], lims, rec["data"]]
+        stack = [rec["key"], rec["claim"], rec["by"], lims, rec["data"]]
         while stack:
             v = stack.pop()
             if isinstance(v, str):
@@ -299,8 +300,9 @@ class Emitter:
     def emit(self, kind, key, claim, *, path, digest, basis="observed", line=None, offset=None, excerpt=None,
              data=None, limitations=(), coverage="complete", links=(), by=None, col=None, artifact=None):
         """Store one record and return its id, or None when the record rules refuse a value or when its key, claim,
-        excerpt, limitations, data or by, as they would be stored, name a folder of this machine (counted; one study
-        note at the end; another record with the same id is judged by itself). This is the last guard: a lane leaves such a fact out itself, or changes it. artifact (importers
+        limitations, data or by, as they would be stored, name a folder of this machine (counted; one study note at
+        the end; another record with the same id is judged by itself). When only its excerpt names one, the record is
+        stored without the excerpt (counted in a note of its own): the line and the digest still say where. This is the last guard: a lane leaves such a fact out itself, or changes it. artifact (importers
         only, 6.3 G3) is stored as source.artifact in place of the target's name: a bare name (_bare_name); anything else is
         refused like any bad value, never cut."""
         ready = cut = False
@@ -329,7 +331,7 @@ class Emitter:
         rid, stored = rec["id"], rec["source"]["excerpt"]
         if stored and not ready:  # the lane's text, one character less when a space at its end was dropped
             cut = len(stored) >= safety.LIMITS["excerpt"] - 1
-        if self._names_machine(rec, bool(stored) and cut):
+        if self._names_machine(rec):
             self._refused.add(rid)
             return None
         if rid in self.records:
@@ -338,6 +340,9 @@ class Emitter:
         if kind in self._limit and rid > self._limit[kind]:
             return rid  # past the per-kind cap and above every kept id: it can never be kept
         self.budget.evidence(kind)
+        if stored and self._on_machine(stored, cut):  # a neighbour on the line of a bundle: the fact itself is good
+            rec["source"]["excerpt"] = None
+            self._bare.add(rid)
         self.records[rid] = rec
         ids = self._kinds.setdefault(kind, [])
         ids.append(rid)
@@ -507,6 +512,10 @@ class Emitter:
             n = len(self._refused)
             self.note(f"{n} record{'s' if n != 1 else ''} that named a folder of this machine "
                       f"{'were' if n != 1 else 'was'} not stored", force=True)
+        n = len(self._bare.intersection(kept))
+        if n:
+            self.note(f"{n} excerpt{'s' if n != 1 else ''} named a folder of this machine and "
+                      f"{'were' if n != 1 else 'was'} left out", force=True)
         if self._unsaid:
             n = len(self._unsaid)
             self.note(f"{n} study note{'s' if n != 1 else ''} or missing part{'s' if n != 1 else ''} that named a folder "
