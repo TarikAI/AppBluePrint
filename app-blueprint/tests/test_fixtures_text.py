@@ -29,6 +29,7 @@ SEC = {   # contract 6.2, copied again here (independent of the module under tes
     "private-key": r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "jwt": r"eyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}",
     "stripe-live": r"[sr]k_live_[0-9A-Za-z]{16,}", "slack": r"xox[abprs]-[0-9A-Za-z-]{10,}",
     "github-token": r"gh[pousr]_[0-9A-Za-z]{30,}", "bearer": r"(?i)bearer\s+[\w.\-]{16,}",
+    "url-password": r"""://[^\s/?#"'`<>:]{0,256}:[^\s/?#"'`<>]{1,1024}@""",
 }
 
 
@@ -397,7 +398,7 @@ class TestSecrets(Base):
             with self.subTest(name):
                 self.assertRegex(value, SEC[name])
                 self.assertIn("fixture", value.lower())
-        self.assertEqual(set(F.SECRETS), set(SEC))
+        self.assertEqual(set(F.SECRETS) | {"url-password"}, set(SEC))
         self.assertEqual(F.SECRET_REGEXES, SEC)
 
     def test_source_never_holds_a_whole_token_or_a_scan_marker(self):
@@ -834,7 +835,7 @@ class TestOpenApi(Base):
                 self.assertEqual({k.split(" ")[0] for k in got["data.endpoint"]},
                                  {"GET", "PUT", "POST", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE"})
                 self.check_secrets(path, facts)
-                self.assertEqual(facts["secret_patterns"], ["aws-key", "jwt"])
+                self.assertEqual(facts["secret_patterns"], ["aws-key", "jwt"] + ["url-password"] * (not swagger))
                 self.assertEqual(("swagger" in doc), swagger)
                 for value in facts["never_stored"]:
                     self.assertIn(value, path.read_text(encoding="utf-8"))
@@ -850,7 +851,7 @@ class TestOpenApi(Base):
                 self.assertEqual(scan_yaml(text), facts["kinds"]["data.endpoint"])
                 self.assertEqual(b"\r\n" in path.read_bytes(), variant == "crlf")
                 self.check_secrets(path, facts)
-                self.assertEqual(facts["secret_patterns"], ["bearer"])
+                self.assertEqual(facts["secret_patterns"], ["bearer", "url-password"])
         self.assertEqual(sorted(F.YAML_ENDPOINT_KEYS), sorted(F.OPENAPI_KINDS["data.endpoint"]))
 
     def test_yaml_traps_are_present_and_a_scanner_without_reset_would_fail(self):
