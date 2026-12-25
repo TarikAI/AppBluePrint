@@ -18,6 +18,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -813,6 +815,41 @@ class RefreshRobustnessTest(CopyTestBase):
         self.refresh()
         self.assert_complete(bp.TOOL_VERSION)
         self.assert_no_leftovers()
+
+    @unittest.skipUnless(os.name == "nt", "elsewhere an open file can be deleted")
+    def test_a_file_held_open_for_a_moment(self):
+        """Another program (a virus scanner, an editor) reads a file of the old package just when it is deleted."""
+        for rel in ("bp/cli.py", "bp/views/render.py", "json.py"):
+            with self.subTest(held=rel):
+                self.age_package_copy() if self.bin.exists() else self.init_package_copy()
+                if rel == "json.py":
+                    (self.bin / rel).write_text("", encoding="utf-8")
+                real, held = shutil.rmtree if rel != "json.py" else os.remove, []
+
+                def hold(path, *args, **kw):
+                    target = Path(path) / rel.partition("/")[2] if rel != "json.py" else Path(path)
+                    if not held and target.name == Path(rel).name and Path(path).name in ("bp.old", "json.py"):
+                        f = open(target, "rb")
+                        held.append(threading.Timer(0.4, f.close))
+                        held[0].start()
+                    return real(path, *args, **kw)
+                with mock.patch("shutil.rmtree" if rel != "json.py" else "os.remove", hold):
+                    code, err = self.in_process()
+                self.assertEqual(len(held), 1)
+                held[0].join()
+                self.assertIsNone(code, err)
+                self.assert_complete(bp.TOOL_VERSION)
+                self.assert_no_leftovers()
+
+    def test_a_file_held_open_for_good_is_waited_for_once(self):
+        """The wait is bounded: 2 seconds for each thing that cannot be deleted."""
+        self.init_package_copy()
+        with mock.patch("shutil.rmtree", side_effect=locked({"bp.old"}, REAL_RMTREE)):
+            start = time.monotonic()
+            code, err = self.in_process()
+        self.assertIsNone(code, err)
+        self.assertLess(time.monotonic() - start, 15)
+        self.assert_guards_work()
 
     def test_leftover_bp_old_with_a_read_only_file(self):
         self.init_package_copy()

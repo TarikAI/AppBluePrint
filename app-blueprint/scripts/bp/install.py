@@ -6,6 +6,7 @@ reader sees either the old or the new package. Then everything else in bin/ is r
 and the launcher refuses a copy that holds a file its MANIFEST does not list. No link is followed.
 check_package() is the start-up completeness check that reads MANIFEST.
 """
+import errno
 import importlib
 import os
 from pathlib import Path, PurePosixPath
@@ -16,7 +17,7 @@ import sys
 import time
 
 from bp.version import TOOL_VERSION
-from bp.core import TOOL_HOME, bp_dir, die
+from bp.core import TOOL_HOME, _retry_windows, bp_dir, die
 
 ASSET_NAMES = ("map.template.html", "mindmap.js")
 
@@ -108,16 +109,17 @@ def _rmtree(path):
     """Delete a folder, a file or a link (never its target), read-only ones too (Windows refuses to delete those).
 
     The read-only bits are cleared by hand first, so no onerror/onexc handler is needed (their names differ across
-    Python 3.10 to 3.14). Raises OSError if something still cannot be deleted, for example when it is in use.
+    Python 3.10 to 3.14). On Windows a file that another program holds open is waited for, up to 2 seconds. Raises
+    OSError if something still cannot be deleted.
     """
     if not os.path.lexists(path):
         return
     if _is_link(path):
-        os.unlink(path)
+        _retry_windows(os.unlink, path)
         return
     _writable(path)  # a read-only folder attribute would otherwise leave an undeletable leftover
     if not os.path.isdir(path):
-        os.remove(path)
+        _retry_windows(os.remove, path)
         return
     todo = [path]
     while todo:  # not os.walk, which goes through a junction up to Python 3.11
@@ -126,7 +128,17 @@ def _rmtree(path):
                 _writable(e.path)
                 if e.is_dir(follow_symlinks=False) and not _is_link(e.path):
                     todo.append(e.path)
-    shutil.rmtree(path)
+    _retry_windows(_delete_folder, path)
+
+
+def _delete_folder(path):
+    """shutil.rmtree. A deleted file that a program still holds open keeps its folder "not empty" for that long."""
+    try:
+        shutil.rmtree(path)
+    except OSError as e:
+        if e.errno == errno.ENOTEMPTY:
+            raise PermissionError(errno.EACCES, "in use", str(path)) from e
+        raise
 
 
 def _clear_leftover(path):
