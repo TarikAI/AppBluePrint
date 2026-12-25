@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -808,6 +809,40 @@ class CheckOwnedTests(unittest.TestCase):
         shutil.copyfile(self.root / PLAN_REL, d / PLAN_REL)
         return d
 
+    # the git that judges
+    def plant(self, folder):
+        """A git that leaves a mark on POSIX; on Windows a file that is no program, so starting it is an error."""
+        folder.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            (folder / "git.exe").write_bytes(b"not a program")
+        else:
+            (folder / "git").write_text('#!/bin/sh\necho x > "%s"\n' % (Path(self.tmp) / "MARKER"), encoding="utf-8")
+            (folder / "git").chmod(0o755)
+
+    def judge(self, cwd, path):
+        env = {k: v for k, v in os.environ.items() if k.upper() not in ("NODEFAULTCURRENTDIRECTORYINEXEPATH", "PATH")}
+        r = subprocess.run([sys.executable, "-I", str(self.script), "--workstream", "W1-R", "--head", "w1/r"],
+                           capture_output=True, text=True, encoding="utf-8", cwd=str(cwd), env=dict(env, PATH=path))
+        self.assertFalse((Path(self.tmp) / "MARKER").exists(), "the planted git ran")
+        return r
+
+    def test_a_planted_git_is_not_started(self):
+        self.branch()
+        self.write("src/roadmap.py", "changed\n")
+        self.finish()
+        here, bin_ = Path(self.tmp) / "here", self.root / "node_modules" / ".bin"
+        for folder in (here, self.root, bin_):
+            self.plant(folder)
+        for cwd in (here, self.root):
+            for first in ("", ".", str(cwd), str(bin_)):
+                with self.subTest(cwd=cwd.name, first=first):
+                    r = self.judge(cwd, os.pathsep.join([first, os.environ["PATH"]]))
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertIn("PASS", r.stdout)
+        r = self.judge(here, os.pathsep.join([str(here), str(bin_)]))
+        self.assertEqual(r.returncode, 64, r.stdout + r.stderr)
+        self.assertIn("no git on the PATH outside this repository", r.stderr)
+
 
 class RealPlanTests(unittest.TestCase):
     """The repository's own plan, read-only: the owners the orchestrator relies on."""
@@ -842,6 +877,36 @@ class RealPlanTests(unittest.TestCase):
                      "W4-E2E", "W4-M", "W4-X", "orchestrator"):
             self.assertIn(want, by_id)
         self.assertNotIn("harness", by_id["maintainers"])
+
+
+class TrustedGitTest(unittest.TestCase):
+    """The check judges branches nobody trusts yet: a git the branch or the current folder brings is never started."""
+
+    def test_the_three_copies_of_the_block_agree(self):
+        blocks = {}
+        for rel in ("app-blueprint/scripts/bp/core.py", "maintainers/check_owned.py", "maintainers/learn.py"):
+            text = (REPO / rel).read_bytes().decode("utf-8").replace("\r\n", "\n")
+            self.assertEqual((text.count("# >>> trusted programs"), text.count("# <<< trusted programs")), (1, 1), rel)
+            blocks[rel] = text[text.index("# >>> trusted programs"):text.index("# <<< trusted programs")]
+        self.assertGreater(len(blocks["maintainers/check_owned.py"]), 4000)
+        self.assertEqual(len(set(blocks.values())), 1, "change the block in all three files: " + ", ".join(blocks))
+
+    def test_what_git_is_started_with(self):
+        seen = []
+
+        def run(cmd, **kwargs):
+            seen.append((cmd, kwargs["env"]))
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        with mock.patch.object(check_owned, "program", return_value="/trusted/git") as program, \
+                mock.patch.object(check_owned.subprocess, "run", run), mock.patch.dict(os.environ, GIT_DIR="elsewhere"):
+            check_owned.git(REPO, "rev-parse", "HEAD")
+        program.assert_called_once_with("git", str(REPO))
+        (cmd, env), = seen
+        self.assertEqual(cmd[0], "/trusted/git")
+        self.assertIn("core.fsmonitor=", cmd)
+        self.assertEqual(env["GIT_NO_LAZY_FETCH"], "1")
+        self.assertRegex(env["GIT_ALLOW_PROTOCOL"], "^[0-9a-f]{32}$")
+        self.assertNotIn("GIT_DIR", env)
 
 
 if __name__ == "__main__":
