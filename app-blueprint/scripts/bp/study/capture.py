@@ -9,13 +9,15 @@ Public: LANE, KINDS, FORMATS, detect(), run() (the engine's lane interface), com
 Imports core, learn.redact and the shared study helpers (engine, safety, keys, jsscan); no other lane.
 """
 import base64
+import bisect
 import json
 import os
 import re
+import unicodedata
 from pathlib import Path
 from urllib.parse import unquote, unquote_plus, urlsplit
 
-from bp import core
+from bp import core, evidence
 from bp.core import BlueprintError
 from bp.learn import redact
 from bp.study import engine, jsscan, keys, safety
@@ -37,7 +39,8 @@ _VERBS = {"navigate": "navigates to", "click": "clicks", "submit": "submits", "w
 LABEL_MAX = 1000          # a longer target or screen is not a label: not stored
 URL_MAX = 8192
 TYPED_MIN = 4             # a shorter typed value is not searched for in other texts
-TYPED_DISTINCT = 500      # more distinct typed values: labels are not stored (each would be searched in each)
+TYPED_DISTINCT = 500      # more distinct typed values: nothing concrete is stored (templates only)
+TYPED_LEARNED = 1000      # a longer typed value is searched for by its first characters
 STEP_MAX = 10 ** 12
 NOT_REQUEST = "request not understood; skipped"
 NOT_SHAPE = "shape not understood; not shaped"
@@ -50,6 +53,8 @@ NO_KEYS = "some keys were not recorded"
 SOME_LEFT = "some requests or steps were not read; counts and shapes may be incomplete"
 MANY_KEYS = "more than 50 keys in an object; the rest not read"
 STOPPED = "the reading stopped early; what was not yet read is missing from this study"
+TYPED_HOST = "the host held a typed value; it is stored as {host}"
+MANY_VALUES = "over 500 distinct typed values: labels, path segments, query names and key names were not stored"
 # user:password@host without its scheme, which no URL rule sees
 _USERPASS = re.compile(r"(?<![\w.%+-])[\w.%+-]{1,64}:[^\s/:@\"'<>]{1,256}@(?=[\w\[])")
 _ASSIGNED = re.compile(r"(?<![A-Za-z0-9_.<-])([A-Za-z0-9_.-]{1,200})([ \t]{0,4}[=:][ \t]{0,4})(?!<)[^\s\"'&;,<>/]{1,2048}")
@@ -67,7 +72,9 @@ _COUNTED = {
     "values": "{} query parameters that are a value written as a name were not recorded",
     "typed": "{} names held a value typed in the flow; it is stored as a placeholder",
     "labels": "{} element or screen labels were too long to be labels and were not stored",
-    "many": "{} element or screen labels were not stored: the capture types too many different values to search for",
+    "many": "the capture types more than 500 different values: labels, path segments, query names and key names "
+            "were not stored",
+    "folder": "{} requests or navigate URLs named a folder of this machine and were left out",
     "bodies": "{} bodies of the HAR could not be shaped",
     "encoded": "{} labels that look like encoded data were not stored",
     "navigate": "{} navigate steps have no URL that can be stored",
@@ -84,6 +91,8 @@ TEMPLATE_PROCEDURE = (
     "6. requests: method, url, status, requestShape and responseShape (key names and the types string, number, "
     "boolean, null; never values).",
     "7. Then run: study capture <capture.json> [--har <file.har>] --authorization \"<what the user said>\"",
+    "A typed value shorter than 4 characters is not searched for in other texts: do not type a secret that short "
+    "into a recorded step, or leave that step's value out and keep the secret out of every other field.",
 )
 SKELETON = {
     "format": FORMAT,
@@ -149,6 +158,81 @@ def _low(text):
     return "".join(c.lower() if len(c.lower()) == 1 else c for c in text)
 
 
+def _plain(text):
+    """text as it is compared with typed values, both sides alike: NFKC, format characters out, white space one space,
+    trimmed (case is folded by _fold)."""
+    text = safety.clean_text(text)
+    if not text.isascii():
+        text = "".join(c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) != "Cf")
+    return safety.one_line(text)
+
+
+def _fold(text):
+    """(text case folded, the index in text of each of its characters, or None when they are the same)."""
+    if text.isascii():
+        return text.lower(), None
+    out, index = [], []
+    for i, c in enumerate(text):
+        folded = c.casefold()
+        out.append(folded)
+        index += [i] * len(folded)
+    return "".join(out), index
+
+
+_DECODERS = (unquote, unquote_plus)
+
+
+def _decodings(text):
+    """text and what it says after one to three rounds of percent decoding, '+' read as itself and as a space."""
+    yield text
+    if "%" not in text and "+" not in text:
+        return
+    for decode in _DECODERS:
+        out = text
+        for _ in range(3):
+            out = decode(out)
+            yield out
+
+
+class _Typed:
+    """The typed values, searched in one pass over a text: at each place the longest value that begins there, found by
+    bisection over the sorted values (the longest value that begins a text is an ancestor, by prefix, of the last
+    value sorted before it), so the cost does not grow with the number of values."""
+
+    def __init__(self, values=()):
+        self.values = sorted({v for v in values if len(v) >= TYPED_MIN})
+        self.heads = {v[:TYPED_MIN] for v in self.values}
+        self.longest = max(map(len, self.values), default=0)
+        self.parent, stack = {}, []
+        for v in self.values:
+            while stack and not v.startswith(stack[-1]):
+                stack.pop()
+            self.parent[v] = stack[-1] if stack else None
+            stack.append(v)
+
+    def spans(self, folded):
+        """(start, end) of every part of folded that a value covers, overlaps merged."""
+        out = []
+        if not self.values:
+            return out
+        for i in range(len(folded) - TYPED_MIN + 1):
+            if folded[i:i + TYPED_MIN] not in self.heads:
+                continue
+            window = folded[i:i + self.longest]
+            at = bisect.bisect_right(self.values, window)
+            v = self.values[at - 1] if at else None
+            while v is not None and not window.startswith(v):
+                v = self.parent[v]
+            if v is None:
+                continue
+            end = i + len(v)
+            if out and i < out[-1][1]:
+                out[-1][1] = max(out[-1][1], end)
+            else:
+                out.append([i, end])
+        return out
+
+
 def _typed_text(value):
     """What was typed, as text, or None when it has no length to speak of."""
     if isinstance(value, str):
@@ -156,6 +240,24 @@ def _typed_text(value):
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return repr(value)
     return None
+
+
+def _strings_of(value, budget):
+    """Every text a typed value holds: itself, or the strings and numbers inside a list or an object."""
+    stack, n = [value], 0
+    while stack:
+        v = stack.pop()
+        n += 1
+        if not n % 4096:
+            budget.check_time()
+        if isinstance(v, dict):
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+        else:
+            text = _typed_text(v)
+            if text is not None:
+                yield text
 
 
 def _marker(value):
@@ -187,48 +289,86 @@ class _Flow:
     def __init__(self, em):
         self.em = em
         self.counts = dict.fromkeys(_COUNTED, 0)
-        self.values = []
+        self.typed = _Typed()
         self.many = False
         self.unlabelled = 0  # labels not stored
         self.unnamed = 0     # query names not stored
 
     def learn(self, steps):
-        seen = set()
+        """Every value of every step, and the values of consecutive type steps joined (all of them, and those into one
+        target): a value typed in parts comes back whole."""
+        values, forms = set(), set()
+        runs = [[], []]  # [the consecutive type steps], [those of them into one target]
+        target = None
+
+        def add(text, count=True):
+            text = text[:TYPED_LEARNED]
+            plain = _fold(_plain(text))[0]
+            if len(plain) < TYPED_MIN:
+                return
+            if count:
+                values.add(plain)
+            forms.add(plain)
+            raw = safety.clean_text(text).encode("utf-8")
+            for encode in (base64.b64encode, base64.urlsafe_b64encode):
+                coded = encode(raw).decode("ascii").casefold()
+                forms.add(coded)
+                forms.add(coded.rstrip("="))
+
+        def close(run):
+            if len(run) > 1:
+                add("".join(run), count=False)
+            run.clear()
+
         for i, step in enumerate(steps):
             if not i % 256:
                 self.em.budget.check_time()
-            if not isinstance(step, dict):
-                continue
-            text = _typed_text(step.get("value"))
-            if text is None or not TYPED_MIN <= len(text) <= LABEL_MAX:
-                continue
-            seen.add(_low(text))
-            if len(seen) > TYPED_DISTINCT:
-                self.many = True
-                break
-        self.values = sorted(seen, key=lambda v: (-len(v), v))
+            step = step if isinstance(step, dict) else {}
+            texts = []
+            for text in _strings_of(step.get("value"), self.em.budget):
+                texts.append(text)
+                self.em.budget.check_time()
+                add(text)
+            typed = step.get("action") == "type" and len(texts) == 1
+            here = step.get("target") if typed else None
+            if not typed:
+                close(runs[0])
+            if not typed or here != target:
+                close(runs[1])
+            target = here
+            if typed:
+                for run in runs:
+                    if sum(map(len, run)) < TYPED_LEARNED:
+                        run.append(texts[0])
+        for run in runs:
+            close(run)
+        self.many = len(values) > TYPED_DISTINCT
+        self.counts["many"] = int(self.many)
+        self.typed = _Typed(forms)
 
     def holds_typed(self, text):
-        low = _low(text)
-        return any(v in low for v in self.values)
+        """True when text holds a typed value, as written or percent decoded."""
+        for view in _decodings(text):
+            if self.typed.spans(_fold(_plain(view))[0]):
+                return True
+        return False
 
     def untype(self, text):
-        """text with every typed value in it replaced by <typed:N chars>."""
-        low = _low(text)
-        spans = []
-        for v in self.values:  # longest first
-            at = low.find(v)
-            while at >= 0:
-                if all(at >= e or at + len(v) <= s for s, e in spans):
-                    spans.append((at, at + len(v)))
-                at = low.find(v, at + len(v))
-        if not spans:
-            return text
-        self.counts["typed"] += 1
+        """A label (already plain) with every typed value in it replaced by <typed:N chars>; None when one is left that
+        cannot be cut out, because it is there only percent encoded."""
+        folded, index = _fold(text)
         parts, pos = [], 0
-        for start, end in sorted(spans):
+        for start, end in self.typed.spans(folded):
+            if index is not None:
+                start, end = index[start], index[end - 1] + 1
+            start = max(start, pos)
             parts += [text[pos:start], f"<typed:{end - start} chars>"]
             pos = end
+        rest = "\n".join(parts[::2] + [text[pos:]])
+        if parts or self.holds_typed(text):
+            self.counts["typed"] += 1
+        if self.holds_typed(rest):
+            return None
         return "".join(parts) + text[pos:]
 
     def label(self, value):
@@ -245,16 +385,19 @@ class _Flow:
             self.counts["labels"] += 1
             return None
         if self.many:
-            self.counts["many"] += 1
             return None
         text = safety.clean_text(value)
         if safety.scrub(text)[1]:
             self.counts["secrets"] += 1
         text = safety.scrub(jsscan.mask(text))[0]  # mask() covers whole a secret it touches
-        if _looks_encoded(text.strip()):
+        text = _plain(text)  # one line before anything is searched for
+        if _looks_encoded(text):
             self.counts["encoded"] += 1
             return None
-        return safety.one_line(redact(hide_assigned(self.untype(text)))) or None
+        text = self.untype(text)
+        if text is None:
+            return None
+        return safety.one_line(redact(hide_assigned(text))) or None
 
     def url(self, url):
         """(host, path template, query names) of an http or websocket URL; None when it is not one; "" when it is one
@@ -286,9 +429,18 @@ class _Flow:
         if not host or len(host) > 255 or not all(c.isalnum() or c in ".-_:[]" for c in host):
             self.counts["urls"] += 1
             return ""
+        root, folders = self.em.target.root, self.em.target.folders
+        if evidence.machine_path(root, f"http://{host}{path}", folders):
+            self.counts["folder"] += 1
+            return ""
+        if self.holds_typed(host):
+            self.counts["typed"] += 1
+            host = "{host}"
         segments = []
-        for seg in path.split("/"):
-            if self.values and seg and (self.holds_typed(seg) or self.holds_typed(unquote(seg))):
+        raw = path.split("/")
+        typed = self.typed_segments(raw)
+        for i, seg in enumerate(raw):
+            if seg and i in typed:
                 self.counts["typed"] += 1
                 seg = "{id}"
             plain = unquote(seg)
@@ -296,8 +448,36 @@ class _Flow:
                 segments += [seg, "{rest*}"]  # a development server naming a file of its computer
                 break
             held = jsscan.mask(seg) != seg or hide_assigned(seg) != seg  # password=... written as a segment
-            segments.append("{id}" if held else seg)
-        return host, keys.path_template("/".join(segments), concrete=True), self.query_names(query)
+            segments.append("{id}" if held or (seg and self.many) else seg)
+        template = keys.path_template("/".join(segments), concrete=True)
+        if evidence.machine_path(root, f"http://{host}{template}", folders):
+            self.counts["folder"] += 1
+            return ""
+        return host, template, self.query_names(query)
+
+    def typed_segments(self, segments):
+        """The indexes of the path segments a typed value covers: the path is compared as one text, percent decoded in
+        each way, so a value holding '/' or running over two segments is found too."""
+        out = set()
+        if not self.typed.values:
+            return out
+        views = [list(segments)]
+        for decode in _DECODERS:
+            view = segments
+            for _ in range(3):
+                view = [decode(s) for s in view]
+                views.append(view)
+        for view in views:
+            self.em.budget.check_time()
+            folded = [_fold(_plain(s))[0] for s in view]
+            ends, at = [], 0
+            for s in folded:
+                at += len(s) + 1
+                ends.append(at - 1)
+            for start, end in self.typed.spans("/".join(folded)):
+                first = bisect.bisect_right(ends, start)
+                out.update(range(first, bisect.bisect_left(ends, end) + 1))
+        return out
 
     def query_name(self, name):
         """A query parameter's decoded name as stored, or None (counted)."""
@@ -322,7 +502,7 @@ class _Flow:
         if self.holds_typed(name):
             self.counts["typed"] += 1
             return None
-        return name
+        return None if self.many else name
 
     def query_names(self, query):
         out = set()
@@ -359,7 +539,7 @@ class _Flow:
                         lost[0] = True
                         continue
                     name = key
-                    if len(name) > 100 or _is_id(name) or _PATHLIKE.search(name):
+                    if self.many or len(name) > 100 or _is_id(name) or _PATHLIKE.search(name):
                         name = "{id}"
                     elif self.holds_typed(name):
                         self.counts["typed"] += 1
@@ -392,6 +572,10 @@ def _merge(a, b):
     return a
 
 
+def _host_limits(key):
+    return [TYPED_HOST] if " {host}" in key else []
+
+
 class _Requests:
     """web.endpoint and web.payload-shape aggregated over one file (6.5)."""
 
@@ -419,7 +603,7 @@ class _Requests:
     def emit(self, em, digest, coverage, extra):
         for key in sorted(self.endpoints):
             e = self.endpoints[key]
-            lims = list(e["limitations"]) + extra
+            lims = list(e["limitations"]) + _host_limits(key) + extra
             em.emit("web.endpoint", key, f"The app requests {key}.", path=".", digest=digest,
                     data={"statuses": sorted(e["statuses"]), "requestTypes": sorted(e["request"]),
                           "responseTypes": sorted(e["response"]), "count": e["count"],
@@ -427,7 +611,7 @@ class _Requests:
                     limitations=lims, coverage="partial" if lims else coverage)
         for key, side in sorted(self.shapes):
             shape, lims, _ = self.shapes[(key, side)]
-            lims = lims + extra
+            lims = lims + _host_limits(key) + extra
             em.emit("web.payload-shape", f"{key} {side}", f"The {side} body of {key} has this shape.", path=".",
                     digest=digest, data={"shape": shape}, limitations=lims,
                     coverage="partial" if lims else coverage)
@@ -495,7 +679,7 @@ def run(target, em, opts):
         finally:  # a Stop goes on to the engine; what was gathered is kept, marked
             some = flow.counts["steps"] or flow.counts["requests"]
             lims = ([safety.UTF8_NOTE] if replaced else []) + ([] if finished else [STOPPED]) \
-                + ([SOME_LEFT] if some else [])
+                + ([SOME_LEFT] if some else []) + ([MANY_VALUES] if flow.many else [])
             requests.emit(em, digest, "partial" if lims else "complete", lims)
         if opts.get("har"):
             _har(em, flow, opts["har"])
@@ -527,7 +711,7 @@ def _steps(em, flow, steps, requests, digest, replaced):
         if n in numbers:
             flow.counts["repeat"] += 1
         numbers.add(n)
-        lims = list(base)
+        lims = list(base) + ([MANY_VALUES] if flow.many else [])
         lims += _step_requests(em, flow, step.get("requests"), requests)
         unlabelled = flow.unlabelled
         screen = flow.label(step.get("screen"))
@@ -535,6 +719,8 @@ def _steps(em, flow, steps, requests, digest, replaced):
         if action == "navigate":
             where = flow.url(step.get("url"))
             what = where[0] + where[1] if where else ""
+            if where and where[0] == "{host}":
+                lims.append(TYPED_HOST)
             if not where:
                 flow.counts["navigate"] += 1
                 lims.append("url not understood; not stored")
@@ -671,7 +857,7 @@ def _har(em, flow, path):
             _secrets(em, text, pieces, None, "the HAR file")
         finally:
             lims = ([safety.UTF8_NOTE] if replaced else []) + ([] if finished else [STOPPED]) \
-                + ([SOME_LEFT] if requests.left else [])
+                + ([SOME_LEFT] if requests.left else []) + ([MANY_VALUES] if flow.many else [])
             requests.emit(em, None, "partial" if lims else "complete", lims)
 
 

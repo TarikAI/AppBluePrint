@@ -261,7 +261,7 @@ class CaptureFixtureTest(Project):
         study, records = self.cap(steps)
         self.assertIn("999 click", by_kind(records)["flow.step"])
         self.assertNotIn("flow.screen", by_kind(records))
-        self.assertTrue(any("too many different values" in n for n in study["coverage"]["notes"]))
+        self.assertIn(capture._COUNTED["many"], study["coverage"]["notes"])
 
     def test_labels_that_are_too_long_or_encoded_are_not_stored(self):
         blob = "QWxhZGRpbjpvcGVuIHNlc2FtZQ9" * 3
@@ -1374,6 +1374,122 @@ class SecondRoundTest(Project):
                     self.assertFalse(evidence.names_folder(text, known), (folders, text))
 
 
+class TypedValueTest(Project):
+    """A typed value is never stored, however it comes back (PR #33, M1)."""
+
+    def typed(self, values, **later):
+        steps = [step(i, "type", target="field", value=v) for i, v in enumerate(values, 1)]
+        steps.append(step(900, **later))
+        study, records = self.cap(steps)
+        return study, by_kind(records)
+
+    def test_a_host_that_holds_one(self):
+        url = "https://acme-secretcorp.slack.test/x"
+        _, got = self.typed(["acme-secretcorp"], action="navigate", url=url,
+                            requests=[request(url, responseShape={"a": 1})])
+        self.assertNotIn("secretcorp", self.stored())
+        end = got["web.endpoint"]["GET {host}/x"]
+        self.assertEqual((end["coverage"], end["limitations"]), ("partial", [capture.TYPED_HOST]))
+        self.assertEqual(got["web.payload-shape"]["GET {host}/x response"]["limitations"], [capture.TYPED_HOST])
+        self.assertIn("900 navigate {host}/x", got["flow.step"])
+        self.assertIn(capture.TYPED_HOST, got["flow.step"]["900 navigate {host}/x"]["limitations"])
+
+    def test_white_space_and_case_are_the_same_on_both_sides(self):
+        for value in ("Hunter22secret\n", "  Hunter22secret  "):
+            _, got = self.typed([value], action="click", target="x Hunter22secret")
+            self.assertIn("900 click x <typed:14 chars>", got["flow.step"])
+        for label in ("Welcome john  smith", "Welcome john\u00a0smith", "Welcome john\nsmith",
+                      "Welcome JOHN\u200b smith", "Welcome \uff4aohn smith"):
+            _, got = self.typed(["john smith"], action="click", target=label, screen=label)
+            self.assertIn("900 click Welcome <typed:10 chars>", got["flow.step"], ascii(label))
+        self.assertNotIn("smith", self.stored().lower())
+
+    def test_encoded_in_a_path_or_a_label(self):
+        for value, url in (("john smith", "https://a.test/search/john+smith/x"),
+                           ("john smith", "https://a.test/john%2520smith/x"),
+                           ("john/smith", "https://a.test/s/john/smith/x"),
+                           ("a+b smith", "https://a.test/a+b%20smith/x")):
+            with self.subTest(url=url):
+                _, got = self.typed([value], action="navigate", url=url, requests=[request(url)])
+                self.assertNotIn("smith", self.stored())
+                self.assertNotIn("john", self.stored())
+                self.assertTrue(any("{id}" in k and k.endswith("/x") for k in got["web.endpoint"]))
+        _, got = self.typed(["john smith&co"], action="click", target="/s/john%20smith%26co",
+                            screen="at /s/john+smith%26co now")
+        flow = got["flow.step"]["900 click"]
+        self.assertEqual((flow["data"]["screen"], flow["limitations"]), (None, [capture.NO_LABEL]))
+        self.assertNotIn("smith", self.stored())
+
+    def test_every_string_of_a_list_or_object_value(self):
+        for value in (["Hunter22secret"], {"text": "Hunter22secret"}, {"a": [{"b": "Hunter22secret"}]}):
+            _, got = self.typed([value], action="click", target="x Hunter22secret")
+            self.assertIn("900 click x <typed:14 chars>", got["flow.step"])
+        self.assertNotIn("Hunter22secret", self.stored())
+
+    def test_a_long_value_is_learned_by_its_first_1000_characters(self):
+        value = "Zq" + "longtyped " * 150
+        _, got = self.typed([value], action="navigate", url="https://a.test/" + value.replace(" ", "%20") + "/x")
+        self.assertNotIn("longtyped", self.stored())
+
+    def test_consecutive_type_steps_are_learned_joined(self):
+        _, got = self.typed(["abcdef", "defghi"], action="click", target="row abcdefghi end")
+        self.assertIn("900 click row <typed:9 chars> end", got["flow.step"])
+        for values, label in ((["Hunter", "22", "se"], "Hunter22se"), (list("hunter22"), "hunter22")):
+            _, got = self.typed(values, action="click", target=label)
+            self.assertIn(f"900 click <typed:{len(label)} chars>", got["flow.step"])
+        steps = [step(1, "type", target="user", value="bob-the-first")]
+        steps += [step(2 + i, "type", target="pw", value=c) for i, c in enumerate("hunter22")]
+        _, records = self.cap(steps + [step(50, "click", target="hunter22")])
+        self.assertIn("50 click <typed:8 chars>", by_kind(records)["flow.step"])
+
+    def test_base64_of_a_typed_value(self):
+        value = "Hunter22?>secret"
+        for encode in (base64.b64encode, base64.urlsafe_b64encode):
+            text = encode(value.encode()).decode()
+            self.typed([value], action="click", target="x " + text.rstrip("="), screen=text)
+            self.assertNotIn(text.rstrip("=")[:12], self.stored())
+
+    def test_over_500_values_nothing_concrete_is_stored(self):
+        secret = "Hunter2pw"
+        steps = [step(i, "type", value=f"value-{i:05d}") for i in range(501)]
+        steps += [step(600, "type", value=secret),
+                  step(601, "navigate", url=f"https://h.test/u/{secret}", screen=secret,
+                       requests=[request(f"https://h.test/u/{secret}?{secret}=1&q=2",
+                                         requestShape={secret: 1, "plain": 1})]),
+                  step(602, "click", target=secret, requests=[request(f"https://{secret.lower()}.test/x")])]
+        study, records = self.cap(steps)
+        got = by_kind(records)
+        self.assertNotIn(secret.lower(), self.stored().lower())
+        self.assertEqual(sorted(got["web.endpoint"]), ["GET h.test/{id}/{id}", "GET {host}/{id}"])
+        end = got["web.endpoint"]["GET h.test/{id}/{id}"]
+        self.assertEqual((end["data"]["queryParams"], end["coverage"]), ([], "partial"))
+        self.assertIn(capture.MANY_VALUES, end["limitations"])
+        self.assertEqual(got["web.payload-shape"]["GET h.test/{id}/{id} request"]["data"]["shape"],
+                         {"{id}": "number"})
+        self.assertNotIn("flow.screen", got)
+        self.assertIn(capture.MANY_VALUES, got["flow.step"]["601 navigate h.test/{id}/{id}"]["limitations"])
+        self.assertEqual([n for n in study["coverage"]["notes"] if "500" in n], [capture._COUNTED["many"]])
+
+    def test_the_template_says_that_short_values_stay(self):
+        self.assertIn("shorter than 4 characters", "\n".join(capture.TEMPLATE_PROCEDURE))
+        _, got = self.typed(["123"], action="click", target="cvv 123")
+        self.assertIn("900 click cvv 123", got["flow.step"])
+
+    def test_the_search_finds_the_longest_match_at_every_place(self):
+        values = ["abcd", "abcdabcd", "abce", "bcdab", "xxxx", "abcdz", "cdabq"]
+        typed = capture._Typed(values)
+        for text in ("abcdabcdabcf", "zzabcdabqxx", "xxxxxxxx", "abcdabcabceabcdz", "", "abc"):
+            covered = set()
+            for i in range(len(text)):
+                for v in values:
+                    if text.startswith(v, i):
+                        covered.update(range(i, i + len(v)))
+            got = set()
+            for a, b in typed.spans(text):
+                got.update(range(a, b))
+            self.assertEqual(got, covered, text)
+
+
 def _texts(value):
     if isinstance(value, str):
         yield value
@@ -1427,11 +1543,12 @@ class TimeCheckTest(Project):
         places = {}
         for module, name, line in seen:
             places[f"{module}.{name}"] = places.get(f"{module}.{name}", 0) + 1
-        self.assertEqual(places, PLACES)
+        self.assertEqual(places, PLACES, sorted(set(places.items()) ^ set(PLACES.items())))
 
 
 PLACES = {"capture._har": 1, "capture._secrets": 1, "capture._step_requests": 1, "capture._steps": 2,
-          "capture._strings": 1, "capture.clean": 1, "capture.learn": 1, "capture.query_names": 1,
+          "capture._strings": 1, "capture.clean": 1, "capture.learn": 2,
+          "capture.query_names": 1, "capture.typed_segments": 1,
           "importers._facts": 1, "importers._found": 1, "importers._links": 1, "importers._modules": 1, "importers._node": 1,
           "importers._record": 2, "importers._records": 4, "importers._strings": 1, "importers._unknowns": 1,
           "importers.endpoints": 2, "importers.read": 1, "importers.smali": 1, "importers.source": 1,
@@ -1503,7 +1620,7 @@ class SweepTest(Project):
     def test_the_documents_hold_every_key_the_modules_read(self):
         named = self.names(CAPTURE_FULL) | self.names(HAR_FULL) | self.names(REA_FULL)
         # read from the engine's own study record, not from a foreign file
-        mine = {"skipped", "truncated", "stoppedBy", "own", "name", "id", "evidence", "secrets"}
+        mine = {"skipped", "truncated", "stoppedBy", "own", "name", "id", "evidence", "secrets", "folder"}
         # the modules' own tables: counts, state, folder names, limits
         mine |= {"urls", "java", "kotlin", "literals", "repeat", "shapes", "query", "packages", "resources", "key",
                  "textBytes", "captureBytes", "reaBundleBytes",
