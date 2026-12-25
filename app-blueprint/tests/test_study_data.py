@@ -7,6 +7,7 @@ import argparse
 import ast
 import contextlib
 import copy
+import ctypes
 import io
 import json
 import os
@@ -27,6 +28,7 @@ from unittest import mock
 
 import support as S
 import fixtures_text as FT
+import venv
 from bp import core, evidence
 from bp.core import BlueprintError
 from bp.study import compare, datafiles, engine, safety
@@ -2565,6 +2567,128 @@ class PlantedProgramTest(ChildProject):
         self.assertEqual(study["coverage"]["stoppedBy"], "time-limit")
         self.assertEqual(sorted(p.name for p in folder.glob("*.marker")), [])
         self.assertEqual([c for c in started if not os.path.isabs(c[0])], [])
+
+
+class ChildAnswerTest(ChildProject):
+    """What comes back from the child is not trusted to have any shape or size."""
+
+    ROW = ["table", "t", "t", "CREATE TABLE t (a)"]
+
+    def answered(self, code, **kw):
+        path = self.tmp / "target" / "a.db"
+        if not path.exists():
+            self.sql("a.db", "CREATE TABLE t (a)")
+        with mock.patch.object(datafiles, "_CHILD", code):
+            return self.study(path, replace=True, **kw)["coverage"]
+
+    def says(self, answer):
+        return self.answered(f"print({json.dumps(answer)!r})")
+
+    def test_an_answer_of_the_wrong_shape_is_an_error(self):
+        self.assertEqual(self.says({"rows": [self.ROW], "left": None})["skipped"], {})
+        self.assertEqual(self.keys("data.table"), ["t"])
+        rows = [1, "x", {}, [1], [self.ROW[:3]], [self.ROW + [None]], [dict.fromkeys("abcd")], [self.ROW, 7]]
+        rows += [[self.ROW[:i] + [bad] + self.ROW[i + 1:]] for i in range(4) for bad in (5, 1.5, True, [], {})]
+        answers = [1, [], "x", None, True, {}, {"rows": []}, {"left": None}, {"rows": [], "left": None, "more": 1}]
+        answers += [{"rows": r, "left": None} for r in rows]
+        answers += [{"rows": [], "left": left} for left in (5, "other", [], {})]
+        answers += [{"skip": reason, "note": None} for reason in (5, [], {}, None, "nonsense")]
+        answers += [{"skip": "limit", "note": note} for note in (5, [], {})] + [{"skip": "limit"}]
+        for answer in answers:
+            self.assertEqual((self.says(answer)["skipped"], self.records()), ({"error": 1}, []), answer)
+        self.assertEqual(self.answered("print('[' * 100000)")["skipped"], {"error": 1})
+        with mock.patch.object(datafiles, "OBJECTS_MAX", 1):
+            self.assertEqual(self.says({"rows": [self.ROW, self.ROW], "left": None})["skipped"], {"error": 1})
+
+    def test_the_answer_has_a_size_limit(self):
+        good = json.dumps({"rows": [self.ROW], "left": None})
+        write = f"import sys; sys.stdout.write({good!r})"
+        for room, skipped in ((0, {}), (-1, {"limit": 1})):
+            with mock.patch.object(datafiles, "OUTPUT_MAX", len(good) + room):
+                coverage = self.answered(write)
+            self.assertEqual(coverage["skipped"], skipped, room)
+        self.assertIn(datafiles.OUTPUT_NOTE, coverage["notes"])
+        children, real = [], subprocess.Popen
+
+        def popen(*a, **k):
+            children.append(real(*a, **k))
+            return children[-1]
+
+        started = time.monotonic()
+        with mock.patch.object(datafiles, "OUTPUT_MAX", 1 << 20), mock.patch.object(datafiles.subprocess, "Popen", popen):
+            coverage = self.answered("import sys\nwhile True: sys.stdout.write('x' * 65536)", time_limit=60)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual((coverage["skipped"], coverage["stoppedBy"]), ({"limit": 1}, None))
+        self.assertIsNotNone(children[0].poll())
+
+    def test_the_limit_holds_every_schema_that_is_read(self):
+        self.assertGreaterEqual(datafiles.OUTPUT_MAX, 4 * datafiles.SCHEMA_BYTES + 32 * datafiles.OBJECTS_MAX)
+        path = self.sql("u.db", "CREATE TABLE \"\U0001F600\" (a)")
+        self.study(path)
+        self.assertEqual(self.keys("data.table"), ["\U0001F600"])
+
+    def test_the_time_is_checked_before_the_child_is_started(self):
+        budget = safety.Budget({"timeLimit": 5}, clock=iter([0.0, 9.0, 9.0, 9.0]).__next__)
+        with mock.patch.object(datafiles.subprocess, "Popen") as popen, self.assertRaises(safety.Stop):
+            _SCHEMA(self.tmp / "a.db", budget)
+        popen.assert_not_called()
+
+    def test_the_child_starts_no_process(self):
+        # killing the child is the whole kill only while this holds
+        events = ("subprocess.Popen", "os.system", "os.exec", "os.fork", "os.forkpty", "os.posix_spawn", "os.spawn",
+                  "os.startfile", "_winapi.CreateProcess")
+        hook = f"import sys, os\nsys.addaudithook(lambda e, a: os._exit(9) if e in {events!r} else None)\n"
+        self.assertEqual(self.answered(hook + datafiles._CHILD)["skipped"], {})
+        self.assertEqual(self.keys("data.table"), ["t"])
+        self.assertEqual(self.answered(hook + "os.system('exit 0')")["skipped"], {"error": 1})
+
+    def test_nothing_is_left_running_after_the_kill(self):
+        # in a virtual environment python.exe on Windows is a launcher with the real interpreter as its child
+        venv.create(self.tmp / "venv", with_pip=False, symlinks=os.name != "nt")
+        launcher = self.tmp / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        marks = []
+        for n, python in enumerate((sys.executable, str(launcher))):
+            started, survived = self.tmp / f"started{n}", self.tmp / f"survived{n}"
+            code = (f"import pathlib, time\npathlib.Path({str(started)!r}).touch()\ntime.sleep(12)\n"
+                    f"pathlib.Path({str(survived)!r}).touch()")
+            with mock.patch.object(datafiles.sys, "executable", python):
+                self.assertEqual(self.answered(code, time_limit=8)["stoppedBy"], "time-limit", python)
+            marks.append((started, survived))
+        time.sleep(8)       # past the moment at which a child that lives on would write
+        self.assertEqual([(a.exists(), b.exists()) for a, b in marks], [(True, False)] * 2)
+
+    def test_a_short_name_is_read(self):
+        if os.name != "nt":
+            self.skipTest("8.3 names are a Windows thing")
+        path = self.sql("a long database name.db", "CREATE TABLE t (a)")
+        buffer = ctypes.create_unicode_buffer(1024)
+        ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, len(buffer))
+        if "~" not in buffer.value:
+            self.skipTest("this volume makes no 8.3 names")
+        self.study(buffer.value)
+        self.assertEqual(self.keys("data.table"), ["t"])
+
+    def test_a_hard_link_is_read_and_a_symbolic_link_out_of_the_target_is_not(self):
+        outside = self.tmp / "outside.db"
+        con = sqlite3.connect(str(outside))
+        con.execute("CREATE TABLE elsewhere (a)")
+        con.close()
+        folder = self.tmp / "target"
+        folder.mkdir()
+        try:
+            os.link(outside, folder / "hard.db")
+        except OSError as e:
+            self.skipTest(f"no hard links here: {e}")
+        study = self.study(folder)
+        self.assertEqual(self.keys("data.table"), ["elsewhere"])
+        self.assertTrue(any("hard link" in note for note in study["coverage"]["notes"]))
+        os.remove(folder / "hard.db")
+        try:
+            os.symlink(outside, folder / "soft.db")
+        except OSError:
+            return      # Windows without the right to make one
+        self.study(folder, replace=True)
+        self.assertEqual(self.records(), [])
 
 
 class SkippedSecretTest(CompareBase):

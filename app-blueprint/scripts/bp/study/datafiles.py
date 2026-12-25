@@ -26,6 +26,8 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -66,6 +68,8 @@ NAME_MAX = 10_000               # bytes of a SQLite object name
 SQL_MAX = 1024 * 1024           # bytes of one CREATE statement that is parsed
 OBJECTS_MAX = 100_000           # schema objects read from one database
 SCHEMA_BYTES = 32 * 1024 * 1024  # characters of schema text kept from one database
+# bytes of the child's answer that are read: it is UTF-8, so at most 4 for a character of schema text, and the rows
+OUTPUT_MAX = 4 * SCHEMA_BYTES + 64 * OBJECTS_MAX
 PROGRESS_STEP = 10              # virtual machine instructions between two progress calls (one can take long)
 PROGRESS_CALLS = 2_000_000      # ... and the most calls one database may take
 # SQLite reads and parses the whole schema before the first row, so only its own allocator can bound that. The pragma is
@@ -86,6 +90,7 @@ MEMORY_NOTE = f"a SQLite database needs more than {HEAP_LIMIT >> 20} MiB of memo
 LONG_SQL_NOTE = f"a SQLite database was not read: it has a statement over {SQL_MAX >> 20} MiB"
 NO_CHILD_NOTE = "a SQLite database was not read: no helper process could be started to bound the time"
 SLOW_NOTE = "a SQLite database was not read within the time limit"
+OUTPUT_NOTE = "a SQLite database was not read: the helper process gave more than an answer can hold"
 STEPS_NOTE = "a property list was not read in full: the walk over its key paths stopped at the step limit"
 UNREAD_OBJECT_NOTE = "trigger or index entries without a table, and objects of an unknown type, were not read"
 BAD_SECTION_NOTE = "a part of an API description that does not have the expected shape was not read"
@@ -430,7 +435,38 @@ def _serve(seconds):
         answer = {"skip": "limit", "note": SLOW_NOTE}
     except MemoryError:
         answer = {"skip": "limit", "note": MEMORY_NOTE}
-    sys.stdout.buffer.write(json.dumps(answer).encode("ascii"))
+    sys.stdout.buffer.write(json.dumps(answer, ensure_ascii=False).encode("utf-8"))
+
+
+def _exchange(child, payload, out):
+    """Give the child its path and collect what it writes, at most one byte over OUTPUT_MAX. In a thread of its own:
+    that is how the read has a time limit on every system."""
+    with contextlib.suppress(OSError):      # the child may be gone already
+        child.stdin.write(payload)
+    with contextlib.suppress(OSError):
+        child.stdin.close()
+    with contextlib.suppress(OSError, ValueError, MemoryError):
+        while len(out) <= OUTPUT_MAX:
+            chunk = child.stdout.read1(min(1 << 16, OUTPUT_MAX + 1 - len(out)))
+            if not chunk:
+                break
+            out += chunk
+
+
+def _answer(data):
+    """("rows", rows, left) or ("skip", reason, note) from what the child wrote; ValueError for any other shape."""
+    answer = json.loads(data)
+    if type(answer) is dict and answer.keys() == {"skip", "note"}:
+        reason, note = answer["skip"], answer["note"]
+        if reason in ("limit", "malformed", "error") and (note is None or type(note) is str):
+            return "skip", reason, note
+    elif type(answer) is dict and answer.keys() == {"rows", "left"}:
+        rows, left = answer["rows"], answer["left"]
+        if type(rows) is list and len(rows) <= OBJECTS_MAX and left in (None, OBJECTS_NOTE, SCHEMA_NOTE) \
+                and all(type(row) is list and len(row) == 4 and all(v is None or type(v) is str for v in row)
+                        for row in rows):
+            return "rows", [tuple(row) for row in rows], left
+    raise ValueError("not an answer of the child")
 
 
 def _schema(path, budget):
@@ -451,31 +487,41 @@ def _schema(path, budget):
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except (OSError, ValueError):
         raise safety.Skip("limit", NO_CHILD_NOTE) from None
+    out, began = bytearray(), time.monotonic()
+    reader = threading.Thread(target=_exchange, args=(child, os.fsencode(os.path.abspath(path)), out), daemon=True)
     try:
-        out = child.communicate(os.fsencode(os.path.abspath(path)), timeout=left)[0]
-    except subprocess.TimeoutExpired:
-        # what was left of the study's time is gone. The study clock is not asked: on Windows before Python 3.13 it
-        # moves in steps of 16 ms and can still say no
-        raise safety.Stop("time-limit") from None
+        reader.start()
+        reader.join(left)
+        if not reader.is_alive():
+            if len(out) > OUTPUT_MAX:
+                raise safety.Skip("limit", OUTPUT_NOTE)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                child.wait(max(left - (time.monotonic() - began), 0.001))
+        if reader.is_alive() or child.poll() is None:
+            # what was left of the study's time is gone. The study clock is not asked: on Windows before Python 3.13
+            # it moves in steps of 16 ms and can still say no
+            raise safety.Stop("time-limit")
     finally:
         if child.poll() is None:
             child.kill()
             child.wait()
-        for pipe in (child.stdin, child.stdout):
-            with contextlib.suppress(OSError):
-                pipe.close()
-    try:        # the child bounds what it writes as this process would what it reads
+        if reader.ident is not None:
+            reader.join(5)      # the pipe ends with the child
+        if not reader.is_alive():
+            for pipe in (child.stdin, child.stdout):
+                with contextlib.suppress(OSError):
+                    pipe.close()
+    try:
         if child.returncode:
             raise ValueError("the child failed")
-        answer = json.loads(out)
-        if "skip" not in answer:
-            return [tuple(row) for row in answer["rows"]], answer["left"]
-        reason, note = answer["skip"], answer["note"]
-    except (ValueError, KeyError, TypeError):
+        kind, first, second = _answer(out)
+    except (ValueError, RecursionError, MemoryError):
         raise safety.Skip("error") from None
-    if note == SLOW_NOTE:       # the child saw the time run out first
+    if kind == "rows":
+        return first, second
+    if second == SLOW_NOTE:     # the child saw the time run out first
         raise safety.Stop("time-limit")
-    raise safety.Skip(reason, note)
+    raise safety.Skip(first, second)
 
 
 def _schema_here(path, budget):
@@ -536,7 +582,8 @@ def _sqlite(target, em, rel, head, reading):
     if rel == ".":
         digest = target.digest
     else:
-        try:
+        try:    # SQLite opens the file by path, not through the engine's reader, which counts hard links
+            em.budget.hardlinks += os.stat(path).st_nlink > 1
             digest = core.proof_digest(path)
         except OSError:
             raise safety.Skip("error") from None
