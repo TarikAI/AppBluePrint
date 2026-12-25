@@ -43,6 +43,7 @@ STOPPED = "the reading stopped inside a file; not all of its records are stored"
 DEEPER = "{} app.asar files lie deeper in the folder and were not read"
 NOT_IN_APP = "this file was not found in the app"
 CUT_OBJECT = "the object could not be read to its end; more names are possible"
+UNSURE = "a '/' or a quote before this place can be read in two ways; what is code and what is text may be wrong here"
 NO_VERSION = "package.json gives no version"
 WHY = {"too-large": "a script, page or package.json over 5 MiB was not read",
        "binary": "a script, page or package.json is not text and was not read",
@@ -54,6 +55,7 @@ LEFT = {  # what was left out: the study note, with its count
     "built": "{} names that code builds or that can not be a name were not recorded",
     "object": "{} exposeInMainWorld calls pass no object written in the call; its names were not read",
     "cut": "{} objects could not be read to their end",
+    "unsure": "{} facts that stand in what may be a comment or a string were not recorded",
     "names": "{} dependency names were not kept (the record would be too large)",
     "place": "{} records share their place with another one and were not stored",
     "route": "{} path literals that name a file on a computer were not recorded as routes",
@@ -79,11 +81,13 @@ _FEED = re.compile(r"autoUpdater\s{0,32}\??\.\s{0,32}setFeedURL\s{0,8}\(")
 _PREFERENCES = re.compile(r'''webPreferences["']?\s{0,16}:\s{0,16}\{''')
 _LITERAL = re.compile(_LIT)
 _INTERPOLATION = re.compile(r"\$\{([^{}]{0,200})\}")
-_JUMP = re.compile(r'''["'`/(){}\[\],]''')           # what matters while a value of an object is skipped
+_TOKEN = re.compile(r'''["'`/(){}]|<!--''')         # what tells code from comments, strings, templates and patterns
+_EOL = re.compile(r"[\n\r\u2028\u2029]")
 _TEMPLATE = re.compile(r"[`\\$]")
-_PATTERN = re.compile(r"[\\\n/\[\]]")              # ... a regular expression
-_QUOTED = re.compile(r'''["'\\\n]''')
-_SCRIPT_OPEN = re.compile(r"(?i)<script(?=[\s/>])")
+_PATTERN = re.compile(r"[\\\n\r\u2028\u2029/\[\]]")  # what matters inside a regular expression
+_QUOTED = re.compile(r'''["'\\\n\r]''')
+_JUMP = re.compile(r"[(){}\[\],]")                # ... while a value of an object is skipped
+_SCRIPT_OPEN = re.compile(r"(?i)<(?:!--|script(?=[\s/>]))")
 _SCRIPT_CLOSE = re.compile(r"(?i)</script(?=[\s/>])")
 _SCRIPT_TYPE = re.compile(r'''(?i)type\s{0,8}=\s{0,8}["']?([A-Za-z0-9.+/-]{0,80})''')
 _SCRIPT_SRC = re.compile(r'''(?i)src\s{0,8}=\s{0,8}(?:"([^"\n]{0,2048})"|'([^'\n]{0,2048})'|([^\s"'<>]{1,2048}))''')
@@ -95,6 +99,12 @@ _UNSAFE = {"nodeIntegration": True, "contextIsolation": False, "sandbox": False,
            "allowRunningInsecureContent": True}
 _VALUES = {"true": True, "!0": True, "false": False, "!1": False}
 _WORD = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$")
+_NEEDLES = ("ipcMain", "ipcRenderer", "webContents", "contextBridge", "webPreferences", "setAsDefaultProtocolClient",
+            "registerSchemesAsPrivileged", "electron-updater", "autoUpdater") + tuple(_UNSAFE)
+_BEFORE_PATTERN = frozenset("(,=:[!&|?{;+-*%~^<>")    # behind one of them no division can stand
+_CONTROL = ("if", "while", "for", "with")                # a ')' of theirs ends no value
+_OPERATORS = ("typeof", "case", "in", "of", "delete", "void", "instanceof", "new", "throw", "else", "do", "yield",
+              "await")
 _SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
 _SCRIPT_TYPES = ("", "module", "text/javascript", "application/javascript", "text/ecmascript",
                  "application/ecmascript", "text/babel")
@@ -309,9 +319,11 @@ class _Lane:
         f = _File(self, app, path, stored, data, text, replaced)
         if waiting is not None and b"ipcRenderer" in data:
             f.secrets()
-            before = dict(self.left)
-            preloads.update(p for p, _, _, _ in f.preloads())
-            self.left.update(before)  # what it leaves out is counted when the file is scanned
+            if "webPreferences" in text:
+                before = dict(self.left)
+                f.read_code(text, [(0, len(text))])
+                preloads.update(p for p, _, _, _ in f.preloads())
+                self.left.update(before)  # what it leaves out is counted when the file is scanned
             waiting.append((path, None if path in app.members else data))  # a member's bytes are held already
             return
         done = False
@@ -343,6 +355,7 @@ class _File:
         self.path, self.stored, self.data, self.text, self.replaced = path, stored, data, text, replaced
         self.digest = lane.target.digest_of(stored, data)
         self.found, self.keep, self.hide = {}, [], []
+        self.code = None         # the _Code of its JavaScript
         self.work = 0            # characters of object literals that may still be read
         self._spans = self._ends = None
 
@@ -408,6 +421,8 @@ class _File:
         placed = set()
         for (kind, key, _), (claim, offset, data, limitations) in sorted(self.found.items(), key=lambda x: x[1][1]):
             self.em.budget.check_time()
+            if self.code is not None and UNSURE not in limitations and self.code.unsure(offset):
+                limitations = (*limitations, UNSURE)
             line += self.text.count("\n", at, offset)
             size += len(self.text[at:offset].encode("utf-8"))
             at = offset
@@ -421,7 +436,7 @@ class _File:
             self.emit(kind, key, claim, data, limitations, line=line, col=offset, offset=where)
 
     def emit(self, kind, key, claim, data, limitations=(), **place):
-        partial = self.replaced or CUT_OBJECT in limitations
+        partial = self.replaced or CUT_OBJECT in limitations or UNSURE in limitations
         self.em.emit(kind, key, claim, path=self.stored, digest=self.digest, data=data,
                      limitations=tuple(limitations) + ((safety.UTF8_NOTE,) if self.replaced else ()),
                      coverage="partial" if partial else "complete", **place)
@@ -442,6 +457,45 @@ class _File:
             if not i % 512:
                 self.em.budget.check_time()
             yield g, m
+
+    def read_code(self, text, parts):
+        """The _Code of text, read once."""
+        if self.code is None:
+            self.code = _Code(text, parts, self.em.budget.check_time)
+        return self.code
+
+    def dead(self, offset):
+        """A match at offset stands in a comment or a string: no fact, and counted when that is not certain."""
+        if self.code.unsure(offset):
+            self.leave("unsure")
+
+    def calls(self, rx):
+        """The matches of rx whose first character is code and does not go on a longer word."""
+        text, mask = self.code.text, self.code.mask
+        for g, m in self.matches(rx, text):
+            if g and text[g - 1] in _WORD:
+                continue
+            if mask[g]:
+                self.dead(g)
+                continue
+            yield g, m
+
+    def is_key(self, start, size):
+        """True when the word at start is the whole name of a member: a quoted one from quote to quote, and '{' or ','
+        (or the beginning of the script) before it."""
+        text, mask, quote = self.code.text, self.code.mask, self.code.text[start + size]
+        if quote in ("\"", "'"):
+            at = start - 1
+            whole = at >= 0 and mask[at] == _OPEN and text[at] == quote
+        else:
+            at = start
+            whole = not mask[at]
+        if not whole:
+            if mask[start]:
+                self.dead(start)
+            return False
+        k, first = self.code.back(at), self.code.part(at)[0]
+        return k < first or text[k] in "{,"
 
     # ---- the files a file names
 
@@ -467,20 +521,20 @@ class _File:
         self.add("desktop.process", f"{role}:{stored}", claim.format(stored), offset, {}, spans,
                  () if there else (NOT_IN_APP,))
 
-    def preloads(self, code=None):
+    def preloads(self):
         """(stored path, is it in the app, offset, spans) of every preload script named in a webPreferences object."""
-        text, out, end = self.text if code is None else code, [], 0
+        text, out, end = self.code.text, [], 0
         self.work = 4 * len(text) + 4096
         for g, m in self.matches(_PREFERENCES, text):
             start = g + len(m.group(0))
-            if start < end or (g and text[g - 1] in _WORD):
+            if start < end or not self.is_key(g, len("webPreferences")):
                 continue
-            members, stop, closed = self.object(text, start)
+            members, stop, closed = self.object(start)
             if closed:
                 end = stop
             else:
                 self.leave("cut")
-            for name, _, ks, ke, vs, ve in members:
+            for name, ks, ke, vs, ve in members:
                 if name == "preload":
                     out += self.preload(text, ks, ke, vs, min(ve, vs + 2048))
         return out
@@ -488,7 +542,7 @@ class _File:
     def preload(self, text, ks, ke, vs, ve):
         found = [(vs + m.start(), vs + m.end(), next(x for x in m.groups() if x is not None))
                  for m in _LITERAL.finditer(text[vs:ve])
-                 if not text[max(0, vs + m.start() - 12):vs + m.start()].rstrip("( ").endswith(("require", "["))]
+                 if self.code.mask[vs + m.start()] == _OPEN and not text[max(0, vs + m.start() - 12):vs + m.start()].rstrip("( ").endswith(("require", "["))]
         if not found:
             return []
         if any(self.secret(s, e) for s, e, _ in found):
@@ -529,13 +583,14 @@ class _File:
 
     # ---- object literals
 
-    def object(self, text, start):
-        """(members, end, closed) of the object literal whose '{' stands before start. A member is (name or None, is
-        the name quoted, name start, name end, value start, value end); None for a spread or a computed name."""
-        stop = min(len(text), start + OBJECT_MAX, start + max(0, self.work))
+    def object(self, start):
+        """(members, end, closed) of the object literal whose '{' stands before start. A member is (name or None, name
+        start, name end, value start, value end); None for a spread or a computed name."""
+        text, blank = self.code.text, self.code.blank
+        stop = min(self.code.part(start)[1], start + OBJECT_MAX, start + max(0, self.work))
         members, i, closed = [], start, False
         while True:
-            i = _blank(text, i, stop)
+            i = blank(i, stop)
             if i >= stop:
                 break
             c = text[i]
@@ -546,48 +601,32 @@ class _File:
                 i += 1
                 continue
             self.em.budget.check_time()
-            name, quoted, s, e = _member_name(text, i, stop)
-            end, ok = self.value_end(text, max(e, i), stop)
-            v = _blank(text, e, end)
-            members.append((name, quoted, s, e, v + 1 if text[v:v + 1] == ":" else v, end))
+            name, s, e = _member_name(self.code, i, stop)
+            end, ok = self.value_end(max(e, i), stop)
+            v = blank(e, end)
+            members.append((name, s, e, v + 1 if text[v:v + 1] == ":" else v, end))
             i = end
             if not ok:
                 break
         self.work -= i - start
         return members, i, closed
 
-    def value_end(self, text, i, stop):
-        """(where the value that goes on at i ends, True): the ',' or '}' outside its own brackets, strings, templates,
-        comments and regular expressions; (stop or the place, False) when the text does not fit together."""
-        stack, begin, steps = [], i, 0
+    def value_end(self, i, stop):
+        """(where the value that goes on at i ends, True): the ',' or '}' of code outside its own brackets; (stop or
+        the place, False) when the text does not fit together."""
+        text, mask, stack, steps = self.code.text, self.code.mask, [], 0
         while i < stop:
             steps += 1
             if not steps % 1024:
                 self.em.budget.check_time()
-            if stack and stack[-1] == "`":
-                m = _TEMPLATE.search(text, i, stop)
-                if m is None:
-                    return stop, False
-                i = m.end()
-                if m.group() == "`":
-                    stack.pop()
-                elif m.group() == "\\":
-                    i += 1
-                elif text[i:i + 1] == "{":
-                    stack.append("}")
-                    i += 1
-                continue
             m = _JUMP.search(text, i, stop)
             if m is None:
                 return stop, False
             i, c = m.start(), m.group()
-            if c in "\"'":
-                i = _string_end(text, i, stop)
-            elif c == "`":
-                stack.append("`")
-                i += 1
-            elif c == "/":
-                i = self.slash_end(text, i, begin, stop)
+            if mask[i]:
+                i = mask.find(0, i, stop)
+                if i < 0:
+                    return stop, False
             elif c in "([{":
                 stack.append({"(": ")", "[": "]", "{": "}"}[c])
                 i += 1
@@ -600,39 +639,6 @@ class _File:
             else:
                 i += 1
         return stop, False
-
-
-    def slash_end(self, text, i, begin, stop):
-        """Behind what begins with the '/' at i: a comment, a regular expression, or a division sign."""
-        if i + 1 < stop and text[i + 1] in "/*":
-            return _blank(text, i, stop)
-        k = i - 1
-        while k >= begin and text[k].isspace():
-            k -= 1
-        if k >= begin and text[k] not in "(,=:[!&|?{};+-*%~^<>" \
-                and not text[max(begin, k - 5):k + 1].endswith("return"):
-            return i + 1
-        k, bracket, steps, m = i + 1, False, 0, None
-        last = min(stop, i + max(0, self.work))
-        while k < last:
-            steps += 1
-            if not steps % 1024:
-                self.em.budget.check_time()
-            m = _PATTERN.search(text, k, last)
-            if m is None or m.group() == "\n":
-                break
-            k, c = m.end(), m.group()
-            if c == "\\":
-                k += 1
-            elif c == "[":
-                bracket = True
-            elif c == "]":
-                bracket = False
-            elif not bracket:
-                return min(k, stop)
-        k = last if m is None else k
-        self.work -= k - i  # no regular expression after all: what was looked at in vain is not free
-        return i + 1
 
 
 def _dotted(expression):
@@ -657,20 +663,209 @@ def _join(base, value):
     return "/".join(out) or None
 
 
-def _blank(text, i, stop):
-    """The first place from i that is neither white space nor inside a comment."""
-    while i < stop:
-        if text[i].isspace():
+# ------------------------------------------------------------------------------------------------ what is code
+
+_COMMENT, _INSIDE, _OPEN = 1, 2, 3
+
+
+class _Code:
+    """What of a JavaScript text is code: one linear pass that marks comments, strings, templates (but not the code of
+    their ${...}) and regular expressions. mask holds one number per character: 0 for code, _COMMENT, _INSIDE, and
+    _OPEN for the quote a string or template begins with.
+
+    parts: the (start, end) of each script in text; each is read by itself. A '/' divides or begins a regular
+    expression. What stands before it tells which, but not for certain behind the ')' of an if, a while or a for, a '}',
+    '++', '--' or an operator word; then, when the line has a '/' that could end the expression, everything behind that
+    place is unsure. So is what follows a string without an end."""
+
+    def __init__(self, text, parts, tick):
+        self.text, self.tick, self.mask = text, tick, bytearray(len(text))
+        self.starts, self.ends = [s for s, _ in parts], [e for _, e in parts]
+        self.doubts = [None] * len(parts)
+        self.steps = 0
+        for k in range(len(parts)):
+            self.work = 4 * (self.ends[k] - self.starts[k]) + 4096  # characters that may be looked at in vain
+            self.read(k)
+
+    def part(self, i):
+        """(start, end) of the script that i lies in."""
+        k = max(0, bisect.bisect_right(self.starts, i) - 1)
+        return self.starts[k], self.ends[k]
+
+    def unsure(self, i):
+        doubt = self.doubts[max(0, bisect.bisect_right(self.starts, i) - 1)]
+        return doubt is not None and i >= doubt
+
+    def blank(self, i, stop):
+        """The first place from i that is neither white space nor inside a comment."""
+        text, mask = self.text, self.mask
+        while i < stop and (mask[i] == _COMMENT or text[i].isspace()):
             i += 1
-        elif text.startswith("//", i):
-            end = text.find("\n", i, stop)
-            i = stop if end < 0 else end
-        elif text.startswith("/*", i):
+        return i
+
+    def back(self, i):
+        """The last place before i that is neither white space nor inside a comment; before the script when none is."""
+        text, mask, first, i = self.text, self.mask, self.part(i)[0], i - 1
+        while i >= first and (mask[i] == _COMMENT or text[i].isspace()):
+            i -= 1
+        return i
+
+    # ---- the pass
+
+    def mark(self, start, end, value):
+        self.mask[start:end] = bytes((value,)) * (end - start)
+        return end
+
+    def check(self):
+        self.steps += 1
+        if not self.steps % 1024:
+            self.tick()
+
+    def read(self, k):
+        text, i, stop = self.text, self.starts[k], self.ends[k]
+        self.k, stack, closed = k, [], ""  # the open brackets; what the last ')' closed
+        if text.startswith("#!", i, stop):
+            i = self.line(i, stop)
+        while True:
+            self.check()
+            m = _TOKEN.search(text, i, stop)
+            if m is None:
+                return
+            i, c = m.start(), m.group()
+            if c in "\"'":
+                i = self.string(i, stop)
+            elif c == "`":
+                i = self.template(i, i + 1, stop, stack)
+            elif c == "/":
+                i = self.slash(i, stop, closed)
+            elif c == "<!--":
+                i = self.line(i, stop)
+            elif c == "(":
+                stack.append("if" if self.word(i) in _CONTROL else "(")
+                i += 1
+            elif c == ")":
+                closed = stack.pop() if stack and stack[-1] in ("(", "if") else ""
+                i += 1
+            elif c == "{":
+                stack.append("{")
+                i += 1
+            else:
+                while stack and stack[-1] in ("(", "if"):
+                    stack.pop()
+                i += 1
+                if stack and stack.pop() == "${":
+                    i = self.template(i, i, stop, stack)
+
+    def doubt(self, i):
+        if self.doubts[self.k] is None:
+            self.doubts[self.k] = i
+
+    def line(self, i, stop):
+        """A comment to the end of its line."""
+        m = _EOL.search(self.text, i, stop)
+        return self.mark(i, m.start() if m else stop, _COMMENT)
+
+    def string(self, i, stop):
+        end = _string_end(self.text, i, stop)
+        if end - i < 2 or self.text[end - 1] != self.text[i]:
+            self.doubt(i)
+        self.mark(i, end, _INSIDE)
+        self.mask[i] = _OPEN
+        return end
+
+    def template(self, start, i, stop, stack):
+        """The text of a template that begins at start (its quote, or behind the '}' of a ${...}): to the closing
+        quote, or into the next ${...}."""
+        text, end, opens = self.text, None, i > start
+        while end is None:
+            self.check()
+            m = _TEMPLATE.search(text, i, stop)
+            if m is None:
+                self.doubt(start)
+                end = i = stop
+            elif m.group() == "`":
+                end = i = m.end()
+            elif m.group() == "\\":
+                i = min(m.end() + 1, stop)
+            elif text.startswith("{", m.end(), stop):
+                stack.append("${")
+                end, i = m.end(), m.end() + 1
+            else:
+                i = m.end()
+        self.mark(start, end, _INSIDE)
+        if opens:
+            self.mask[start] = _OPEN
+        return i
+
+    def slash(self, i, stop, closed):
+        """Behind what begins with the '/' at i: a comment, a regular expression, or a division sign."""
+        text = self.text
+        if text.startswith("//", i, stop):
+            return self.line(i, stop)
+        if text.startswith("/*", i, stop):
             end = text.find("*/", i + 2, stop)
-            i = stop if end < 0 else end + 2
-        else:
-            break
-    return min(i, stop)
+            if end < 0:
+                self.doubt(i)
+            return self.mark(i, stop if end < 0 else end + 2, _COMMENT)
+        pattern, sure = self.meaning(i, closed)
+        if sure and not pattern:
+            return i + 1
+        end = self.pattern(i, stop)
+        if end is None:  # no regular expression can stand here
+            return i + 1
+        if not sure:
+            self.doubt(i)
+        return self.mark(i, end, _INSIDE) if pattern else i + 1
+
+    def meaning(self, i, closed):
+        """(does the '/' at i begin a regular expression, is that certain), by what stands before it."""
+        text, k = self.text, self.back(i)
+        if k < self.starts[self.k]:
+            return True, True
+        c = text[k]
+        if self.mask[k]:  # a string, a template or a regular expression: a value
+            return False, True
+        if c == ")":
+            return closed == "if", closed == "("
+        if c == "}" or (c == "<" and k == i - 1) or (c in "+-" and k and text[k - 1] == c):
+            return False, False
+        if c in _BEFORE_PATTERN:
+            return True, True
+        word = self.word(i)
+        return word == "return" or word in _OPERATORS, word not in _OPERATORS
+
+    def word(self, i):
+        """The word before i, when it is short and not the name of a member (x.return)."""
+        text, end = self.text, self.back(i) + 1
+        k, first = end, max(self.starts[self.k], end - 12)
+        while k > first and text[k - 1] in _WORD:
+            k -= 1
+        if k > self.starts[self.k] and (text[k - 1] in _WORD or (text[k - 1] == "." and text[k - 2:k - 1] != ".")):
+            return ""
+        return text[k:end]
+
+    def pattern(self, i, stop):
+        """The end of the regular expression that would begin at i, or None when its line has no end for it."""
+        text, k, bracket = self.text, i + 1, False
+        last = min(stop, i + max(0, self.work))
+        while True:
+            self.check()
+            m = _PATTERN.search(text, k, last)
+            if m is None or m.group() in "\n\r\u2028\u2029":
+                break
+            k, c = m.end(), m.group()
+            if c == "\\":
+                k += 1
+            elif c == "[":
+                bracket = True
+            elif c == "]":
+                bracket = False
+            elif not bracket:
+                return min(k, last)
+        if m is None and last < stop:  # too much was looked at in vain already
+            self.doubt(i)
+        self.work -= (last if m is None else k) - i
+        return None
 
 
 def _string_end(text, i, stop):
@@ -682,8 +877,8 @@ def _string_end(text, i, stop):
             return stop
         i = m.end()
         if m.group() == "\\":
-            i += 1
-        elif m.group() in (quote, "\n"):
+            i += 2 if text.startswith("\r\n", i) else 1
+        elif m.group() in (quote, "\n", "\r"):
             return min(i, stop)
 
 
@@ -693,27 +888,28 @@ def _word_end(text, i, stop):
     return i
 
 
-def _member_name(text, i, stop):
-    """(name, quoted, start, end) of the member that begins at i, past async, get, set and '*'; name None for a spread,
-    a computed name or anything else."""
+def _member_name(code, i, stop):
+    """(name, start, end) of the member that begins at i, past async, get, set and '*'; name None for a spread, a
+    computed name, one with an escape (a backslash) or anything else."""
+    text = code.text
     while i < stop:
         if text[i] in "\"'":
             end = _string_end(text, i, stop)
             value = text[i + 1:end - 1]
-            return (None if "\\" in value or text[end - 1] != text[i] or end - 1 == i else value), True, i, end
+            return (None if "\\" in value or text[end - 1] != text[i] or end - 1 == i else value), i, end
         if text[i] == "*":
-            i = _blank(text, i + 1, stop)
+            i = code.blank(i + 1, stop)
             continue
         end = _word_end(text, i, stop)
         if end == i:
             break
-        after = _blank(text, end, stop)
+        after = code.blank(end, stop)
         if text[i:end] in ("async", "get", "set") and after < stop and (
                 text[after] in "\"'*[" or _word_end(text, after, after + 1) > after):
             i = after
             continue
-        return text[i:end], False, i, end
-    return None, False, i, i
+        return (None if text.startswith("\\", end) else text[i:end]), i, end
+    return None, i, i
 
 
 # ------------------------------------------------------------------------------------------------ package.json
@@ -803,31 +999,32 @@ def _literal(m, first=1):
 
 def _script(f, preloads):
     f.secrets()
-    _facts(f, f.text, preloads)
+    _facts(f, f.text, [(0, len(f.text))], preloads)
     f.flush()
     f.leave("route", jsscan.analyze(f.text, f.stored, f.digest, f.em, replaced=f.replaced))
 
 
-def _facts(f, text, preloads):
+def _facts(f, text, parts, preloads):
     """The desktop facts of JavaScript text: a file's whole text, or the same length with everything that is not a
-    script blank. Adds to preloads the preload scripts the text names."""
+    script (parts: where each script stands) blank. Adds to preloads the preload scripts the text names."""
+    if not any(word in text for word in _NEEDLES):
+        return
+    code = f.read_code(text, parts)
 
     def call(rx, first=1):
         """(match start, match, callee span, literal span, what name() takes) of every call with a literal argument."""
-        for g, m in f.matches(rx, text):
-            if g and text[g - 1] in _WORD:
-                continue
+        for g, m in f.calls(rx):
             value, quote, s, e = _literal(m, first)
             if not value:
                 continue
             s, e = g + s, g + e
-            after = _blank(text, e, min(len(text), e + 256))
+            after = code.blank(e, len(text))
             if text[after:after + 1] == "+":  # "user:" + id
                 f.leave("built")
                 continue
             yield g, m, [(g, s), (s, e)], (value, s, e, quote)
 
-    for stored, there, offset, spans in f.preloads(text):
+    for stored, there, offset, spans in f.preloads():
         preloads.add(stored)
         f.process("preload", stored, there, "A window preloads {}.", offset, spans)
     bridge = False
@@ -838,25 +1035,25 @@ def _facts(f, text, preloads):
         world = f.name(*world) if g >= end else None
         if world is None:
             continue
-        near = min(len(text), spans[1][1] + 4096)
-        start = _blank(text, spans[1][1], near)
-        start = _blank(text, start + 1, near) if text[start:start + 1] == "," else start
+        start = code.blank(spans[1][1], len(text))
+        start = code.blank(start + 1, len(text)) if text[start:start + 1] == "," else start
         if text[start:start + 1] != "{":
             f.leave("object")
             continue
-        members, stop, closed = f.object(text, start + 1)
+        members, stop, closed = f.object(start + 1)
         if closed:
             end = stop
         else:
             f.leave("cut")
-        for name, quoted, s, e, _, _ in members:
+        limits = (() if closed else (CUT_OBJECT,)) + ((UNSURE,) if code.unsure(stop) else ())
+        for name, s, e, _, _ in members:
             if name is None:
                 f.leave("built")
                 continue
             name = f.name(name, s, e)
             if name is not None:
                 f.add("desktop.exposed-api", f"{world}.{name}", f"The pages can use {world}.{name}.", s, {},
-                      spans + [(s, e)], limitations=() if closed else (CUT_OBJECT,))
+                      spans + [(s, e)], limitations=limits)
     side = "preload" if bridge or f.stored in preloads else "renderer"
     for g, m, spans, channel in call(_IPC, 3):
         who, style = m.group(1), m.group(2)
@@ -868,39 +1065,39 @@ def _facts(f, text, preloads):
               {"side": where, "style": style}, spans)
     for g, m in f.matches(_SETTING, text):
         name, value, stop = m.group(1), m.group(2), g + len(m.group(0))
-        after = _blank(text, stop, min(len(text), stop + 256))
-        if (g and text[g - 1] in _WORD) or _VALUES[value] != _UNSAFE[name] \
-                or text[after:after + 1] not in ("", ",", "}"):
+        if _VALUES[value] != _UNSAFE[name] or not f.is_key(g, len(name)):
+            continue
+        after = code.blank(stop, len(text))
+        if text[after:after + 1] not in ("", ",", "}"):
             continue
         f.add("desktop.setting", name, f"A window sets {name} to {value}.", g, {"value": value}, [(g, stop)])
     for g, m, spans, scheme in call(_CLIENT):
         _scheme(f, f.name(*scheme), g, spans)
     end = 0
-    for g, m in f.matches(_PRIVILEGED, text):
+    for g, m in f.calls(_PRIVILEGED):
         start = g + len(m.group(0))
-        if start <= end or (g and text[g - 1] in _WORD):
+        if start <= end:
             continue
         end = _list_end(f, text, start)
+        limits = (UNSURE,) if code.unsure(end) else ()
         for s, n in safety.finditer(_SCHEME, text[start:end]):
             value, quote, a, b = _literal(n)
-            if value:
+            if value and f.is_key(start + s, len("scheme")):
                 a, b = start + s + a, start + s + b
-                _scheme(f, f.name(value, a, b, quote), start + s, [(g, start), (start + s, a), (a, b)])
-    for g, m in f.matches(_UPDATER, text):
-        if not (g and text[g - 1] in _WORD):
-            f.add("desktop.updater", "electron-updater", "The app updates itself with electron-updater.", g, {},
-                  [(g, g + len(m.group(0)))])
-    for g, m in f.matches(_FEED, text):
-        if not (g and text[g - 1] in _WORD):
-            f.add("desktop.updater", "autoUpdater", "The app sets the address autoUpdater asks for updates.", g, {},
-                  [(g, g + len(m.group(0)))])
+                _scheme(f, f.name(value, a, b, quote), start + s, [(g, start), (start + s, a), (a, b)], limits)
+    for g, m in f.calls(_UPDATER):
+        f.add("desktop.updater", "electron-updater", "The app updates itself with electron-updater.", g, {},
+              [(g, g + len(m.group(0)))])
+    for g, m in f.calls(_FEED):
+        f.add("desktop.updater", "autoUpdater", "The app sets the address autoUpdater asks for updates.", g, {},
+              [(g, g + len(m.group(0)))])
 
 
 def _list_end(f, text, start):
     """The end of the list that begins before start (at most 64 KiB; the rest of a longer one is not read)."""
-    i, stop = start, min(len(text), start + 65536)
+    i, stop = start, min(f.code.part(start)[1], start + 65536)
     while i < stop:
-        i, _ = f.value_end(text, i, stop)
+        i, _ = f.value_end(i, stop)
         if text[i:i + 1] != ",":
             break
         i += 1
@@ -909,13 +1106,13 @@ def _list_end(f, text, start):
     return max(i, start)
 
 
-def _scheme(f, scheme, offset, spans):
+def _scheme(f, scheme, offset, spans, limits=()):
     if scheme is None:
         return
     if len(scheme) > 64 or not scheme[0].isalpha() or any(c not in _SCHEME_CHARS for c in scheme):
         f.leave("built")
         return
-    f.add("desktop.protocol", scheme, f"The app registers the URL scheme {scheme}.", offset, {}, spans)
+    f.add("desktop.protocol", scheme, f"The app registers the URL scheme {scheme}.", offset, {}, spans, limits)
 
 
 # ------------------------------------------------------------------------------------------------ pages
@@ -930,8 +1127,13 @@ def _page(f, preloads):
     jsscan.framework_markers(f.text, f.stored, f.digest, f.em, source="html", replaced=f.replaced)
     text, code, pos, inline = f.text, [], 0, []
     end = 0
-    for g, _ in f.matches(_SCRIPT_OPEN):
+    for g, m in f.matches(_SCRIPT_OPEN):
         if g < end:
+            continue
+        if m.group(0) == "<!--":  # as a browser reads it: "<!-->" and "<!--->" are whole ones
+            end = text.find("-->", g + 2)
+            if end < 0:
+                break
             continue
         close = text.find(">", g)
         if close < 0:
@@ -947,7 +1149,7 @@ def _page(f, preloads):
         pos = end
         inline.append((close + 1, end))
     if inline:
-        _facts(f, "".join(code) + _spaces(text[pos:]), preloads)
+        _facts(f, "".join(code) + _spaces(text[pos:]), inline, preloads)
     f.flush(html=True)
     for start, end in inline:
         f.em.budget.check_time()

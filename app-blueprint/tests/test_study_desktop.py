@@ -753,7 +753,8 @@ class ScriptTest(Project):
             self.assertEqual(keys(records, "desktop.exposed-api"), ["w.a", "w.b"])
             for r in records:
                 if r["kind"] == "desktop.exposed-api":
-                    self.assertEqual((r["coverage"], r["limitations"]), ("partial", [desktop.CUT_OBJECT]))
+                    self.assertEqual((r["coverage"], r["limitations"]),
+                                     ("partial", [desktop.CUT_OBJECT] + [desktop.UNSURE] * ("`" in text)))
             self.assertIn(desktop.LEFT["cut"].format(1), cov["notes"])
         with mock.patch.object(desktop, "OBJECT_MAX", 12):
             cov, records = self.js("contextBridge.exposeInMainWorld('w', { a: 1, b: 2, c: 3 })")
@@ -1006,6 +1007,121 @@ class PageTest(Project):
         self.assertEqual(len(keys(records, "web.framework")), 1)
 
 
+# ------------------------------------------------------------------------------------------------ code or not
+
+def facts(records):
+    """The desktop facts of a study but the page and the package: (kind, key), sorted."""
+    return sorted((r["kind"].split(".")[1], r["key"]) for r in records
+                  if r["kind"].startswith("desktop.") and r["kind"] != "desktop.package")
+
+
+class CodeTest(Project):
+    DEAD = ["webSecurity: false,", "nodeIntegration: true,", "ipcMain.handle('dead', f)", "sandbox: false }",
+            "contextBridge.exposeInMainWorld('old', {gone: 1})", "app.setAsDefaultProtocolClient('deadproto')",
+            "autoUpdater.setFeedURL('x')", "new BrowserWindow({webPreferences:{preload:'old.js'}})",
+            "require('electron-updater')", "protocol.registerSchemesAsPrivileged([{scheme:'dead'}])"]
+
+    def test_comments_strings_templates_and_patterns_hold_no_facts(self):
+        shapes = ["// {}\n", "/* {} */", "/*\n {},\n */", "x = {{ // {{ {}\n a: 1 }};", "var help = \"use {{ {} now\";",
+                  "h = `a {{ {} b`;", "h = `${{a}} {{ {} ${{`b`}}`;", "h = `\\${{ {}`;", "h = '\\\n{{{}';".replace("'{", "{"),
+                  "<!-- {{ {}\n", "#!x {{ {}\n", "a = \"\\\r\n{{ {}\";"]
+        for dead in self.DEAD:
+            for shape in shapes:
+                if shape.startswith(("h = '",)) and "'" in dead:
+                    continue
+                text = shape.format(dead) + "\nipcMain.on('live');"
+                with self.subTest(text=text):
+                    cov, records = self.js(text, **{"old.js": ""})
+                    self.assertEqual(facts(records), [("ipc", "live")])
+                    self.assertEqual((cov["notes"], one(records, "desktop.ipc")["coverage"]), ([], "complete"))
+        cov, records = self.js("x = /[/]{sandbox: false,}/; y = a ? /'/ : /\\/`/; ipcMain.on('live')")
+        self.assertEqual((facts(records), cov["notes"]), ([("ipc", "live")], []))
+
+    def test_code_after_and_inside_them_is_read(self):
+        for text in ("a = '//'; {}", "a = `${{ {} }} text`;", "a = `${{ {{ b: `${{ 1 }}` }} }}`; {}", "/* ' */ {}",
+                     "a = \"\\\"\"; {}", "a = 1 / 2; b = '/'; {}", "a = b[1] / 2; c = \"/\"; {}", "// it's\n{}",
+                     "// it's\r{}", "a = (b) / 2; c = '/'; {}", "a = x.return / 2; c = '/'; {}", "<!-- it's\n{}",
+                     "a = `$`; {}", "a = /[\"/]/g; {}", "a = b\n/* ' */ / 2; c = '/'; {}", "#!/usr/bin/env node\n{}",
+                     "if (a) b(); /* ' */ /'/.test(c); {}", "return /'/; {}", "a = \"\\\r\n'\"; {}", "a = 'b' / '/'; {}",
+                     "f(')'); a = (b)\n/ 2; {}"):
+            text = text.format("ipcMain.on('live');")
+            with self.subTest(text=text):
+                cov, records = self.js(text)
+                self.assertEqual((facts(records), cov["notes"]), ([("ipc", "live")], []))
+                r = one(records, "desktop.ipc")
+                self.assertEqual((r["coverage"], r["limitations"]), ("complete", []))
+
+    def test_what_follows_a_place_that_can_not_be_told(self):
+        for text in ("if (a) /'/.test(b); {}", "while (f(a)) /'/.test(b); {}", "x = a++ / 2; b = '/'; {}",
+                     "x = a-- / 2; b = '/'; {}", "function f() {{}} / 2; b = '/'; {}", "x = typeof /'/; {}",
+                     "switch (a) {{ case /'/: }}; {}", "a = b in /'/; {}", "for (a of /'/) b(); {}", "delete /'/.x; {}",
+                     "void /'/; {}", "a = <b></b>; c = '/'; {}", "a = 'it\n{}", "do /'/.x; while (0); {}"):
+            text = "ipcMain.on('before');" + text.format("ipcMain.on('live'); // sandbox: false,\n")
+            with self.subTest(text=text):
+                cov, records = self.js(text)
+                self.assertEqual(facts(records), [("ipc", "before"), ("ipc", "live")])
+                for key, want in (("before", ("complete", [])), ("live", ("partial", [desktop.UNSURE]))):
+                    r = one(records, "desktop.ipc", key)
+                    self.assertEqual((r["coverage"], r["limitations"]), want)
+        cov, records = self.js("if (a) /'/.test(b); c = \"ipcMain.on('x')\"; // sandbox: false,")
+        self.assertEqual((facts(records), cov["notes"]), ([], [desktop.LEFT["unsure"].format(2)]))
+        _, records = self.js("x = (a) / 2;\nif (a) /b\n; x = a++ / 2; ipcMain.on('live')")  # no second '/' on the line
+        self.assertEqual(one(records, "desktop.ipc")["coverage"], "complete")
+        _, records = self.app({"package.json": package(), "p.html": "<script>if (a) /'/.test(b); ipcMain.on('x')"
+                               "</script><script>ipcMain.on('y')</script><script>'\n</script>"})
+        self.assertEqual([(k, one(records, "desktop.ipc", k)["coverage"]) for k in "xy"],
+                         [("x", "partial"), ("y", "complete")])
+
+    def test_a_comment_of_a_page_holds_no_script(self):
+        page = ('<!-- <script src="dead.js"></script> --><!--[if IE]><script src="ie.js"></script><![endif]-->'
+                '<!-- <script>ipcMain.on("dead")</script> --><!--><script src="a.js"></script><!---><script src="b.js">'
+                '</script><!-- a -- b --><script>ipcMain.on("x"); /* <!-- */</script><script src="c.js"></script>'
+                '<!-- <script src="end.js"></script>')
+        _, records = self.app({"package.json": package(), "p.html": page, "a.js": "", "b.js": "", "c.js": ""})
+        self.assertEqual(facts(records), [("ipc", "x")] + [("process", "renderer:" + n)
+                                                           for n in ("a.js", "b.js", "c.js", "p.html")])
+
+    def test_a_script_ends_with_its_page_part(self):
+        _, records = self.app({"package.json": package(), "p.html": "<script>a = `</script><script>ipcMain.on('x')"
+                               "</script><script>contextBridge.exposeInMainWorld('w', {a: 1,</script><script>b: 2})"})
+        self.assertEqual(facts(records), [("exposed-api", "w.a"), ("ipc", "x"), ("process", "renderer:p.html")])
+        self.assertEqual(one(records, "desktop.exposed-api")["limitations"], [desktop.CUT_OBJECT])
+
+    def test_the_whole_name_before_a_colon(self):
+        for text in ('args = { "no-sandbox": false }', "args = { 'x-contextIsolation': !1 }", "z = [b ? sandbox:!1, 2]",
+                     'z = [b ? "sandbox" : !1, 2]', "args = { 'sandbox\": false }", "args = { sandbox\": false }",
+                     "args = { \"sandbox': false }", "args = { a.sandbox: false }", "switch (a) { case sandbox: false }",
+                     "x = { 'webPreferences': 1, \"no-webPreferences\": { preload: 'p.js' } }",
+                     "x = a ? webPreferences: { preload: 'p.js' }", "registerSchemesAsPrivileged([{ colorscheme: 'dark' }])",
+                     "registerSchemesAsPrivileged([{ 'color-scheme': 'dark' }, { b: c ? scheme : 'dark' }])"):
+            with self.subTest(text=text):
+                self.assertEqual(facts(self.js(text, **{"p.js": ""})[1]), [])
+        for text in ("{ sandbox: false }", "{ a, sandbox: false }", "{ // why\n 'sandbox' : false }",
+                     "{ a: 1, /* { */ /* x */\n \"sandbox\": false }", "/* x */ sandbox: false", "sandbox: false"):
+            with self.subTest(text=text):
+                self.assertEqual(facts(self.js(text)[1]), [("setting", "sandbox")])
+        self.assertEqual(facts(self.js("sandbox: false /* " + "why " * 200 + "*/ }")[1]), [("setting", "sandbox")])
+        self.assertEqual(facts(self.js("a = {sandbox: false /* why */ || b}")[1]), [])
+
+    def test_objects_that_are_easy_to_misread(self):
+        for text, names in (("{ n: x++ / 2, lost: y / 3, z: 1 }", ["n", "lost", "z"]),
+                            ("{ real: function(s){ if (s) /\"/.test(s); }, two: 2, k: \"}, fake: 1, x: \\\"\" }",
+                             ["real", "two", "k"]),
+                            ("{ h: typeof /,x:/, last: 1 }", ["h", "last"]),
+                            ("{ first: 1, h: void /,x:/ }", ["first", "h"])):
+            with self.subTest(text=text):
+                _, records = self.js(f"contextBridge.exposeInMainWorld('a', {text}); ")
+                self.assertEqual(keys(records, "desktop.exposed-api"), sorted("a." + n for n in names))
+                for r in records:
+                    if r["kind"] == "desktop.exposed-api":
+                        self.assertEqual((r["coverage"], r["limitations"]), ("partial", [desktop.UNSURE]))
+        cov, records = self.js("contextBridge.exposeInMainWorld('a', { ab\\u0063: 1, \\u0061: 2, ok: 3 });")
+        self.assertEqual((keys(records, "desktop.exposed-api"), cov["notes"]),
+                         (["a.ok"], [desktop.LEFT["built"].format(2)]))
+        _, records = self.js("registerSchemesAsPrivileged([{ scheme: 'a', b: c++ / 2 / 1 }])")
+        self.assertEqual(one(records, "desktop.protocol")["coverage"], "partial")
+
+
 # ------------------------------------------------------------------------------------------------ privacy
 
 PASSWORD = "Planted" + "Pass" + "word77"
@@ -1225,11 +1341,13 @@ REGEX_CASES = {
     "desktop._PREFERENCES": [("webPreferences", " ", ":"), ("webPreferences:", " ", "{")],
     "desktop._LITERAL": _L,
     "desktop._INTERPOLATION": [("${", "a", "}")],
-    "desktop._JUMP": _L,
+    "desktop._TOKEN": _L + [("<!--", "a", "/"), ("(", " ", ")")],
+    "desktop._EOL": [("a", "a", "\n")],
+    "desktop._JUMP": [("(", "a", ")")],
     "desktop._TEMPLATE": _L,
     "desktop._PATTERN": [("[", "a", "]")],
     "desktop._QUOTED": _L,
-    "desktop._SCRIPT_OPEN": [("<script", "a", ">")],
+    "desktop._SCRIPT_OPEN": [("<script", "a", ">"), ("<!--", "-", ">")],
     "desktop._SCRIPT_CLOSE": [("</script", "a", ">")],
     "desktop._SCRIPT_TYPE": [("type", " ", "="), ("type=", "a", '"')],
     "desktop._SCRIPT_SRC": [("src", " ", "="), ('src="', "a", '"'), ("src=", "a", ">")],
@@ -1240,6 +1358,7 @@ REGEX_CASES = {
 HAND_CASES = ['contextBridge.exposeInMainWorld("a",{', 'contextBridge.exposeInMainWorld("a",{b:1})',
               'contextBridge.exposeInMainWorld("a",{b:/[', 'contextBridge.exposeInMainWorld("a"/*', "=/[", "webPreferences:{",
               'webPreferences:{preload:/["', 'ipcMain.on("a" /*', "registerSchemesAsPrivileged([", "`${`${", "sandbox:false/*",
+              "if(a)/", "a++/[", "{,sandbox:false,/**/", "(", "`${", "/*", "'\n",
               "<script", "<script>", '<script src="a.js">']
 
 
@@ -1269,7 +1388,8 @@ class LinearTest(Project):
                     started = time.monotonic()
                     for _ in safety.finditer(rx, text):
                         if name in ("desktop._LITERAL", "desktop._JUMP", "desktop._TEMPLATE", "desktop._PATTERN",
-                                    "desktop._QUOTED", "asar._BAD_CHAR", "asar._DRIVE"):
+                                    "desktop._TOKEN", "desktop._EOL", "desktop._QUOTED", "asar._BAD_CHAR",
+                                    "asar._DRIVE"):
                             break
                     took = time.monotonic() - started
                     self.assertLess(took, self.BOUND, f"{name} {prefix!r} input {i}: {took:.1f} s")
