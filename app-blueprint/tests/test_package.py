@@ -1128,6 +1128,20 @@ def program_start_problems(rel, source):
         up = parent[node]
         return isinstance(up, ast.Import) or (up.module, node.name) in (("bp", "core"), ("bp.core", "program"))
 
+    def check_git(call):
+        """core.run_git(root, ...) and core._git(root, ...): one of core.GIT_READS, written in the call."""
+        from bp import core
+        if (rel, where(call)) == ("bp/core.py", "_git") and ast.unparse(call) == "run_git(root, *args, timeout=10)":
+            return  # it hands on what it was given: its own callers are checked
+        words = []
+        for i, arg in enumerate(call.args[1:], 2):
+            words.append(arg.value if isinstance(arg, ast.Constant) else None)
+            if words[-1] == "--":
+                words += ["a path"] * (len(call.args) > i)
+                break
+        if not core.git_reads(words) or any(k.arg != "timeout" for k in call.keywords):
+            bad(call, f"git {words}: not in core.GIT_READS; ask the orchestrator")
+
     def from_program(name):
         """The name has one binding in its function, and that is name = core.program(...)."""
         around = scopes(name)
@@ -1186,7 +1200,13 @@ def program_start_problems(rel, source):
                     bad(node, f"{node.id} used as a value")
             elif node.id == "program" and rel == "bp/core.py" and not (isinstance(up, ast.Call) and up.func is node):
                 bad(node, "program used as a value")
-        elif isinstance(node, ast.Call):
+        if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load) \
+                and (node.id if isinstance(node, ast.Name) else node.attr) in ("run_git", "_git"):
+            if isinstance(up, ast.Call) and up.func is node:
+                check_git(up)
+            else:
+                bad(node, "git used as a value")
+        if isinstance(node, ast.Call):
             if chain(node.func) in ("getattr", "setattr", "delattr"):
                 name, of = literal(node, 1), ast.unparse(node.args[0]) if node.args else ""
                 if name is None:
@@ -1194,7 +1214,8 @@ def program_start_problems(rel, source):
                         and of not in DYNAMIC[""] | DYNAMIC.get(rel, set())
                     if fixed or of.split(".")[0] in outside - {"errno"}:
                         bad(node, f"{chain(node.func)} of {of} with a name that is not written there: see DYNAMIC")
-                elif name in THROUGH | HIDDEN | NEVER or OS_STARTS.fullmatch(name) or name == "program" \
+                elif name in THROUGH | HIDDEN | NEVER or OS_STARTS.fullmatch(name) \
+                        or name in ("program", "run_git", "_git", "GIT_READS", "git_reads") \
                         or (of.split(".")[0] in outside and name.startswith("_") and name not in ("__file__", "__name__")):
                     bad(node, f"{chain(node.func)} of {name}")
             elif is_program_call(node):
@@ -1311,6 +1332,13 @@ PLANTS = {
     "another core": 'from bp import data as core\n    kill = core.program("taskkill")\n    subprocess.run([kill])',
     "core as a parameter": 'def inner(core):\n        kill = core.program("taskkill")\n        subprocess.run([kill])',
     "another program": 'def program(name):\n        return name\n    kill = program("taskkill")\n    subprocess.run([kill])',
+    # the reviewer of PR 36: git commands that start a program the repository names
+    "git diff": 'core.run_git(root, "diff", timeout=9)', "git log -p": 'core._git(root, "log", "-p")',
+    "git with an option": 'core._git(root, "-c", "core.fsmonitor=x", "rev-parse", "--show-prefix")',
+    "git ls-files with more": 'core._git(root, "ls-files", "--modified")',
+    "git with a variable": 'word = "diff"\n    core._git(root, word)', "git with a list": 'core._git(root, *["diff"])',
+    "git without a command": "core._git(root)", "git as a value": 'g = core.run_git\n    g(root, "diff", timeout=9)',
+    "git by getattr": 'getattr(core, "run_git")(root, "diff", timeout=9)',
     "another sys": 'def inner(sys):\n        subprocess.Popen([sys.executable])',
 }
 
@@ -1348,6 +1376,10 @@ class ProgramSourceTest(unittest.TestCase):
         for other in (shell + "    subprocess.run(cmd, shell=True)\n", shell.replace("run_check", "other"),
                       "class A:\n    def run_check(self, cmd):\n        subprocess.run(cmd, shell=True)\n"):
             self.assertNotEqual(program_start_problems("bp/verify.py", other), [])
+        for line in ('core._git(root, "rev-parse", "--show-prefix")',
+                     'core.run_git(root, "ls-files", "--cached", "-z", timeout=60)',
+                     'core._git(root, "--literal-pathspecs", "ls-files", "--cached", "--", rel + "/")'):
+            self.assertEqual(program_start_problems("bp/data.py", f"def f(root, rel):\n    {line}\n"), [])
         for line in ('getattr(os, "O_BINARY", 0)', "os.path.join(a, b)", "os.kill(1, 9)", "platform.system()"):
             self.assertEqual(program_start_problems("bp/data.py", f"def f():\n    {line}\n"), [])
 
@@ -1513,7 +1545,7 @@ class PlantedProgramTest(PlantedProgramBase):
         self.assertIsNone(core.program("git", self.root))
         self.assertIsNone(core.git_ls_files(self.root))
         self.assertIsNone(core.git_head(self.root))
-        self.assertEqual(core._git(self.root, "status"), "")
+        self.assertEqual(core._git(self.root, "rev-parse", "--show-prefix"), "")
 
     def link(self, place, target):
         """A link to a folder: a junction on Windows, where a symbolic link needs a special right."""
@@ -1841,6 +1873,89 @@ class HostileRepositoryTest(PlantedProgramBase):
         names = {e["GIT_ALLOW_PROTOCOL"] for e in seen}
         self.assertEqual(len(names), 2, "a new name for every run")
         self.assertTrue(all(re.fullmatch("[0-9a-f]{32}", n) for n in names))
+
+    def refused(self, name, args, control=None):
+        """With all of the tool's own protections on, git itself runs the repository's program for `args`: the control.
+        core.run_git does not start it, and names the list and who decides about it."""
+        from bp import core
+        with self.subTest(command=name):
+            subprocess.run([GIT, *core.GIT_OPTIONS, *(control or args)], cwd=self.root, env=core.git_env(),
+                           capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+            self.assertTrue(self.ran(self.root / ".git"), "control: git runs the repository's program")
+            for call in (lambda: core.run_git(self.root, *args, timeout=60), lambda: core._git(self.root, *args)):
+                with self.assertRaisesRegex(ValueError, r"core\.GIT_READS.*ask the orchestrator"):
+                    call()
+            self.assertFalse(self.ran(self.root / ".git"))
+
+    def test_commands_that_start_a_program_are_refused(self):
+        """Review of PR 36: each of these runs a program that the repository names, whatever the tool sets."""
+        (self.root / ".gitattributes").write_text("*.txt diff=x filter=x\n", encoding="utf-8")
+        self.git("add", ".")
+        self.git("-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "d")
+        (self.root / "a.txt").write_text("two\n", encoding="utf-8")
+        mark = f"sh {self.quoted}"
+        self.git("config", "diff.external", mark)
+        self.refused("diff", ["diff"])
+        self.refused("diff --ext-diff", ["log", "-p", "--ext-diff"])
+        self.git("config", "--unset", "diff.external")
+        self.git("config", "diff.x.textconv", mark)
+        for name, args in {"log -p": ["log", "-p"], "show": ["show", "HEAD~1"], "blame": ["blame", "a.txt"],
+                           "grep --textconv": ["grep", "--textconv", "one", "HEAD"],
+                           "cat-file --textconv": ["cat-file", "--textconv", "HEAD:a.txt"]}.items():
+            self.refused(name, args)
+        self.git("config", "--unset", "diff.x.textconv")
+        self.git("config", "filter.x.clean", mark)
+        for name, args in {"diff --name-only": ["diff", "--name-only"], "status": ["status", "--porcelain"],
+                           "hash-object": ["hash-object", "a.txt"], "add": ["add", "a.txt"]}.items():
+            (self.root / "a.txt").write_text("two\n", encoding="utf-8")  # the size in the index: git must read it
+            self.refused(name, args)
+        self.git("config", "alias.mine", "!" + mark)
+        self.refused("an alias", ["mine"])
+        self.refused("-c", ["-c", "core.fsmonitor=" + self.quoted, "ls-files"])
+        self.refused("-c alias", ["-c", "alias.own=!" + mark, "own"])
+
+    def test_only_the_listed_forms_of_an_allowed_command(self):
+        """An allowed command with other words is another command: `config KEY VALUE` writes, `ls-files -m` filters."""
+        from bp import core
+        before = (self.root / ".git" / "config").read_bytes()
+        for args in ([], ["config"], ["config", "alias.x", "!x"], ["config", "remote.origin.url", "x"], ["config", "--get"],
+                     ["config", "--get", "user.name"], ["config", "--get", "remote.origin.url", "x"], ["ls-files"],
+                     ["ls-files", "-m"], ["ls-files", "--cached", "-z", "--eol"], ["ls-files", "--cached", "--", "a.txt"],
+                     ["--literal-pathspecs", "ls-files", "--cached"], ["rev-parse", "HEAD"], ["LS-FILES", "--cached", "-z"],
+                     ["--literal-pathspecs", "ls-files", "--cached", "--"], ["ls-files", "--cached", "-z\n"],
+                     ["-C", "x", "rev-parse", "--show-prefix"], ["rev-parse", "--show-prefix", "--"], [None], [["diff"]]):
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "ask the orchestrator"):
+                core.run_git(self.root, *args, timeout=60)
+        self.assertEqual((self.root / ".git" / "config").read_bytes(), before)
+
+    def test_no_setting_starts_a_program_for_a_listed_form(self):
+        """Every setting that names a program, at once, and every form of the list: only the pager, the hooks and the
+        monitor could concern these commands at all."""
+        from bp import core
+        mark = f"sh {self.quoted}"
+        hooks = self.root / ".git" / "hooks"
+        hooks.mkdir(exist_ok=True)
+        for hook in ("post-index-change", "fsmonitor-watchman", "pre-commit", "reference-transaction"):
+            shutil.copyfile(self.script, hooks / hook)
+            (hooks / hook).chmod(0o755)
+        (self.root / ".gitattributes").write_text("*.txt diff=x filter=x\n", encoding="utf-8")
+        (self.root / "a.txt").write_text("two\n", encoding="utf-8")
+        for key in ("core.fsmonitor", "core.pager", "pager.ls-files", "pager.rev-parse", "pager.config", "core.editor",
+                    "core.sshCommand", "core.askPass", "credential.helper", "diff.external", "diff.x.textconv",
+                    "filter.x.clean", "filter.x.smudge", "filter.x.process", "gpg.program", "core.alternateRefsCommand",
+                    "uploadpack.packObjectsHook", "alias.ls-files", "alias.rev-parse", "alias.config"):
+            self.git("config", key, ("!" if key.startswith("alias") else "") + (self.quoted if key == "core.fsmonitor" else mark))
+        self.git("config", "remote.origin.url", "https://example.com/o/r.git")
+        self.ran(self.root / ".git")
+        subprocess.run([GIT, "ls-files"], cwd=self.root, capture_output=True, timeout=60)
+        self.assertTrue(self.ran(self.root / ".git"), "control: plain git runs the repository's program")
+        self.assertEqual(len(core.GIT_READS), 6)
+        for form in core.GIT_READS:
+            args = [*form, "a.txt"] if form[-1] == "--" else form
+            with self.subTest(form=form):
+                out = core.run_git(self.root, *args, timeout=60)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertFalse(self.ran(self.root / ".git"))
 
     def test_the_tool_reads_an_ordinary_repository_as_before(self):
         from bp import core
