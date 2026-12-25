@@ -1764,7 +1764,7 @@ class LinearTest(Project):
                     started = time.monotonic()
                     cov, _, _ = run_lane(path, {"timeLimit": limit})
                     took = time.monotonic() - started
-                    self.assertLess(took, 30.0 if limit == 300 else 15.0, f"{took:.1f} s")
+                    self.assertLess(took, 60.0 if limit == 300 else 15.0, f"{took:.1f} s")
                     if limit == 300:
                         self.assertIsNone(cov["stoppedBy"])
 

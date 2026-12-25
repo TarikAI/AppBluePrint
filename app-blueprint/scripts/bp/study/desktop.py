@@ -655,7 +655,7 @@ class _File:
         """(stored path, is it in the app, offset, spans) of every preload script named in a webPreferences object."""
         text, end = self.code.text, 0
         self.work = 4 * len(text) + 4096
-        self.steps = 4 * len(text) + 4096
+        self.steps = len(text) + 65536  # any one value whole, and about each character once
         for g, m in self.matches(_PREFERENCES, text):
             start = g + len(m.group(0))
             if start < end or not self.is_key(g, len("webPreferences")):
@@ -1052,7 +1052,8 @@ class _Code:
             elif c == "<!--":
                 i = self.line(i, stop)
             elif c == "(":
-                stack.append("if" if self.word(i) in _CONTROL else "(")
+                control = text[i - 1:i] not in _BEFORE_PATTERN and self.word(i) in _CONTROL  # no word ends in a sign
+                stack.append("if" if control else "(")
                 i += 1
             elif c == ")":
                 closed = stack.pop() if stack and stack[-1] in ("(", "if") else ""
