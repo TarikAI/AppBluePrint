@@ -437,6 +437,8 @@ class _Rea(_Lane):
             if len(kept) >= LIMITATIONS_MAX:
                 kept.append(f"{len(listed) - i} more rea limitations not kept")
                 break
+            if not i % 256:
+                em.budget.check_time()
             x = safety.one_line(block.text(x))[:300] if isinstance(x, str) else None
             if x:
                 kept.append(x)
@@ -446,11 +448,24 @@ class _Rea(_Lane):
                 "limitations": kept + [NOTE] + lims + ([evidence.DATA_TRIMMED] if result.cut else [])}
 
     def _records(self, em, records, extra, counts):
-        ids = {}  # rea id -> our id: the first pass keeps only these
-        for i, record in enumerate(records):
+        wanted = set()  # the rea ids some record links to
+        for record in records:
             em.budget.check_time()
+            listed = record.get("evidence_links") if isinstance(record, dict) else None
+            for i, entry in enumerate(listed if isinstance(listed, list) else []):
+                if not i % 1024:
+                    em.budget.check_time()
+                entry = entry.get("evidence_id") if isinstance(entry, dict) else entry
+                if isinstance(entry, str):
+                    wanted.add(entry)
+        ids = {}  # rea id -> our id: the first pass keeps only these
+        for record in records:
+            em.budget.check_time()
+            own = record.get("evidence_id") if isinstance(record, dict) else None
+            if not isinstance(own, str) or own not in wanted or own in ids:
+                continue
             args = self._record(em, record, dict.fromkeys(counts, 0))
-            if not args or not isinstance(record.get("evidence_id"), str):
+            if not args:
                 continue
             source = {"artifact": args["artifact"], "path": args["path"], "line": None, "offset": args["offset"],
                       "digest": args["digest"], "excerpt": None}
@@ -459,7 +474,7 @@ class _Rea(_Lane):
                                             by=self.BY)
             except (ValueError, TypeError):
                 continue
-            ids.setdefault(record["evidence_id"], made["id"])
+            ids[own] = made["id"]
         for i, record in enumerate(records):
             em.budget.check_time()
             args = self._record(em, record, counts)
