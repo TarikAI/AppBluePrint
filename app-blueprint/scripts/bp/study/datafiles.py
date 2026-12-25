@@ -521,7 +521,8 @@ def _schema(path, budget):
     except (OSError, ValueError):
         raise safety.Skip("limit", NO_CHILD_NOTE) from None
     out, began = bytearray(), time.monotonic()
-    reader = threading.Thread(target=_exchange, args=(child, os.fsencode(os.path.abspath(path)) + b"\0", out), daemon=True)
+    payload = os.fsencode(os.path.abspath(path)) + b"\0"
+    reader = threading.Thread(target=_exchange, args=(child, payload, out), daemon=True)
     try:
         reader.start()
         reader.join(left)

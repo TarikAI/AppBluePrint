@@ -2728,6 +2728,10 @@ class CompareFolderTest(CompareBase):
                 f"{'were' if count > 1 else 'was'} not stored")
         self.assertIn(note, coverage["notes"])
         self.assertIn("Left out: " + note + ".", self.said.splitlines())
+        for r in records:
+            if not (r["kind"].startswith("compare.behaviour-") if kind == "behaviour" else r["key"].split()[0] == kind):
+                continue
+            self.assertIn(compare.LEFT_OUT_LIMITATION, r["limitations"])
         self.assertEqual(coverage["missing"], [kind])
         self.assertTrue(compare._incomplete({"coverage": coverage})[1])
 
@@ -2798,6 +2802,107 @@ class CompareFolderTest(CompareBase):
         for notes, unread in (([], False), (None, True), ("x", True), ({}, True)):
             coverage = dict(evidence.empty_coverage(), notes=notes)
             self.assertEqual(compare._incomplete({"coverage": coverage}), (False, unread), notes)
+
+
+FAKE = "D:" + BS + "work" + BS + "big app" if os.name == "nt" else "/srv/work/big app"    # nothing is there
+FAKE_SPELLINGS = [FAKE, FAKE.replace(BS, "/")]
+if os.name == "nt":
+    FAKE_SPELLINGS += ["/d/work/big app", "/mnt/d/work/big app", BS * 2 + "host" + BS + "d$" + BS + "work" + BS + "big app"]
+CLEANED = ["\t", "\n", "  ", "\u00a0", "\x0b"]        # what cleaning turns into a space, or two spaces into one
+
+
+def only_root(root, folders=()):
+    """known_folders of a machine whose only folder to keep out is the project: nothing above it hides a gap."""
+    return evidence.folder_forms([str(root)]) if root else ()
+
+
+class CompareFinishedTest(CompareBase):
+    """D1 and D2: the record and the statement as they are written, and the guards one at a time."""
+
+    def command(self):
+        """study compare through the command line, on a machine whose home folder is FAKE."""
+        env = dict(S.tool_env(), HOME=FAKE, USERPROFILE=FAKE)
+        done = S.run_script(S.LAUNCHER, ["study", "compare", "S-a", "S-b", "--replace", "--root", str(self.root)],
+                            self.root, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        stored = done.stdout.split("Every record: ")[0]
+        for p in sorted(self.path("S-a-vs-b", "").rglob("*")):
+            if p.is_file():
+                stored += p.read_text(encoding="utf-8")
+        for spelling in FAKE_SPELLINGS:
+            for form in walk_strings(spelling):
+                self.assertNotIn(form, stored)
+        return self.records("S-a-vs-b"), self.study_json("S-a-vs-b")
+
+    def record(self, key="zz", limitations=(), data=None, **source):
+        record = evidence.make_record("S-b", "data.table", "zz", "A claim.", "observed",
+                                      {"artifact": "a", "path": "a.db", "line": None, "offset": None,
+                                       "digest": "sha256:" + "a" * 64, "excerpt": None}, data or {}, by="agent:t")
+        record["source"].update(source)
+        record.update(key=key, limitations=list(limitations))
+        record["id"] = evidence.record_id(record)
+        return record
+
+    def test_a_folder_that_only_cleaning_makes_is_left_out(self):
+        fact = [("data.table", "ok", "a.db", {})]
+        texts = [spelling.replace("big app", f"big{gap}app") for spelling in FAKE_SPELLINGS for gap in CLEANED]
+        behaviours = [{"id": f"B-{n}", "trigger": {"kind": "cli", "key": f"run {x}/tool{n}"}, "given": "a", "when": "b",
+                       "then": "c"} for n, x in enumerate(texts)]
+        excerpts = [self.record(key=f"e{n}", excerpt=f"open {x}/a") for n, x in enumerate(texts)]
+        self.make("S-a", fact)
+        self.make("S-b", fact + excerpts)
+        self.behaviours("S-b", behaviours)
+        records, study = self.command()
+        self.assertEqual(records, [])
+        count = 2 * len(texts)
+        self.assertIn(f"{count} records that named a folder of this machine were not stored", study["coverage"]["notes"])
+        self.assertEqual(study["coverage"]["missing"], ["behaviour", "data.table"])
+
+    def test_a_statement_that_only_cleaning_turns_into_a_folder(self):
+        for spelling in FAKE_SPELLINGS:
+            for gap in ("\t", "\n", "  "):
+                for sid in ("S-a", "S-b"):
+                    text = f"mine, from {spelling.replace('big app', f'big{gap}app')}/x"
+                    self.make(sid, [], authorization={"statement": text, "by": None, "at": "2026-01-01T00:00:00Z"})
+                self.command()
+
+    def left_out_with(self, forms, *bad):
+        self.make("S-a", [])
+        self.make("S-b", [("data.table", "plain", "a.db", {}), *bad])
+        with mock.patch.object(evidence, "known_folders", forms):
+            self.compare(replace=True)
+        coverage = self.study_json("S-a-vs-b")["coverage"]
+        kept = self.records("S-a-vs-b")
+        self.assertEqual([r["key"] for r in kept], ["data.table plain"])
+        self.assertEqual(kept[0]["limitations"], [compare.LEFT_OUT_LIMITATION])
+        self.assertEqual(coverage["missing"], ["data.table"])
+
+    def test_a_cut_key_that_ends_inside_the_folder(self):
+        def forms(root, folders=()):
+            return evidence.folder_forms([FAKE])
+        key = "zzz " + FAKE.replace(BS, "/")[:-2]      # the claim goes on with a full stop: only the key shows it
+        self.left_out_with(forms, self.record(key=key, limitations=[evidence.KEY_CUT]))
+
+    def test_the_project_root_alone_is_looked_for(self):
+        spelled = spellings(self.root)[-2] if os.name == "nt" else self.root.as_posix()      # /c/... on Windows
+        self.left_out_with(only_root, self.record(data={"v": f"in {spelled}/a"}))
+        for sid in ("S-a", "S-b"):
+            self.make(sid, [], authorization={"statement": f"mine, from {spelled}/x", "by": None,
+                                              "at": "2026-01-01T00:00:00Z"})
+        with mock.patch.object(evidence, "known_folders", only_root):
+            self.compare(replace=True)
+        self.assertEqual(self.study_json("S-a-vs-b")["authorization"]["statement"],
+                         f"comparison of S-a ({compare.FOLDER_STATEMENT}) and S-b ({compare.FOLDER_STATEMENT})")
+
+    def test_a_path_a_study_stored_is_not_looked_at_again(self):
+        below = spellings(Path.home())[-2] if os.name == "nt" else Path.home().as_posix()
+        path = f".backup{below}/a.db"
+        self.assertTrue(evidence.names_folder(path, evidence.known_folders(self.root)))      # the gate would see it
+        self.make("S-a", [])
+        self.make("S-b", [("data.table", "t", path, {})])
+        self.compare(replace=True)
+        self.assertEqual([r["source"]["path"] for r in self.records("S-a-vs-b")], [path])
+        self.assertEqual(self.study_json("S-a-vs-b")["coverage"]["missing"], [])
 
 
 class ChildEndTest(ChildProject):

@@ -48,7 +48,7 @@ def _not_authorized(sid):
 
 def _statement(study, sid, forms):
     """The stored statement, on one line and cut to 180 characters, scrubbed before and after the cut. One
-    that names a folder of this machine is not copied; the text as it was stored is what is looked at."""
+    that names a folder of this machine is not copied: it is looked at as it was stored and as it will be written."""
     auth = study.get("authorization")
     text = auth.get("statement") if isinstance(auth, dict) else None
     if not isinstance(text, str) or len(text) > STATEMENT_READ or not any(c.isalnum() for c in text):
@@ -56,7 +56,9 @@ def _statement(study, sid, forms):
     if evidence.names_folder(text, forms):
         return FOLDER_STATEMENT
     text = redact(safety.final(safety.one_line(safety.clean_text(text))))
-    return safety.final(safety.one_line(text)[:STATEMENT_CUT])
+    text = safety.final(safety.one_line(text)[:STATEMENT_CUT])
+    # putting it on one line can make a folder of a text that held none
+    return FOLDER_STATEMENT if evidence.names_folder(text, forms, len(text) >= STATEMENT_CUT - 1) else text
 
 
 def _incomplete(study):
@@ -119,9 +121,9 @@ LEFT_OUT_LIMITATION = "a difference of this kind named a folder of this machine 
 
 
 def _facts(root, study):
-    """({(kind, key, path): [(canonical data, id, data, source, was a text of it cut)]}, lines that could not be used, the paths of files the
-    study did not read in full). A study whose count of records differs from what its evidence.jsonl yields is damaged:
-    facts that were lost would be reported as removed."""
+    """({(kind, key, path): [(canonical data, id, data, source, was a text of it cut)]}, lines that could not be used,
+    the paths of files the study did not read in full). A study whose count of records differs from what its
+    evidence.jsonl yields is damaged: facts that were lost would be reported as removed."""
     sid = study["id"]
     _regular(root, sid, evidence.EVIDENCE_FILE, True)
     records, bad = evidence.load_info(root, sid)
@@ -217,42 +219,51 @@ def _claim(category, what, a, b):
     return f"Recorded differently in {a} and {b}: {what}."
 
 
+def _names_machine(forms, values, cut):
+    """True when a text in values (also in their lists and objects, keys too) names a folder of this machine."""
+    stack = list(values)
+    while stack:
+        v = stack.pop()
+        if isinstance(v, str):
+            if evidence.names_folder(v, forms, cut):
+                return True
+        elif isinstance(v, dict):
+            stack.extend(v)
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+    return False
+
+
 class _Output:
     """The compare records, under the caps of 6.2: the lowest ids per kind and per study. A record that names a folder
-    of this machine is not stored: compare builds its records itself, so the engine's check never sees them."""
+    of this machine is not stored: compare builds its records itself, so the engine's check never sees them. As in the
+    engine, source.path is not looked at: a path a study listed is the target's own content."""
 
     def __init__(self, study, root):
         self.study = study
         self.forms = evidence.known_folders(root)
         self.records = {}
         self.about = {}         # id of a record: the kind of fact it is a difference of
+        self.cut = {}           # id of a record: was a text of one of its two facts cut
         self.thin = set()       # the kinds of which a difference was left out
         self.left_out = 0
         self.refused = 0
 
-    def _names_machine(self, values, cut):
-        stack = list(values)
-        while stack:
-            v = stack.pop()
-            if isinstance(v, str):
-                if evidence.names_folder(v, self.forms, cut):
-                    return True
-            elif isinstance(v, dict):
-                stack.extend(v)
-                stack.extend(v.values())
-            elif isinstance(v, list):
-                stack.extend(v)
-        return False
+    def _fails(self, values, excerpt, cut):
+        """The one check, of the texts as they came and of a record as it will be written."""
+        return _names_machine(self.forms, values, cut) or isinstance(excerpt, str) \
+            and _names_machine(self.forms, [excerpt], len(excerpt) >= safety.LIMITS["excerpt"] - 1)
+
+    def _leave_out(self, about):
+        self.thin.add(about)
+        self.left_out += 1
 
     def add(self, about, cut, kind, key, claim, source, data, limitations, links):
-        """One difference of a fact of the kind `about`. Every text is looked at as it came, before make_record cuts or
-        masks it. cut: a text of one of the two records had been cut."""
-        excerpt = source.get("excerpt")
-        if self._names_machine([key, claim, source.get("path"), data, limitations], cut) \
-                or isinstance(excerpt, str) \
-                and self._names_machine([excerpt], len(excerpt) >= safety.LIMITS["excerpt"] - 1):
-            self.thin.add(about)
-            self.left_out += 1
+        """One difference of a fact of the kind `about`. cut: a text of one of the two records had been cut."""
+        # as the texts came: a cut or a mask of make_record can hide a folder from the last check
+        if self._fails([key, claim, data, limitations], source.get("excerpt"), cut):
+            self._leave_out(about)
             return
         try:
             rec = evidence.make_record(self.study, kind, key, claim, "derived", source, data, limitations,
@@ -263,12 +274,29 @@ class _Output:
             return
         self.records.setdefault(rec["id"], rec)
         self.about.setdefault(rec["id"], about)
+        self.cut.setdefault(rec["id"], cut)
+
+    def _gate(self):
+        """The last check, of every record exactly as it will be written: make_record turns control characters and runs
+        of white space into single spaces, which can make a folder of a text that held none. Nothing of a record is
+        changed after it has passed, so one that is marked here is checked again."""
+        while True:
+            for rid, rec in self.records.items():
+                if self.about[rid] in self.thin and LEFT_OUT_LIMITATION not in rec["limitations"]:
+                    rec["coverage"] = "partial"        # the list of this kind is not all there
+                    rec["limitations"] = [*rec["limitations"], LEFT_OUT_LIMITATION]
+            bad = [rid for rid, rec in self.records.items() if self._fails(
+                [*(v for k, v in rec.items() if k != "source"),
+                 *(v for k, v in rec["source"].items() if k not in ("path", "excerpt"))],
+                rec["source"]["excerpt"], self.cut[rid] or not CUT_NOTES.isdisjoint(rec["limitations"]))]
+            if not bad:
+                return
+            for rid in bad:
+                del self.records[rid]
+                self._leave_out(self.about[rid])
 
     def finish(self, coverage):
-        for rid, rec in self.records.items():
-            if self.about[rid] in self.thin:        # the list of this kind is not all there
-                rec["coverage"] = "partial"
-                rec["limitations"] = [*rec["limitations"], LEFT_OUT_LIMITATION]
+        self._gate()
         coverage["missing"] += sorted(self.thin)
         if self.left_out:       # the engine's own words, which a later comparison reads (REFUSED_NOTE)
             one = self.left_out == 1
@@ -339,13 +367,14 @@ def _compare(root, a, b, sid):
         what = f"{kind} {key}"
         links = [r[1] for r in (old, new) if r is not None]
         source = (new or old)[3]
-        out.add(kind, any(r is not None and r[4] for r in (old, new)), f"compare.{category}", what, _claim(category, what, ida, idb), source,
-                {"before": old[2] if old else None, "after": new[2] if new else None}, limits(category, path),
-                links)
+        out.add(kind, any(r is not None and r[4] for r in (old, new)), f"compare.{category}", what,
+                _claim(category, what, ida, idb), source,
+                {"before": old[2] if old else None, "after": new[2] if new else None}, limits(category, path), links)
     for category, (kind, key), old, new in _diff(first.behaviours, second.behaviours):
         what = f"{kind} {key}"
         source = {"artifact": ".", "path": None, "line": None, "offset": None, "digest": None, "excerpt": None}
-        out.add("behaviour", False, f"compare.behaviour-{category}", what, _claim(category, "the behaviour " + what, ida, idb), source,
+        out.add("behaviour", False, f"compare.behaviour-{category}", what,
+                _claim(category, "the behaviour " + what, ida, idb), source,
                 {"before": old[2] if old else None, "after": new[2] if new else None}, limits(category), [])
     if marked:
         coverage["notes"].append(f"{len(marked)} file(s) with differences: {PARTIAL_FILE_NOTE}")
