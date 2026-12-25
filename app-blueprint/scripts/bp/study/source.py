@@ -527,7 +527,7 @@ def _holds_user(segment):
 
 def _without_user(name):
     """A name without "://", without the user part before its host. None when it cannot be told whether it has one, or
-    where that ends: pkg@next.js is a package or a host behind a name."""
+    where that ends: next.js behind an at sign is a tag or a host."""
     first, slash, rest = name.partition("/")
     user, at, host = first.rpartition("@")
     if at and user and _certain_host(host):

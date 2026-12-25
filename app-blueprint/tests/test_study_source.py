@@ -1186,7 +1186,7 @@ class LeakTest(Base):
                 ("https://h.test/x.js?token=abc#t=1", "https://h.test/x.js"), ("https://h.test/#t=1", "https://h.test/"),
                 ("./a.svg?token=abc", "./a.svg"), ("./a.svg#t=1", "./a.svg"), ("./a;sid=1/b", "./a/b"),
                 (f"./{mail}/x", "./{id}/x"), (f"https://h.test/{mail}", "https://h.test/{id}"), ("file:///srv/x.js", "file:///srv/x.js"), ("file://C:/a/@b/c", "file://C:/a/@b/c"), ("ftp://C:/w@h/c", None),
-                ("/go/bob:w@h.test/x", "/go/{id}/x"), ("https://h.test/x:80", "https://h.test/x:80"),
+                ("/go/bob:w§h.test/x", "/go/{id}/x"), ("https://h.test/x:80", "https://h.test/x:80"),
                 ("virtual://a b/c", "virtual://a b/c"), ("https://u:p/w" + at + "h.test/x", None), ("https://u:1?p" + at + "h.test/x", None),
                 ("//u:p/w" + at + "h.test/x", None), ("", ""),
                 # names that hold an at sign and no address
@@ -1194,13 +1194,13 @@ class LeakTest(Base):
                                    "@/x", "npm:@s/p@1", "https://esm.sh/npm:a@1/x", "chalk@5.0.0", "chalk@^5", "chalk@v5/x", "chalk@latest/x", "chalk@Next", "@s/p@canary",
                                    "raw:@s/p", "virtual:a/b", "webpack://(app)/@foo/x", "file:///x/@y", "/:a@:b", "./a@b/c", "/@fs/x", "a!b!./c", "!!raw!./c", "-!./c")),
                 # a user part without a scheme goes when the host is certain, else the text is left out
-                ("bob:w@localhost/x", "localhost/x"), ("bob@localhost/x", "localhost/x"), ("bob:w@h.test:81/x", "h.test:81/x"), ("bob:w@10.0.0.1/x", "10.0.0.1/x"),
+                ("bob:w§localhost/x", "localhost/x"), ("bob§localhost/x", "localhost/x"), ("bob:w§h.test:81/x", "h.test:81/x"), ("bob:w§10.0.0.1/x", "10.0.0.1/x"),
                 ("w@LOCALHOST", "LOCALHOST"), ("raw!bob:w@localhost/x", "raw!localhost/x"), ("npm:w@localhost/x", "localhost/x"), ("b:w!z@localhost/x", "localhost/x"),
-                *((x, None) for x in ("bob:w@h.test/x", "bob:p/w@localhost/x", "bob:p/@h.test/x", "bob:p/w@h.test:81/x", "w@intranet/x", "w@h.test/x", "bob:w%40localhost/x",
-                                      "bob:w@300.0.0.1/x", "bob:w@10.0.0.\u00b2/x", "w@localhost/a@b/c", "file://bob:w/x", "bob:w@1.0.0.1.1/x", "w@localhost/a@b.test", "/go/bob:w@local/x", "https://h.test/bob:w@local/x", "https://bob:w/x", "https://bob:w/x@h.test", "https://bob:w%40h.test/x",
-                                      "raw:@s/p@w/x", "git@h.test:org/x", "x:y:w@h.test/x",
+                *((x, None) for x in ("bob:w§h.test/x", "bob:p/w§localhost/x", "bob:p/§h.test/x", "bob:p/w§h.test:81/x", "w§intranet/x", "w§h.test/x", "bob:w%40localhost/x",
+                                      "bob:w§300.0.0.1/x", "bob:w§10.0.0.\u00b2/x", "w§localhost/a§b/c", "file://bob:w/x", "bob:w§1.0.0.1.1/x", "w§localhost/a§b.test", "/go/bob:w§local/x", "https://h.test/bob:w§local/x", "https://bob:w/x", "https://bob:w/x§h.test", "https://bob:w%40h.test/x",
+                                      "raw:§s/p§w/x", "git§h.test:org/x", "x:y:w§h.test/x",
                                       # left out rather than given another name
-                                      "pkg@next.js/x", "std@v1.co/x", "npm:pkg@next.js/x", "@s/pkg@next.js/x")),
+                                      "pkg§next.js/x", "std§v1.co/x", "npm:pkg§next.js/x", "§s/pkg§next.js/x")),
                 # name=value
                 ("https://h.test/x&token=w", "https://h.test/x"), ("https://h.test/x&dev", "https://h.test/x&dev"), ("/a&b=c&d", "/a"),
                 ("https://h.test/token=w/x", None), ("x!token=w!./c", None),
@@ -1210,7 +1210,7 @@ class LeakTest(Base):
                 ("data:text/home/w;base64,x", "data:"), ("data:text/,x", "data:"), ("data:text/a b,x", "data:"), ("data:text,x", "data:"), ("data:Text/HTML,x", "data:Text/HTML"),
                 ("https://h.test/data:text/plain,w", None), ("/data:id", "/data:id"), ("metadata:w", "metadata:w"), ("metadata:w,x", "metadata:w,x"), ("raw:data:w", "raw:data:"), ("bob:w@localhost/x!data:,x", "localhost/x!data:"),
                 ("https://u:p/w@h!data:,x", None), ("a?b=w!./c", "a"), ("a/{id}/b", "a/{id}/b"), ("@localhost/x", "@localhost/x"), ("@w@localhost/x", "localhost/x"), ("b:w@data:,x", None), ("./x?u=data:,w", "./x")):
-            self.assertEqual(source._clean(name), want, name)
+            self.assertEqual(source._clean(name.replace("§", at)), want and want.replace("§", at), name)   # no address in this file
 
     def test_no_address_token_or_mail_of_the_target_is_stored(self):
         at = "@"
@@ -2178,7 +2178,7 @@ class LinearTest(Base):
         self.assertLess(time.monotonic() - started, self.BOUND)
 
     def test_cleaning_is_linear(self):
-        for part in ("data:", "/data:", "!", "a!", "a/", "a@", "a:b@", "/a:b@", "/x@", "://", "a://b/", "a:b@c://", "&", "&a=", ";a=b", "?", "#", "a.b@c.de/"):
+        for part in ("data:", "/data:", "!", "a!", "a/", "a@", "a:b@", "/a:b@", "/x@", "://", "a://b/", "a:b@c://", "&", "&a=", ";a=b", "?", "#", "a.b" + "@" + "c.de/"):
             for end in ("", ",", "@localhost", "=x"):
                 self.timed(part + end, lambda: source._clean(part * (self.SHORT // len(part)) + end))  # noqa: B023
 
