@@ -1336,7 +1336,7 @@ class SecondRoundTest(Project):
             'package="com.x" android:versionName="%s"' % pair)})
         self.assertEqual(found_in(self.stored()), [])
 
-    def test_a_link_part_that_is_not_one_gives_no_link(self):
+    def test_a_link_part_that_is_not_one_gives_no_wider_link(self):
         secret = "admin:" + PASSWORD
         bad = ['android:scheme="https://%s' '@h.test/x?token=%s"' % (secret, QUERY), 'android:scheme="%s"' % EMAIL,
                'android:scheme="a b"', 'android:scheme="s" android:host="%s"' % secret,
@@ -1350,7 +1350,9 @@ class SecondRoundTest(Project):
                             % intent('<%s android:scheme="ok" android:host="h"/><%s %s/>' % (element, element, data)))
                     study, records = self.tree("jadx", {"resources/AndroidManifest.xml": manifest(body)})
                     got = by_kind(records)
-                    self.assertNotIn("mobile.deeplink", got)
+                    # a bad scheme costs only itself; a bad host or path would widen the links of the filter
+                    only_scheme = "android:host" not in data
+                    self.assertEqual(list(got.get("mobile.deeplink", {})), ["ok://h"] if only_scheme else [])
                     self.assertEqual(got["mobile.package"]["com.x"]["coverage"], "partial")
                     self.assertTrue(any("some values of a manifest" in n for n in study["coverage"]["notes"]))
         self.assertEqual(found_in(self.stored()), [])
