@@ -452,8 +452,9 @@ def _schema_child(path, budget):
     try:
         out = child.communicate(timeout=left)[0]
     except subprocess.TimeoutExpired:
-        budget.check_time()     # the study's own stop, as when the schema is read here
-        raise safety.Skip("limit", SLOW_NOTE) from None
+        # what was left of the study's time is gone. The study clock is not asked: on Windows before Python 3.13 it
+        # moves in steps of 16 ms and can still say no
+        raise safety.Stop("time-limit") from None
     finally:
         if child.poll() is None:
             records._kill_tree(child)
@@ -467,6 +468,8 @@ def _schema_child(path, budget):
         reason, note = answer["skip"], answer["note"]
     except (ValueError, KeyError, TypeError):
         raise safety.Skip("error") from None
+    if note == SLOW_NOTE:       # the child saw the time run out first
+        raise safety.Stop("time-limit")
     raise safety.Skip(reason, note)
 
 

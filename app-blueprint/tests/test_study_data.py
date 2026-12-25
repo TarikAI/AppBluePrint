@@ -2322,7 +2322,8 @@ class StatementTimeTest(TempProject):
                 started = time.monotonic()
                 study = self.study(path, replace=True, time_limit=5)
             self.assertLess(time.monotonic() - started, 25, spaces)
-            self.assertEqual((study["coverage"]["stoppedBy"], self.records()), ("time-limit", []), spaces)
+            self.assertEqual((study["coverage"]["stoppedBy"], self.records()), ("time-limit", []),
+                             (spaces, study["coverage"]))
             self.assertIsNotNone(children[0].poll())        # it does not outlive the study
 
     def test_the_child_reads_what_this_process_reads(self):
@@ -2335,6 +2336,14 @@ class StatementTimeTest(TempProject):
         with mock.patch.object(datafiles, "_CAN_LIMIT_SQL", False):
             self.study(path, replace=True)
         self.assertEqual([r["id"] for r in self.records()], [r["id"] for r in want])
+
+    def test_a_child_that_runs_out_of_time_stops_the_study_whatever_the_clock_says(self):
+        path = self.sql("a.db", "CREATE TABLE t (a)")
+        said = json.dumps({"skip": "limit", "note": datafiles.SLOW_NOTE})
+        for code in ("import time; time.sleep(60)", f"print({said!r})"):
+            with mock.patch.object(datafiles, "_CAN_LIMIT_SQL", False), mock.patch.object(datafiles, "_CHILD", code):
+                study = self.study(path, replace=True, time_limit=3, clock=lambda: 0.0)     # a clock that stands
+            self.assertEqual((study["coverage"]["stoppedBy"], self.records()), ("time-limit", []), code)
 
     def test_how_the_child_is_started(self):
         path = self.sql("a.db", "CREATE TABLE t (a)")
