@@ -72,7 +72,6 @@ PROGRESS_CALLS = 2_000_000      # ... and the most calls one database may take
 HEAP_LIMIT = 256 * 1024 * 1024
 STOPPED_KEPT = 2000             # records of an unfinished file still stored once the study has stopped
 COLUMN_TOKENS = 100             # tokens kept of one column definition
-_CAN_LIMIT_SQL = hasattr(sqlite3.Connection, "setlimit")    # Python 3.11
 # the child of Python 3.10: isolated, told where the tool is, the database and the seconds left
 _CHILD = ("import sys; sys.path.insert(0, sys.argv[1]); from bp.study import datafiles; "
           "datafiles._serve(sys.argv[2])")     # the database's path comes on standard input
@@ -414,17 +413,11 @@ def _limit_memory(con):
         raise safety.Skip("limit", NO_HEAP_NOTE)
 
 
-def _schema(path, budget):
-    """What _schema_here returns, read in this process when SQLite's statement length can be limited, else in a child
-    that can be killed."""
-    return _schema_here(path, budget, True) if _CAN_LIMIT_SQL else _schema_child(path, budget)
-
-
 def _serve(seconds):
-    """The child of _schema_child: one database, its path on standard input, the answer as JSON on standard output."""
+    """The child of _schema: one database, its path on standard input, the answer as JSON on standard output."""
     path = os.fsdecode(sys.stdin.buffer.read())
     try:
-        rows, left = _schema_here(path, safety.Budget({"timeLimit": float(seconds)}), False)
+        rows, left = _schema_here(path, safety.Budget({"timeLimit": float(seconds)}))
         answer = {"rows": rows, "left": left}
     except safety.Skip as e:
         answer = {"skip": e.reason, "note": e.note}
@@ -435,8 +428,9 @@ def _serve(seconds):
     sys.stdout.buffer.write(json.dumps(answer).encode("ascii"))
 
 
-def _schema_child(path, budget):
-    """_schema_here in another process, killed when the study's time runs out. It starts nothing itself, so killing
+def _schema(path, budget):
+    """What _schema_here returns, always from another process: SQLite calls no progress handler while it parses one
+    statement, so only a process that can be killed holds the time limit. That process is killed when the study's time runs out. It starts nothing itself, so killing
     it is enough: no other program is run, and none by a bare name, which Windows would look for in the current folder
     first. The interpreter by its full path, isolated, no shell, next to no environment, the folder of Python's own
     library as its working folder, and nothing of the target on the command line: the path goes on standard input."""
@@ -479,7 +473,7 @@ def _schema_child(path, budget):
     raise safety.Skip(reason, note)
 
 
-def _schema_here(path, budget, limit_sql):
+def _schema_here(path, budget):
     """(rows of sqlite_master in sorted order, the limitation that says rows were left or None): Skip('malformed'),
     ('limit') or ('error'); Stop for the time limit. Rows can share pages in a crafted file, so their total size is
     not bounded by the file's and is counted here."""
@@ -493,7 +487,7 @@ def _schema_here(path, budget, limit_sql):
     try:
         con = sqlite3.connect(_uri(path), uri=True)
         con.text_factory = lambda b: b.decode("utf-8", "replace")
-        if limit_sql and hasattr(con, "setlimit"):    # before any query: the schema is parsed by the first one
+        if hasattr(con, "setlimit"):    # Python 3.11; before any query: the schema is parsed by the first one
             con.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, SQL_MAX)
         _limit_memory(con)
         con.set_progress_handler(progress, PROGRESS_STEP)

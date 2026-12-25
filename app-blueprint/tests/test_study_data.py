@@ -38,9 +38,10 @@ MODULES = [S.PACKAGE / "study" / "datafiles.py", S.PACKAGE / "study" / "compare.
 PEM = FT.SECRETS["private-key"]
 
 
-# On Python 3.10 the data lane reads a SQLite schema in a child process, which a mock or a patched limit of this process
-# does not reach. The tests read in this process; the tests of the child (StatementTimeTest) turn the path on.
-_IN_PROCESS = mock.patch.object(datafiles, "_CAN_LIMIT_SQL", True)
+# The data lane reads a SQLite schema in a child process, which a mock or a patched limit of this process does not
+# reach. The tests read in this process; the tests of the child (ChildProject) read as the lane does.
+_SCHEMA = datafiles._schema
+_IN_PROCESS = mock.patch.object(datafiles, "_schema", datafiles._schema_here)
 
 
 def setUpModule():
@@ -2308,7 +2309,50 @@ def long_statement_db(path, names, prefix, spaces, views=1):
     return path
 
 
-class StatementTimeTest(TempProject):
+def one_statement_db(path, kind, name, sql):
+    """A database whose sqlite_master holds one statement as given: SQLite parses it when it loads the schema."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(path))
+    try:
+        con.execute("PRAGMA writable_schema=ON")
+        con.execute("INSERT INTO sqlite_master VALUES(?, ?, ?, 0, ?)", (kind, name, name, sql))
+        con.commit()
+    finally:
+        con.close()
+    return path
+
+
+def filled(head, part, tail, room):
+    """head + part(0), part(1), ... + tail, as long as it fits in `room` characters."""
+    out, size, i = [], len(head) + len(tail), 0
+    while True:
+        piece = part(i)
+        if size + len(piece) + 1 > room:
+            return head + ",".join(out) + tail
+        out.append(piece)
+        size, i = size + len(piece) + 1, i + 1
+
+
+def slow_statements():
+    """Statements under the length cap that SQLite takes many times the limit to parse (review round 3, R2)."""
+    pairs = ((a, b) for b in range(1, 1000) for a in range(b))
+    columns = ",".join(f"c{i}" for i in range(1000))
+    unique = filled(f"CREATE TABLE u ({columns},", lambda i: "UNIQUE(c%d,c%d)" % next(pairs), ")", datafiles.SQL_MAX)
+    short = filled("CREATE VIEW u AS WITH ", lambda i: f"c{i:x} AS (SELECT 1)", " SELECT 1", datafiles.SQL_MAX)
+    return (("table", unique), ("view", short))
+
+
+class ChildProject(TempProject):
+    """A test that reads SQLite as the lane does, in the child."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(datafiles, "_schema", _SCHEMA)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+
+class StatementTimeTest(ChildProject):
     """N1: one statement cannot hold the study past its limit."""
 
     def test_a_long_statement_is_not_parsed_where_its_length_can_be_limited(self):
@@ -2323,32 +2367,41 @@ class StatementTimeTest(TempProject):
             self.assertIn(datafiles.LONG_SQL_NOTE, study["coverage"]["notes"])
 
     def test_the_child_is_killed_at_the_time_limit(self):
-        for spaces in (True, False):
-            path = long_statement_db(self.tmp / "target" / f"{int(spaces)}.db", 30_000, 300, spaces)
-            children = []
-            real = subprocess.Popen
+        path = self.sql("a.db", "CREATE TABLE t (a)")
+        children = []
+        real = subprocess.Popen
 
-            def popen(*a, **k):
-                children.append(real(*a, **k))
-                return children[-1]
+        def popen(*a, **k):
+            children.append(real(*a, **k))
+            return children[-1]
 
-            with mock.patch.object(datafiles, "_CAN_LIMIT_SQL", False), \
-                    mock.patch.object(datafiles.subprocess, "Popen", popen):
-                started = time.monotonic()
-                study = self.study(path, replace=True, time_limit=5)
-            self.assertLess(time.monotonic() - started, 25, spaces)
-            self.assertEqual((study["coverage"]["stoppedBy"], self.records()), ("time-limit", []),
-                             (spaces, study["coverage"]))
-            self.assertIsNotNone(children[0].poll())        # it does not outlive the study
+        with mock.patch.object(datafiles, "_CHILD", "import time; time.sleep(60)"), \
+                mock.patch.object(datafiles.subprocess, "Popen", popen):
+            started = time.monotonic()
+            study = self.study(path, time_limit=3)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual((study["coverage"]["stoppedBy"], self.records()), ("time-limit", []))
+        self.assertIsNotNone(children[0].poll())        # it does not outlive the study
+
+    def test_a_statement_under_the_length_cap_cannot_hold_the_study(self):
+        for kind, sql in slow_statements():
+            self.assertLessEqual(len(sql), datafiles.SQL_MAX)
+            path = one_statement_db(self.tmp / "target" / f"{kind}.db", kind, "u", sql)
+            started = time.monotonic()
+            study = self.study(path, replace=True, time_limit=3)
+            self.assertLess(time.monotonic() - started, 20, kind)
+            if kind == "table":     # takes over a minute to parse; the other one only seconds on some versions
+                self.assertEqual((study["coverage"]["stoppedBy"], self.records()), ("time-limit", []))
 
     def test_the_child_reads_what_this_process_reads(self):
         path = self.sql("a.db", "CREATE TABLE zz (\"é \ud7ff\" INT)", "CREATE VIEW v AS SELECT 1",
                         "CREATE INDEX i ON zz (\"é \ud7ff\")")
-        here = datafiles._schema_here(path, safety.Budget(), True)
-        self.assertEqual(datafiles._schema_child(path, safety.Budget()), here)
+        here = datafiles._schema_here(path, safety.Budget())
+        self.assertEqual(_SCHEMA(path, safety.Budget()), here)
+        self.assertEqual(_SCHEMA(os.path.relpath(path), safety.Budget()), here)     # the child works elsewhere
         self.study(path)
         want = self.records()
-        with mock.patch.object(datafiles, "_CAN_LIMIT_SQL", False):
+        with mock.patch.object(datafiles, "_schema", datafiles._schema_here):
             self.study(path, replace=True)
         self.assertEqual([r["id"] for r in self.records()], [r["id"] for r in want])
 
@@ -2356,7 +2409,7 @@ class StatementTimeTest(TempProject):
         path = self.sql("a.db", "CREATE TABLE t (a)")
         said = json.dumps({"skip": "limit", "note": datafiles.SLOW_NOTE})
         for code in ("import time; time.sleep(60)", f"print({said!r})"):
-            with mock.patch.object(datafiles, "_CAN_LIMIT_SQL", False), mock.patch.object(datafiles, "_CHILD", code):
+            with mock.patch.object(datafiles, "_CHILD", code):
                 study = self.study(path, replace=True, time_limit=3, clock=lambda: 0.0)     # a clock that stands
             self.assertEqual((study["coverage"]["stoppedBy"], self.records()), ("time-limit", []), code)
 
@@ -2371,7 +2424,7 @@ class StatementTimeTest(TempProject):
 
         with mock.patch.dict(os.environ, {"FIXTURE_VARIABLE": "1"}), \
                 mock.patch.object(datafiles.subprocess, "Popen", popen):
-            datafiles._schema_child(path, safety.Budget())
+            _SCHEMA(path, safety.Budget())
         self.assertEqual(seen["command"][:4], [sys.executable, "-I", "-B", "-c"])
         self.assertNotIn(str(path), " ".join(seen["command"]))     # nothing of the target on the command line
         self.assertFalse(seen.get("shell"))
@@ -2382,7 +2435,7 @@ class StatementTimeTest(TempProject):
         path = self.tmp / "target" / "a.db"
         if not path.exists():
             self.sql("a.db", "CREATE TABLE t (a)")
-        with mock.patch.object(datafiles, "_CAN_LIMIT_SQL", False), mock.patch.object(datafiles, "_CHILD", code):
+        with mock.patch.object(datafiles, "_CHILD", code):
             study = self.study(path, replace=True, time_limit=60)
         self.assertEqual(self.records(), [])
         return study["coverage"]
@@ -2415,8 +2468,7 @@ class StatementTimeTest(TempProject):
         path = shared_chain_db(self.tmp / "heap.db", 400, datafiles.SQL_MAX - 8192)
         long = self.sql("long.db", "CREATE TABLE big (a DEFAULT '%s')" % ("x" * datafiles.SQL_MAX))
         for database, note in ((path, datafiles.MEMORY_NOTE), (long, datafiles.LONG_SQL_NOTE)):
-            with mock.patch.object(datafiles, "_CAN_LIMIT_SQL", False):
-                study = self.study(database, replace=True)
+            study = self.study(database, replace=True)
             self.assertEqual((study["coverage"]["skipped"], self.records()), ({"limit": 1}, []), note)
             self.assertIn(note, study["coverage"]["notes"])
 
@@ -2425,10 +2477,8 @@ class StatementTimeTest(TempProject):
         for extra, read in ((0, True), (1, False)):
             sql = head + "x" * (datafiles.SQL_MAX - len(head) - 2 + extra) + "')"
             path = self.sql(f"{extra}.db", sql)
-            for can in (True, False):
-                with mock.patch.object(datafiles, "_CAN_LIMIT_SQL", can):
-                    self.study(path, replace=True)
-                self.assertEqual(self.keys("data.table"), ["t"] if read else [], (extra, can))
+            self.study(path, replace=True)
+            self.assertEqual(self.keys("data.table"), ["t"] if read else [], extra)
 
 
 # a program that only writes a file beside itself: what a target could plant under the name of a system program
@@ -2436,7 +2486,7 @@ MARKER_SOURCE = """class P { static void Main() { System.IO.File.WriteAllText(
     System.Reflection.Assembly.GetExecutingAssembly().Location + ".marker", "ran"); } }"""
 
 
-class PlantedProgramTest(TempProject):
+class PlantedProgramTest(ChildProject):
     """R1: nothing is started by a bare name, so a study run from inside its target runs nothing of it."""
 
     def plant(self, folder):
@@ -2462,7 +2512,6 @@ class PlantedProgramTest(TempProject):
         here = os.getcwd()
         self.addCleanup(os.chdir, here)
         with mock.patch.dict(os.environ), mock.patch.object(subprocess, "Popen", Spy), \
-                mock.patch.object(datafiles, "_CAN_LIMIT_SQL", False, create=True), \
                 mock.patch.object(datafiles, "_CHILD", "import time; time.sleep(60)"):
             os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)  # set by some shells; it would hide the fault
             os.chdir(folder)
