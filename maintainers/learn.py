@@ -1263,14 +1263,26 @@ def _resolve_pull_conflicts(store, conflicted):
         _git_ok(["checkout", "--theirs", "--", SALT], store)
     if PRIVATE_TERMS in conflicted:
         merged = []
-        for stage in (":2:", ":3:"):
-            p = _git(["show", stage + PRIVATE_TERMS], store)
-            for line in (p.stdout if p.returncode == 0 else "").splitlines():
+        listed = _git_ok(["ls-files", "-u", "--", PRIVATE_TERMS], store).stdout.splitlines()
+        stages = {line.split("\t")[0].split()[-1] for line in listed}  # a side that deleted the file has none
+        for stage in sorted(stages & {"2", "3"}):
+            for line in _git_ok(["show", f":{stage}:{PRIVATE_TERMS}", "--"], store).stdout.splitlines():
                 if line not in merged:
                     merged.append(line)
         (store / PRIVATE_TERMS).write_text("".join(x + "\n" for x in merged), encoding="utf-8", newline="\n")
     _git_ok(["add", "--"] + list(conflicted), store)
     return True
+
+
+def _changes(store):
+    return [line for line in _git_ok(["status", "--porcelain"], store).stdout.splitlines() if line.strip()]
+
+
+def _origin(store):
+    """The URL of origin, or None when the store has no such remote."""
+    if "origin" not in _git_ok(["remote"], store).stdout.split():
+        return None
+    return _git_ok(["remote", "get-url", "origin"], store).stdout.strip()
 
 
 STAMP_IGNORE = "signals-stamp.*"  # the automatic signals' rate limit: this machine's own, never synced
@@ -1308,11 +1320,11 @@ def cmd_store_init(args):
         done.append("wrote .gitignore")
     _ignore_stamps(store)
     if args.remote:
-        existing = _git(["remote", "get-url", "origin"], store)
-        if existing.returncode != 0:
+        existing = _origin(store)
+        if existing is None:
             _git_ok(["remote", "add", "origin", args.remote], store)
             done.append(f"added remote origin {_mask_url(args.remote)}")
-        elif existing.stdout.strip() != args.remote:
+        elif existing != args.remote:
             _git_ok(["remote", "set-url", "origin", args.remote], store)
             done.append(f"changed remote origin to {_mask_url(args.remote)}")
     print(f"store: {store}")
@@ -1333,12 +1345,12 @@ def cmd_store_sync(args):
     report = []
     _ignore_stamps(store)
     _git_ok(["add", "-A"], store)
-    if _git(["status", "--porcelain"], store).stdout.strip():
+    if _changes(store):
         _git_ok(ident + ["commit", "-q", "-m", f"store sync {stamp}"], store)
         report.append("committed local changes")
     else:
         report.append("no local changes to commit")
-    if _git(["remote", "get-url", "origin"], store).returncode != 0:
+    if _origin(store) is None:
         report.append("no remote 'origin': nothing pulled or pushed (add one: learn.py store init --remote URL)")
     else:
         heads = _git(["ls-remote", "--heads", "origin", branch], store)
@@ -1361,7 +1373,7 @@ def cmd_store_sync(args):
             removed = sum(dedupe_jsonl(p) for p in sorted(store.glob("*.jsonl")))
             if removed:
                 _git_ok(["add", "-A"], store)
-                if _git(["status", "--porcelain"], store).stdout.strip():
+                if _changes(store):
                     _git_ok(ident + ["commit", "-q", "-m", f"store sync {stamp}: de-duplicate records"], store)
                 report.append(f"removed {removed} duplicate line{'s' if removed != 1 else ''} after the merge")
         else:
@@ -1386,13 +1398,12 @@ def cmd_store_status(args):
     if not (store / ".git").exists():
         print("  git: not a repository (learn.py store init [--remote URL] to sync it between machines)")
         return EXIT_OK
-    remote = _git(["remote", "get-url", "origin"], store)
+    remote = _origin(store)
     print(f"  git: branch {_git_branch(store)}, remote "
-          + (f"origin {_mask_url(remote.stdout.strip())}" if remote.returncode == 0 else "none"))
+          + ("none" if remote is None else f"origin {_mask_url(remote)}"))
     last = _git(["log", "-1", "--format=%h %cI %s"], store)
     print(f"  last commit: {last.stdout.strip() if last.returncode == 0 and last.stdout.strip() else 'none'}")
-    dirty = [line for line in _git(["status", "--porcelain"], store).stdout.splitlines() if line.strip()]
-    print(f"  uncommitted changes: {len(dirty)}")
+    print(f"  uncommitted changes: {len(_changes(store))}")
     return EXIT_OK
 
 
