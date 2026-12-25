@@ -2874,14 +2874,54 @@ class CompareFinishedTest(CompareBase):
         coverage = self.study_json("S-a-vs-b")["coverage"]
         kept = self.records("S-a-vs-b")
         self.assertEqual([r["key"] for r in kept], ["data.table plain"])
-        self.assertEqual(kept[0]["limitations"], [compare.LEFT_OUT_LIMITATION])
+        self.assertEqual(kept[0]["limitations"],
+                         ["a difference of this kind named a folder of this machine and was left out"])
         self.assertEqual(coverage["missing"], ["data.table"])
 
+    def fake(self, root, folders=()):
+        return evidence.folder_forms([FAKE])
+
     def test_a_cut_key_that_ends_inside_the_folder(self):
-        def forms(root, folders=()):
-            return evidence.folder_forms([FAKE])
-        key = "zzz " + FAKE.replace(BS, "/")[:-2]      # the claim goes on with a full stop: only the key shows it
-        self.left_out_with(forms, self.record(key=key, limitations=[evidence.KEY_CUT]))
+        cut = FAKE.replace(BS, "/")[:-2]      # the claim goes on with a full stop: only the key shows the cut
+        self.left_out_with(self.fake, self.record(key="zzz " + cut, limitations=[evidence.KEY_CUT]))
+
+    def test_a_cut_key_that_the_comparison_cuts_again(self):
+        # "data.table " in front makes it longer than a key may be, so the stored key loses the folder and only the
+        # stored claim would keep it: the texts as they came are what shows it
+        cut = FAKE.replace(BS, "/")[:-2]
+        key = ("ab " * 100)[:199 - len(cut)].rstrip().ljust(199 - len(cut), "b") + " " + cut
+        self.assertEqual(len(key), 200)
+        self.left_out_with(self.fake, self.record(key=key, limitations=[evidence.KEY_CUT]))
+
+    def test_a_cut_key_that_only_cleaning_makes_a_folder(self):
+        cut = FAKE.replace(BS, "/")[:-2].replace("big a", "big\ta")
+        # with one that the first check sees: the other records of the kind are marked once, also after a second drop
+        self.left_out_with(self.fake, self.record(key="zzz " + cut, limitations=[evidence.KEY_CUT]),
+                           self.record(key="y", data={"v": f"in {FAKE}{os.sep}a"}))
+
+    def test_a_claim_that_its_own_cut_ends_inside_a_folder(self):
+        cut = FAKE.replace(BS, "/")[:-2].replace("big a", "big\ta")
+        room = 299 - len("Recorded in S-b and not in S-a: the behaviour cli ") - len(cut)
+        key = ("ab " * 100)[:room].rstrip().ljust(room, "b") + " " + cut + "pp/tool"
+        self.make("S-a", [])
+        self.make("S-b", [])
+        self.behaviours("S-b", [{"id": "B-1", "trigger": {"kind": "cli", "key": key}, "given": "a", "when": "b",
+                                 "then": "c"}])
+        with mock.patch.object(evidence, "known_folders", self.fake):
+            self.compare(replace=True)
+        self.assertEqual(self.records("S-a-vs-b"), [])
+        self.assertEqual(self.study_json("S-a-vs-b")["coverage"]["missing"], ["behaviour"])
+
+    @unittest.skipUnless(os.name == "nt", "redact hides every other spelling of a path")
+    def test_a_statement_that_its_cut_ends_inside_a_folder(self):
+        cut = "/d/work/big\ta"
+        text = ("ab " * 100)[:179 - len(cut)].rstrip().ljust(179 - len(cut), "b") + " " + cut + "pp/x"
+        for sid in ("S-a", "S-b"):
+            self.make(sid, [], authorization={"statement": text, "by": None, "at": "2026-01-01T00:00:00Z"})
+        with mock.patch.object(evidence, "known_folders", self.fake):
+            self.compare(replace=True)
+        self.assertEqual(self.study_json("S-a-vs-b")["authorization"]["statement"],
+                         f"comparison of S-a ({compare.FOLDER_STATEMENT}) and S-b ({compare.FOLDER_STATEMENT})")
 
     def test_the_project_root_alone_is_looked_for(self):
         spelled = spellings(self.root)[-2] if os.name == "nt" else self.root.as_posix()      # /c/... on Windows
