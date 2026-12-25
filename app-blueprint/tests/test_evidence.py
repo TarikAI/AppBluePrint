@@ -1433,6 +1433,16 @@ class KnownFolderTest(TempProject):
             for text in (short, long):
                 self.assertTrue(self.names("in " + text + BS + "x", root=given), (given, text))
 
+    def test_a_folder_is_known_by_its_short_name_too(self):
+        """The temp folder lies outside the home here, so no other known folder covers its 8.3 form (6.2)."""
+        temp, short = self.BASE + "/Temporary Files/run", self.BASE + "/TEMPOR~1/run"
+        with mock.patch.dict(os.environ, {"TEMP": temp, "TMP": temp}), mock.patch.object(tempfile, "tempdir", temp), \
+                mock.patch.object(evidence, "_short_name",
+                                  lambda path: short if str(path).replace(BS, "/") == temp else None):
+            for text in (temp, short):
+                self.assertTrue(self.names("in " + text + "/x"), text)
+            self.assertFalse(self.names("in " + self.BASE + "/TEMPOR~2/run/x"))
+
     def test_the_folders_are_resolved_once(self):
         with mock.patch.object(evidence, "folder_forms", wraps=evidence.folder_forms) as build:
             for i in range(50):
