@@ -1596,7 +1596,8 @@ class _File:
             return
         at = next((at for at, _ in self.src.matches(rx) if not self.src.in_string(at)), None)
         if at is not None:
-            self.emit("source.entry", self.shown, f"{self.shown} {text}.", {"via": via}, at=at)
+            self.emit("source.entry", self.shown, f"{self.shown} {text}.", {"via": via}, at=at,
+                      names={"__main__": "__main__"}.get)
 
     def env(self):
         code = self.src.code

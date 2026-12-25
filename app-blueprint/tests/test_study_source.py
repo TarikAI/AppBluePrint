@@ -440,6 +440,7 @@ class ManifestTest(Base):
                    "a.rs": "async fn main() {}", "b.rs": "// fn main()", "c.rs": "fn main_loop() {}",
                    "a.go": "func main() {}", "b.go": "func mainly() {}"})
         self.assertEqual(self.keys("source.entry"), ["a.go", "a.py", "a.rs", "d.py"])
+        self.assertIn("__main__", self.one("source.entry", "a.py")["source"]["excerpt"])
 
     def test_android_manifest(self):
         ns = 'xmlns:android="http://schemas.android.com/apk/res/android"'
