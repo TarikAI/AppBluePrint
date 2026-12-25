@@ -2857,5 +2857,19 @@ class FreeKeyTest(Project):
         self.assertEqual(sorted(got["rea.unknown"]), ["u", "u#2", "u#2#2", "u#3"])
 
 
+class TokenInSegmentTest(Project):
+    """A token with something beside it in one path segment (S7)."""
+
+    def test_it_is_found_everywhere(self):
+        a, b = random_tokens(24, 2, string.ascii_letters + string.digits)
+        segments = [a + ".json", a + "=", a + "~", "key:" + a, b[:17] + "." + b[7:23]]
+        urls = ["https://h.test/f/" + s for s in segments]
+        self.tree("jadx", {"sources/a.java": "".join('x("%s"); y("/api/%s");\n' % (u, s) for u, s in zip(urls, segments))})
+        self.rea([rec(1, urls, limitations=urls)], [{"unknown_id": "u", "question": " ".join(urls)}])
+        self.cap([step(1, "click", target=urls[0], requests=[request(u) for u in urls])])
+        for token in (a, b[:17], b[7:23]):
+            self.assertNotIn(token, self.stored())
+
+
 if __name__ == "__main__":
     unittest.main()
