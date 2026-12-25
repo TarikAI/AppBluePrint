@@ -1600,6 +1600,51 @@ class CredentialTest(Project):
         self.assertEqual(capture._WORDS, importers._WORDS)
 
 
+SLACK = "https://hooks.slack.com/services/T0000AAAA/B0000BBBB/" + "abcdefghijklmnop" + "QRSTUVWX"
+TELEGRAM = "https://api.telegram.org/bot123456789:" + "AAH" + "q1-w2_e3r4t5y6u7i8o9p0a1s2d3f4g5h6" + "/sendMessage"
+TOKENS = ("abcdefghijklmnopQRSTUVWX", "AAHq1-w2_e3r4t5y6u7i8o9p0", "bot123456789:")
+
+
+class TokenPathTest(Project):
+    """A URL whose path is itself the credential (PR #33, M3)."""
+
+    def assertGone(self):
+        for token in TOKENS:
+            self.assertNotIn(token, self.stored())
+
+    def test_in_source_code(self):
+        code = 'a = "%s";\nb = "%s";\nc = "/api/users/12345/items";\n' % (SLACK, TELEGRAM)
+        _, records = self.tree("jadx", {"sources/A.java": code})
+        got = by_kind(records)["mobile.endpoint"]
+        self.assertEqual(sorted(got), ["/api/users/{id}/items",
+                                       "https://api.telegram.org/{id}/sendMessage",
+                                       "https://hooks.slack.com/services/T0000AAAA/B0000BBBB/{id}"])
+        excerpt = got["https://hooks.slack.com/services/T0000AAAA/B0000BBBB/{id}"]["source"]["excerpt"]
+        self.assertIn("/B0000BBBB/********", excerpt)
+        self.assertGone()
+
+    def test_in_smali(self):
+        _, records = self.tree("apktool", {"apktool.yml": "x", "smali/a.smali":
+                                           '    const-string v0, "%s"\n' % TELEGRAM})
+        self.assertEqual(list(by_kind(records)["mobile.endpoint"]), ["https://api.telegram.org/{id}/sendMessage"])
+        self.assertGone()
+
+    def test_in_a_capture_and_its_har(self):
+        _, records = self.cap([step(1, "navigate", url=TELEGRAM, requests=[request(SLACK), request(TELEGRAM)])],
+                              har={"log": {"entries": [{"request": {"method": "GET", "url": TELEGRAM},
+                                                        "response": {"status": 200}}]}})
+        self.assertEqual(sorted(set(by_kind(records)["web.endpoint"])),
+                         ["GET api.telegram.org/{id}/sendMessage",
+                          "GET hooks.slack.com/services/T0000AAAA/B0000BBBB/{id}"])
+        self.assertGone()
+
+    def test_in_a_rea_bundle(self):
+        self.rea([rec(1, [SLACK, TELEGRAM, "POST " + SLACK], limitations=["sent to " + TELEGRAM + " twice"])],
+                 [{"unknown_id": "u", "question": "who reads " + SLACK + "?"}])
+        self.assertGone()
+        self.assertIn("sent to https://api.telegram.org/{id}/sendMessage twice", self.stored())
+
+
 def _texts(value):
     if isinstance(value, str):
         yield value
@@ -1787,6 +1832,7 @@ REGEX_CASES = {  # pattern -> (prefix, filler, terminator)
     importers._CAMEL.pattern: [("A", "A", "a"), ("a", "a", "!"), ("1", "1", "a")],
     importers._TOKEN_SEGMENT.pattern: [("a", "a", "!"), ("a1", "1", ":"), ("a1:", "a", "!")],
     importers._NAME.pattern: [("a", "a", "!")],
+    importers._EMBEDDED.pattern: [("http://", "a", " "), ("h", "http:", "/"), ("h", "ttp", "!")],
     capture._PATHLIKE.pattern: [("/home", "/", "x")],
     importers._FOREIGN.pattern: [("C:", "a", "\\"), ("Users", "\\", "!"), ("file:", "/", "!"), ("C%3", "A", "!"), ("\\\\", "a", "!"), ("/mnt/a/", "a", "!"), ("/home", "/", "x")],
     importers._PATH_END.pattern: [("a", "a", '"')],

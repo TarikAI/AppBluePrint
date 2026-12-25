@@ -14,7 +14,7 @@ import os
 import re
 import xml.etree.ElementTree
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from bp import core, evidence
 from bp.core import BlueprintError, canonical_json
@@ -52,6 +52,7 @@ _COUNT_WORDS = frozenset(("count", "total", "num", "number", "size", "length", "
                           "max", "min", "retries"))
 _PLURALS = frozenset(("tokens", "secrets", "passwords", "cookies", "sessions", "credentials"))
 _HEADERS = frozenset(("header", "headers", "cookie", "cookies"))
+_EMBEDDED = re.compile(r"(?<![A-Za-z])(?:https?|wss?)://[^\s\"'<>`]{1,4096}")  # a URL among other words
 _IDENTIFIER = re.compile(r"[\w.$-]{1,512}")
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,63}")
 _HOST = re.compile(r"[\w.*-]{1,255}|\[[0-9A-Fa-f:.]{2,45}\]")
@@ -154,6 +155,36 @@ def _no_files(path):
     return head + sep + "{rest*}" if sep else path
 
 
+def _template(path):
+    """A URL path as keyed: the shared templating, and {id} for a segment that is itself a token."""
+    segments = ["{id}" if secret_segment(unquote(seg)) else seg for seg in path.split("/")]
+    return keys.path_template("/".join(segments), concrete=True)
+
+
+def _literal(value):
+    """The endpoint of a source literal with its path templated; scheme and host stay."""
+    scheme, sep, rest = value.partition("://")
+    if not sep:
+        return _template(_no_files(value))
+    host, slash, path = rest.partition("/")
+    return scheme + sep + host + (_template(_no_files(slash + path)) if slash else "")
+
+
+def _token_spans(text, start, end):
+    """(start, end) of the path segments of a quoted literal that are tokens: '*' in the excerpt."""
+    raw = text[start + 1:end - 1].split("?", 1)[0].split("#", 1)[0]
+    pos = raw.find("://") + 3 if "://" in raw else 0
+    pos = raw.find("/", pos)
+    out = []
+    while pos >= 0:
+        stop = raw.find("/", pos + 1)
+        segment = raw[pos + 1:stop if stop >= 0 else len(raw)]
+        if secret_segment(unquote(segment)):
+            out.append((start + 2 + pos, start + 2 + pos + len(segment)))
+        pos = stop
+    return out
+
+
 def _url(text):
     """A string that is one http or websocket URL: without user part, query and fragment, id-like segments {id}; the
     web lane's rules through the shared helpers. None when it is not one."""
@@ -174,7 +205,7 @@ def _url(text):
     if not host or not all(c.isalnum() or c in ".-_:[]" for c in host):
         return "<url not stored>"
     path = _no_files(parts.path or "/")
-    return f"{scheme.lower()}://{host}" + hide_paths(keys.path_template(path, concrete=True))
+    return f"{scheme.lower()}://{host}" + hide_paths(_template(path))
 
 
 def clean(value):
@@ -186,6 +217,7 @@ def clean(value):
         return "<encoded text not stored>"
     url = _url(safety.scrub(text)[0])  # a URL alone loses its user part and query by being taken apart
     if url is None:
+        text = _EMBEDDED.sub(lambda m: _url(m.group(0)) or m.group(0), safety.scrub(text)[0])
         url = safety.one_line(safety.scrub(jsscan.mask(text))[0])  # mask() covers whole a secret; one line first
         url = hide_paths(url)
     return hide_assigned(url)
@@ -753,12 +785,13 @@ class _Android(_Lane):
             if jsscan.mask(value) != value or hide_assigned(value) != value:
                 state["literals"] += 1
                 continue
-            value = _no_files(value)
+            value = _literal(value)
             if value not in found:
                 found[value] = (start, end)
         if not found:
             return
-        em.text(rel, jsscan.excerpt_copy(text, list(found.values())))
+        hide = [span for start, end in found.values() for span in _token_spans(text, start, end)]
+        em.text(rel, jsscan.excerpt_copy(text, list(found.values()), hide=hide))
         lines = _line_index(text)
         lims = (BY_TOOL[self.LANE],) + ((safety.UTF8_NOTE,) if replaced else ())
         for value, (start, _) in found.items():

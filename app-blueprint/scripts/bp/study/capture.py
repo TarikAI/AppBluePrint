@@ -514,7 +514,7 @@ class _Flow:
                 segments += [seg, "{rest*}"]  # a development server naming a file of its computer
                 break
             held = jsscan.mask(seg) != seg or hide_assigned(seg) != seg  # password=... written as a segment
-            segments.append("{id}" if held or (seg and self.many) else seg)
+            segments.append("{id}" if held or secret_segment(plain) or (seg and self.many) else seg)
         template = keys.path_template("/".join(segments), concrete=True)
         if evidence.machine_path(root, f"http://{host}{template}", folders):
             self.counts["folder"] += 1
