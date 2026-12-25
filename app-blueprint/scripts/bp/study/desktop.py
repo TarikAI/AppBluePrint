@@ -1011,18 +1011,22 @@ def _facts(f, text, parts, preloads):
         return
     code = f.read_code(text, parts)
 
-    def call(rx, first=1):
-        """(match start, match, callee span, literal span, what name() takes) of every call with a literal argument."""
+    def whole(end, closing):
+        """True when what ends at end is the whole argument or value: only ',' or the closing bracket follows."""
+        after = code.blank(end, len(text))
+        if text[after:after + 1] in (",", closing):
+            return True
+        f.leave("built")  # "user:" + id, "app:".concat(id), "a" || b
+        return False
+
+    def call(rx, first=1, wanted=lambda m: True):
+        """(match start, match, callee span, literal span, what name() takes) of every wanted call whose first argument
+        is a literal and nothing more."""
         for g, m in f.calls(rx):
             value, quote, s, e = _literal(m, first)
-            if not value:
-                continue
-            s, e = g + s, g + e
-            after = code.blank(e, len(text))
-            if text[after:after + 1] == "+":  # "user:" + id
-                f.leave("built")
-                continue
-            yield g, m, [(g, s), (s, e)], (value, s, e, quote)
+            if value and wanted(m) and whole(g + e, ")"):
+                s, e = g + s, g + e
+                yield g, m, [(g, s), (s, e)], (value, s, e, quote)
 
     for stored, there, offset, spans in f.preloads():
         preloads.add(stored)
@@ -1043,6 +1047,8 @@ def _facts(f, text, parts, preloads):
         members, stop, closed = f.object(start + 1)
         if closed:
             end = stop
+            if not whole(stop, ")"):
+                continue
         else:
             f.leave("cut")
         limits = (() if closed else (CUT_OBJECT,)) + ((UNSURE,) if code.unsure(stop) else ())
@@ -1055,9 +1061,9 @@ def _facts(f, text, parts, preloads):
                 f.add("desktop.exposed-api", f"{world}.{name}", f"The pages can use {world}.{name}.", s, {},
                       spans + [(s, e)], limitations=limits)
     side = "preload" if bridge or f.stored in preloads else "renderer"
-    for g, m, spans, channel in call(_IPC, 3):
+    for g, m, spans, channel in call(_IPC, 3, lambda m: m.groups()[:2] in _PAIRS):
         who, style = m.group(1), m.group(2)
-        channel = f.name(*channel) if (who, style) in _PAIRS else None
+        channel = f.name(*channel)
         if channel is None:
             continue
         where = side if who == "ipcRenderer" else "main"
@@ -1082,7 +1088,7 @@ def _facts(f, text, parts, preloads):
         limits = (UNSURE,) if code.unsure(end) else ()
         for s, n in safety.finditer(_SCHEME, text[start:end]):
             value, quote, a, b = _literal(n)
-            if value and f.is_key(start + s, len("scheme")):
+            if value and f.is_key(start + s, len("scheme")) and whole(start + s + b, "}"):
                 a, b = start + s + a, start + s + b
                 _scheme(f, f.name(value, a, b, quote), start + s, [(g, start), (start + s, a), (a, b)], limits)
     for g, m in f.calls(_UPDATER):

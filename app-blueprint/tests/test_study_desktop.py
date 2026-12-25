@@ -716,6 +716,31 @@ class ScriptTest(Project):
         self.assertEqual(one(records, "desktop.ipc", "x:{param}")["source"]["excerpt"][:22], "ipcMain.on(`x:${****}`")
         self.assertIn("job:${a.id}", one(records, "desktop.ipc", "job:{id}")["source"]["excerpt"])
 
+    def test_a_literal_that_is_only_part_of_the_argument(self):
+        for text, count in (("ipcMain.handle('app:'.concat(id), f)", 1), ("ipcMain.on('a'.replace('a','b'), f)", 1),
+                            ("ipcRenderer.send('x' || y)", 1), ("ipcMain.on('a' /* , */ /* ) */ + b)", 1),
+                            ("ipcMain.on('a' ? b : c)", 1), ("ipcMain.on('a'", 1), ("ipcMain.on('a'[0])", 1),
+                            ("app.setAsDefaultProtocolClient('my'.concat(n))", 1),
+                            ("registerSchemesAsPrivileged([{'scheme':'b'+x},{scheme:'c'.concat(y)}])", 2),
+                            ("registerSchemesAsPrivileged([{scheme:'b'])", 1),
+                            ("contextBridge.exposeInMainWorld('api', {a:1}.b)", 1),
+                            ("contextBridge.exposeInMainWorld('api', {a:1} || {b:1})", 1),
+                            ("contextBridge.exposeInMainWorld('api'.concat(x), {a:1})", 1)):
+            with self.subTest(text=text):
+                cov, records = self.js(text)
+                self.assertEqual(facts(records), [])
+                self.assertIn(desktop.LEFT["built"].format(count), cov["notes"])
+        for text, key in (("ipcMain.on('a' /* + b */)", "a"), ("ipcMain.on('a' // + b\n, f)", "a"),
+                          ("registerSchemesAsPrivileged([{scheme:'a' /* .b */}])", "a"),
+                          ("registerSchemesAsPrivileged([{scheme:'a', b}])", "a"),
+                          ("contextBridge.exposeInMainWorld('w', {a:1} /* .b */)", "w.a"),
+                          ("contextBridge.exposeInMainWorld('w', {a:1}, 2)", "w.a")):
+            with self.subTest(text=text):
+                cov, records = self.js(text)
+                self.assertEqual(([k for _, k in facts(records)], cov["notes"]), ([key], []))
+        cov, _ = self.js("ipcRenderer.on('a' + b); ipcMain.send('a'.b)")  # no channel of a kind the lane records
+        self.assertEqual(cov["notes"], [])
+
     def test_exposed_api(self):
         cases = {
             "{ a: 1, 'b-c': 2, \"d\": 3, e, f() {}, async g() {}, get h() { return 1 }, *i() {}, async *j() {}, }":
@@ -814,7 +839,7 @@ class ScriptTest(Project):
         _, records = self.js("registerSchemesAsPrivileged([{ scheme: 'a' }, { scheme: 'b' }]);"
                              "registerSchemesAsPrivileged([{ scheme: 'c' }]); contextBridge.exposeInMainWorld('w', { x: 1 })")
         self.assertEqual(keys(records, "desktop.protocol"), ["a", "b", "c"])
-        cov, records = self.js("protocol.registerSchemesAsPrivileged([{ scheme: 'two' }")
+        cov, records = self.js("protocol.registerSchemesAsPrivileged([{ scheme: 'two' }, { a: 1")
         self.assertEqual((keys(records, "desktop.protocol"), cov["notes"]), (["two"], [desktop.LEFT["cut"].format(1)]))
 
     def test_a_fact_at_the_first_character(self):
@@ -1222,7 +1247,7 @@ class PrivacyTest(Project):
         self.assertNotIn(secret[1:], self.stored())
 
     def test_a_name_beside_a_secret_stays(self):
-        _, records = self.js("ipcMain.on('ok'" + FT.SECRETS["aws-key"] + ")")
+        _, records = self.js("ipcMain.on('ok'," + FT.SECRETS["aws-key"] + ")")
         self.assertEqual((keys(records, "desktop.ipc"), len(keys(records, "secret.embedded"))), (["ok"], 1))
 
     def test_a_name_inside_a_longer_secret(self):
