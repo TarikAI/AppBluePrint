@@ -578,6 +578,17 @@ class DexTest(unittest.TestCase):
         struct.pack_into("<II", b, 0x40, 1, len(b) - 4)
         self.assertEqual(dex.types(bytes(b)), ["a"])
 
+    def test_a_type_that_names_the_string_after_the_last(self):
+        for index in (0, 1):  # the four bytes after the only string id are the offset of a sound string
+            b = bytearray(raw_dex([struct.pack("<I", 0x78), b"\1a\0"], offsets=[4]) + struct.pack("<I", index))
+            struct.pack_into("<I", b, 0x20, len(b))
+            struct.pack_into("<II", b, 0x40, 1, len(b) - 4)
+            if index:
+                with self.assertRaises(ValueError):
+                    dex.types(bytes(b))
+            else:
+                self.assertEqual(dex.types(bytes(b)), ["a"])
+
     def test_strings_that_share_bytes(self):
         same = raw_dex([b"\1abc\0"], offsets=[0] * 50)
         self.assertEqual(list(dex.Reader(same).strings((b"a",), 9)), ["abc"])
@@ -1103,16 +1114,18 @@ class FactsTest(Project):
                 self.assertNotIn("planted", json.dumps([records, coverage]))
 
     def test_a_scheme_is_a_scheme_or_there_is_no_link(self):
-        good = ("https", "a", "x-y.z+1", "S" + "a" * 63, "@string/scheme", "${scheme}", "{scheme}")
+        google = "com.googleusercontent.apps.123456789012-" + "abcdefgh" * 4  # what Google Sign-In needs: 72 characters
+        self.assertEqual(len(google), 72)
+        good = ("https", "a", "x-y.z+1", google, "my_app", "S" + "a" * 189, "@string/scheme", "${scheme}", "{scheme}")
         bad = ("https://admin:planted@h.test/x?token=planted", "planted@example.test", "", " ", "1a", "a b", "a/b", "a:",  # scan-private: allow
-               "S" + "a" * 64, "é", "https://", "x${a}")
+               "S" + "a" * 255, "_a", "a~b", "é", "https://", "x${a}")
         for scheme in good + bad:
             with self.subTest(scheme):
                 records, coverage = self.lane(apk(HEAD + filters({"scheme": scheme}) + filters({"scheme": "ok"}, name=".B")
                                                   + filters({"scheme": scheme, "host": "h.test"}, {"scheme": "other"},
                                                             name=".C")))
-                want = {f"{scheme}://", f"{scheme}://h.test", "other://h.test"} if scheme in good else set()
-                self.assertEqual(set(facts(records)["mobile.deeplink"]), {"ok://"} | want)
+                want = {f"{scheme}://", f"{scheme}://h.test"} if scheme in good else set()  # a bad one costs only itself
+                self.assertEqual(set(facts(records)["mobile.deeplink"]), {"ok://", "other://h.test"} | want)
                 if scheme in bad:
                     self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["url"].format(2)])
                     self.assertEqual({r["coverage"] for r in records}, {"partial"})
@@ -1121,12 +1134,58 @@ class FactsTest(Project):
                                                           {"CFBundleURLSchemes": ["ok"]}])
                 records, coverage = self.ios(info)
                 got = set(facts(records)["mobile.deeplink"]) - {"https://snagdesk.example.test"}
-                self.assertEqual(got, {"ok://"} | ({f"{scheme}://", "other://"} if scheme in good else set()))
+                self.assertEqual(got, {"ok://", "other://"} | ({f"{scheme}://"} if scheme in good else set()))
                 self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["url"].format(1)] if scheme in bad else [])
         for scheme in (5, True, 1.5, ["a"], {"a": 1}, b"a"):
             records, coverage = self.ios(dict(A.IPA_INFO, CFBundleURLTypes=[{"CFBundleURLSchemes": [scheme]}]))
             self.assertEqual(list(facts(records)["mobile.deeplink"]), ["https://snagdesk.example.test"])
             self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["url"].format(1)])
+
+    def test_a_scheme_of_255_characters(self):
+        for n, want in ((255, 1), (256, 0)):
+            scheme = "a" * n
+            for records, coverage in (self.lane(apk(HEAD + filters({"scheme": scheme}))),
+                                      self.ios({"CFBundleIdentifier": "a.b", "CFBundleURLTypes": [
+                                          {"CFBundleURLSchemes": [scheme]}]})):
+                links = [k for k in facts(records).get("mobile.deeplink", {}) if k.startswith("a")]
+                self.assertEqual(len(links), want)
+                self.assertEqual(coverage["notes"], [] if want else [mobile.LEFT_OUT["url"].format(1)])
+
+    def test_a_dropped_scheme_costs_only_itself(self):
+        aws = SECRETS["aws-key"]
+        for bad, why in (("a b", "url"), (aws, "secret"), ("a" * (mobile.VALUE_MAX + 1), "long")):
+            datas = ({"scheme": bad, "host": "h.test"}, {"scheme": bad, "path": "/p"}, {"scheme": "ok"})
+            records, coverage = self.lane(apk(HEAD + filters(*datas)))
+            self.assertEqual(list(facts(records)["mobile.deeplink"]), ["ok://h.test/p"])  # the filter's own link
+            self.assertEqual(coverage["notes"], [mobile.LEFT_OUT[why].format(2)])
+            self.assertEqual({(r["coverage"], tuple(r["limitations"])) for r in records}, {("partial", (mobile.LOST,))})
+            records, coverage = self.lane(apk(HEAD + filters({"scheme": bad}, {"host": "h.test"})))
+            self.assertNotIn("mobile.deeplink", facts(records))  # no scheme is left
+            records, _ = self.lane(apk(HEAD + filters({"scheme": bad}, {"scheme": "ok", "host": "a b"})))
+            self.assertNotIn("mobile.deeplink", facts(records))  # an unsound host still costs the filter
+            for name in ("scheme", "name"):  # Android reads only its own attribute: the other does not take its place
+                both = [(0, "manifest", {"package": "a.b"}), (1, "application", {}), (2, "activity", {
+                    "android:name": ".A"})] + filters({"scheme": "ok"})[1:]
+                if name == "scheme":
+                    both[-1] = (4, "data", {"scheme": "fake", "android:scheme": bad})
+                else:
+                    both.append((1, "uses-permission", {"name": "fake", "android:name": "a" * (mobile.VALUE_MAX + 1)}))
+                self.assertNotIn("fake", json.dumps(self.lane(apk(both))[0]))
+            records, coverage = self.ios(dict(A.IPA_INFO, CFBundleURLTypes=[{"CFBundleURLSchemes": [bad, "ok", bad + "b"]}]))
+            self.assertIn("ok://", facts(records)["mobile.deeplink"])
+            self.assertEqual(coverage["notes"], [mobile.LEFT_OUT[why].format(2)])
+            self.assertNotIn(aws, json.dumps(records))
+
+    def test_the_clock_is_read_between_the_literals_and_the_excerpts(self):
+        now, find = [0], jsscan.endpoint_literals
+
+        def literals(text):
+            yield from find(text)
+            now[0] = 100
+        with mock.patch.object(jsscan, "endpoint_literals", literals), mock.patch.object(
+                jsscan, "analyze", return_value=0), mock.patch.object(jsscan, "excerpt_copy") as copy:
+            _, _, stopped = run_lane(self.put("a.apk", apk(files={BUNDLE: 'x="/api/a"'})), clock=lambda: now[0], timeLimit=9)
+        self.assertEqual((stopped, copy.call_count), ("time-limit", 0))
 
     def test_only_a_port_follows_a_host_and_a_path_has_no_user(self):
         hosts = {"h.test:8443": True, "[::1]": True, "[::1]:80": True, "*.h.test:1": True, "${host}:${port}": True,
@@ -1422,7 +1481,7 @@ class LeakTest(Project):
                     self.assertClean(json.dumps([records, coverage]))
                     got = facts(records)
                     self.assertEqual(sorted(got["mobile.permission"]), ["NSCameraUsageDescription", "ok"])
-                    self.assertEqual(sorted(got["mobile.deeplink"]), ["https://ok.test", "ok://"])
+                    self.assertEqual(sorted(got["mobile.deeplink"]), ["https://ok.test", "no://", "ok://"])
                     self.assertEqual(list(got["mobile.endpoint"]), ["ok.test"])
                     self.assertIn(mobile.LEFT_OUT["secret"].format(7 if pattern == "url-password" else 8), coverage["notes"])
                     self.assertIn(f"{pattern}@{APP}embedded.mobileprovision", got["secret.embedded"])
@@ -1975,7 +2034,7 @@ class LimitsTest(Project):
 REGEX_CASES = {
     r"[\w-]+": ("finditer", "a", "a", "."),
     r"[@?](?:0x[0-9a-f]{8}|[A-Za-z][\w.:+*-]{0,200}/[\w.$-]{1,200})": ("fullmatch", "@", "a", "/"),
-    r"[A-Za-z][A-Za-z0-9+.-]{0,63}|\$?\{[\w.-]{1,64}\}": ("fullmatch", "a", "a", "/"),
+    r"[A-Za-z][A-Za-z0-9+._-]{0,254}|\$?\{[\w.-]{1,64}\}": ("fullmatch", "a", "a", "/"),
     r"(?:\[[0-9A-Fa-f:.]{2,64}\]|[^:\[\]]+)(?::(?:([0-9]{1,5})|\$?\{[\w.-]{1,64}\}))?": ("fullmatch", "a", "a", ":"),
     r"[^/]@": ("search", "a", "a", "/"),
     r"//[^/]*@": ("search", "//", "a", "/"),
