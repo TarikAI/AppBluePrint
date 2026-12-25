@@ -751,7 +751,7 @@ class CopiedTextTest(Base):
                         check = synth.CopyCheck([app], [], [])
                         f = synth.read_fields(self.beh(then=own))
                         self.assertEqual(check.behaviours([f]), {0: {"then"}})
-                        self.assertTrue(synth.CopyCheck([app], [], []).text(own))
+                        self.assertTrue(synth.CopyCheck([app], [], []).titles([dict(f, title=own)]))
         self.make([fact("source.route", "POST /snags", excerpt=json.dumps(fr))], replace=True)
         self.assert_caught(self.beh(then=fr))  # through the store as well
         for odd in ("\\u{ffffffff}", "&#xffffffff;", "%ff%fe", "\\ud800", "&;", "<", "%", "\\", "<b", "&#", "\\u12"):
@@ -1079,6 +1079,20 @@ class CopiedTextTest(Base):
         for n, w in enumerate(nav):
             items[n] = self.beh(f"B-{n}", title=w, area="the menu")
         self.assertEqual(len(self.copied(*items)), 6)  # titles that are not the names of their areas
+        line = "const nav = " + json.dumps([w.lower() for w in nav])
+        ids = self.make([fact("source.route", f"GET /{w.lower()}", excerpt=line) for w in nav], replace=True)
+        items = [self.beh(f"B-{n}", title=w, area=w.lower(), evidence=[ids["source.route", f"GET /{w.lower()}"]],
+                          trigger={"kind": "route", "key": f"GET /{w.lower()}"}) for n, w in enumerate(nav)]
+        self.assertEqual(self.copied(*items), [])  # the area that synth itself wrote
+        self.assertEqual(len(self.adopt()["features"]), 6)
+        routes = [f"{m} /snags/{p}" for m in ("GET", "POST") for p in ("list", "photos", "trades")]
+        ids = self.make([fact("source.route", r, excerpt="; ".join(routes)) for r in routes], replace=True)
+        items = [self.beh(f"B-{n}", title=r, evidence=[ids["source.route", r]], trigger={"kind": "route", "key": r})
+                 for n, r in enumerate(routes)]
+        self.assertEqual(self.adopt(*items)["skipped"], [])  # nor are its titles, joined to a statement
+        for b in items:
+            b["trigger"] = {"kind": "other", "key": "x"}
+        self.assertIn("behaviour-copied-text", self.adopt(*items)["skipped"][0]["reason"])  # the control
         self.make([fact("source.route", "POST /snags", excerpt="x" * 20 + " " + "y" * 20)], replace=True)
         self.assertEqual(self.copied(self.beh("B-1", area="x" * 20), self.beh("B-2", area="y" * 20)), [])
         self.make([fact("source.route", "POST /snags", excerpt="x" * 21 + " " + "y" * 21)], replace=True)
@@ -1940,6 +1954,33 @@ class EndToEndTest(Base):
             self.assertEqual((data["features"], len(data["skipped"])), ([], len(shapes)), sid)
         self.write(self.beh(evidence=[ids["n0"]]), sid="S-read")  # the control: the author's own words are adopted
         self.assertEqual(len(self.adopt(sid="S-read")["features"]), 1)
+
+
+class LanesTest(Base):
+    def test_what_synth_writes_from_a_lane_is_adopted(self):
+        """The words of the tool itself are never copied text: from the studies of three lanes to the plan."""
+        import fixtures_archives as FA
+        from bp.study import mobile, source, web
+        apk = FA.SNAGDESK_MANIFEST, FA.SNAGDESK_STRINGS, FA.SNAGDESK_TYPES
+        for name, lane, make in (("har", web, lambda p: FT.make_har(p / "a.har")), ("js", web, lambda p: FT.write_bundle(p / "a.js")),
+                                 ("site", web, lambda p: FT.make_site(p / "site")), ("repo", source, lambda p: FT.make_repo(p / "repo")),
+                                 ("apk", mobile, lambda p: FA.make_apk(p / "a.apk", *apk)),
+                                 ("ipa", mobile, lambda p: FA.make_ipa(p / "a.ipa", FA.IPA_INFO))):
+            with self.subTest(name):
+                folder = self.tmp / name
+                folder.mkdir()
+                make(folder)
+                sid = "S-" + name
+                engine.run_study(self.root, lane.LANE, next(folder.iterdir()), study_id=sid, lanes=[lane], authorization=LICENCE)
+                self.run_cmd("synth", sid=sid)
+                made = self.read(sid)
+                self.assertTrue(made)
+                for how in ({}, {"basis": "observed", "uncertainty": "low"}):
+                    self.write(*[dict(b, status="reviewed", then=OWN, **how) for b in made], sid=sid)
+                    self.assertEqual(self.check(sid=sid)["errors"], [])
+                    data = self.adopt(sid=sid)
+                    self.assertEqual([s for s in data["skipped"] if "area" not in s["reason"]], [])
+                    self.assertTrue(data["features"])
 
 
 class PackageTest(unittest.TestCase):

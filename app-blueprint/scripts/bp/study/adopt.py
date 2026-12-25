@@ -216,9 +216,10 @@ def _next_number(feature):
     return max((int(i[1:]) for i in ids if isinstance(i, str) and features.CRITERION_ID.fullmatch(i)), default=0) + 1
 
 
-def change(raw, study, items, owner, milestone, bad_text):
+def change(raw, study, items, owner, milestone, bad_titles):
     """(the plan with the adoption, {"features", "unknowns", "skipped"}) from a raw plan that passed check_plan, by the
-    six rules of 6.13. raw is not touched. bad_text(text) says why a joined text may not be written, or None."""
+    six rules of 6.13. raw is not touched. bad_titles(fields, whole, cut) says why joined titles may not be
+    written, or None."""
     sid, own = study["id"], study["target"].get("own") is True
     plan = core.copy_json(raw)
     done, skipped, groups = _adopted(plan), [], {}
@@ -264,7 +265,7 @@ def change(raw, study, items, owner, milestone, bad_text):
         titles, lead = "; ".join(i["fields"]["title"] for i in used), f"Learned from study {sid}: "
         statement = lead + titles
         if not there:
-            why = bad_text(titles) or bad_text(_cut(titles, TEXT_MAX - len(lead)))
+            why = bad_titles([i["fields"] for i in used], titles, _cut(titles, TEXT_MAX - len(lead)))
             if why:
                 for item in used:
                     skip(item, why)
@@ -446,25 +447,26 @@ def command(sub, args, root):
                   for b in wanted if b not in have]
     verdicts = {}
 
-    def bad_text(text):
-        if text not in verdicts:
-            why = _unfit(root, made=(text,))
+    def bad_titles(fields, whole, cut):
+        key = whole, tuple(f["id"] for f in fields)
+        if key not in verdicts:
+            why = _unfit(root, made=(whole, cut))
             try:
-                if not why and j.copies.text(text):
+                if not why and j.copies.titles(fields):
                     why = ("the titles of its area, read one after another, repeat text of the studied app; reword "
                            "them")
             except safety.Stop:
                 why = synth.UNFINISHED
-            verdicts[text] = why
-        return verdicts[text]
+            verdicts[key] = why
+        return verdicts[key]
 
     def compute(raw, plan):
-        new, out = change(raw, study, items, args.owner, args.milestone, bad_text)
+        new, out = change(raw, study, items, args.owner, args.milestone, bad_titles)
         touched = {f["id"] for f in out["features"]} | {b for u in out["unknowns"] for b in u["blocks"]}
         return new, out, bool(touched), Refusal(root, plan, bplan.check_plan(new, root) if touched else plan, out,
                                                 {k: v for k, v in same_id.items() if k in touched})
 
-    new, out, changed, refusal = compute(raw, plan)  # also warms bad_text, so the hold below stays short
+    new, out, changed, refusal = compute(raw, plan)  # also warms bad_titles, so the hold below stays short
     written = False
     if args.write and changed:
         with core.state_lock(root):

@@ -674,10 +674,11 @@ class CopyCheck:
         return out
 
     @staticmethod
-    def _spread(f):
+    def _spread(f, area):
         """The fields of _own_words() that are read one after another: a plain name used as an area, and a title that
-        only repeats it, are left out (six areas named as the menu of an app names them are no copy)."""
-        name = fold(f.get("area", ""))
+        only repeats it, are left out (six areas named as the menu of an app names them are no copy). area: the one of
+        the behaviour, also when synth wrote it."""
+        name = fold(area or "")
         word = name if len(name) <= AREA_WORD and " " not in name else None
         return [k for k in JOINED if k in f and (k not in ("area", "title") or fold(f[k]) != word)]
 
@@ -687,7 +688,7 @@ class CopyCheck:
         if not self.texts:
             return hits
         own = [self._own_words(f) for f in items]
-        spread = [self._spread(f) for f in own]
+        spread = [self._spread(f, item["area"]) for f, item in zip(own, items)]
         read = [{k: forms(v, self._clock) for k, v in f.items()} for f in own]
         for n in range(max((len(v) for f in read for v in f.values()), default=1)):
             self._compare([{k: v[min(n, len(v) - 1)] for k, v in f.items()} for f in read], spread, hits)
@@ -720,8 +721,9 @@ class CopyCheck:
                     hits.setdefault(i, set()).add(k)
                 pos = end
 
-    def text(self, text):
-        """True when a text made from several behaviours repeats text of the app."""
+    def titles(self, items):
+        """True when the titles of several behaviours, read one after another, repeat text of the app."""
+        text = "; ".join(f["title"] for f in items if "title" in self._spread(self._own_words(f), f["area"]))
         if not self.texts:
             return False
         return any(_windows([self._form(t, step)], step[3], self.budget)[0]
