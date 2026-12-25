@@ -737,7 +737,8 @@ class _File:
                     groups[-1] = (groups[-1][0], i)
                 if depth < 0:
                     break  # it does not fit together
-            elif c == "?" and (text[i + 1] == "?" or (text[i + 1] == "." and not text[i + 2:i + 3].isdigit())):
+            elif c == "?" and (text.startswith("?", i + 1)
+                               or (text.startswith(".", i + 1) and not text[i + 2:i + 3].isdigit())):
                 skip = i + 2  # a ?? b, a?.b
             elif not depth:
                 marks.append((i, c))
@@ -926,7 +927,6 @@ def _unfit(value):
     return None
 
 
-
 def _names(expression):
     """The names of a dotted expression (a.b, a?.b), or [] when it is anything else."""
     names = [p.strip() for p in expression.replace("?.", ".").split(".")]
@@ -1003,8 +1003,9 @@ class _Code:
         return self.starts[k], self.ends[k]
 
     def unsure(self, i):
-        doubt = self.doubts[max(0, bisect.bisect_right(self.starts, i) - 1)]
-        return doubt is not None and i >= doubt
+        """True for a place of a script (its end too) behind its first '/' or quote that can be read in two ways."""
+        k = max(0, bisect.bisect_right(self.starts, i) - 1)
+        return self.doubts[k] is not None and self.doubts[k] <= i <= self.ends[k]
 
     def blank(self, i, stop):
         """The first place from i that is neither white space nor inside a comment."""
@@ -1280,7 +1281,7 @@ def _package(f, preloads):
         if dependency is not None:
             names.append(dependency)
     limits = () if version else (NO_VERSION,)
-    if name and version and _unfit(f"{name}@{version}") == "secret":  # the two halves of one
+    if name and version and ":" in name[1:-1]:  # with the '@' of the key it reads like user:password@host
         f.leave("secret")
         name = None
     if name and version and len(name) + 1 + len(version) > NAME_MAX:

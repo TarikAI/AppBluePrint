@@ -949,6 +949,8 @@ class ScriptTest(Project):
                  ("dev ? '/opt/x/pre.js' : 'pre.js'", ["src/pre.js"], "local"),
                  # files that are not there
                  ("dev ? 'gone1.js' : 'gone2.js'", ["src/gone1.js", "src/gone2.js"])]
+        for text in ("{webPreferences:{preload:a?", "{webPreferences:{preload:a?.", "{webPreferences:{preload:"):
+            self.assertEqual(self.app({"package.json": package(), "m.js": text})[0]["skipped"], {}, text)
         for value, want, *left in cases:
             with self.subTest(value=value):
                 cov, records = self.app(dict(files, **{"package.json": package(),
@@ -1233,6 +1235,9 @@ class CodeTest(Project):
                                "</script><script>ipcMain.on('y')</script><script>'\n</script>"})
         self.assertEqual([(k, one(records, "desktop.ipc", k)["coverage"]) for k in "xy"],
                          [("x", "partial"), ("y", "complete")])
+        _, records = self.app({"package.json": package(), "a.js": "", "p.html": "<script>if (a) /'/.test(b); "
+                               "ipcMain.on('x')</script><script src='a.js'></script>"})  # the tag is no script
+        self.assertEqual(one(records, "desktop.process", "renderer:a.js")["limitations"], [])
 
     def test_a_comment_of_a_page_holds_no_script(self):
         page = ('<!-- <script src="dead.js"></script> --><!--[if IE]><script src="ie.js"></script><![endif]-->'
@@ -1367,7 +1372,8 @@ class PrivacyTest(Project):
                 self.assertEqual((keys(records, "desktop.protocol"), keys(records, "desktop.package")), ([], []))
                 self.assertTrue(any("credential-like string" in n for n in cov["notes"]))
         for doc in ({"version": "1-root:x" + "@h"}, {"version": "b=c"}, {"dependencies": {"root:x" + "@h": 1}},
-                    {"main": "a=b.js"}, {"name": "root:x", "version": "1"}):
+                    {"main": "a=b.js"}, {"name": "root:x", "version": "1"},
+                    {"name": "root:x", "version": "h.example.test"}):
             cov, records = self.app({"package.json": json.dumps(dict({"name": "a"}, **doc))})
             self.assertEqual(cov["notes"][0] if len(cov["notes"]) == 1 else cov["notes"][-1],
                              desktop.LEFT["secret"].format(1), doc)
