@@ -1140,6 +1140,55 @@ class NoteTest(Project):
         self.assertEqual((source["line"], source["excerpt"]), (2, '"/api/q"'))
 
 
+class LastGuardTest(Project):
+    def walk(self, value):
+        result = importers._Result(safety.Budget())
+        return result, result.walk(value)
+
+    def test_the_room_of_a_result(self):
+        _, out = self.walk({"k%03d" % i: i for i in range(900)})
+        self.assertEqual(len(out), 200)
+        _, out = self.walk(list(range(900)))
+        self.assertEqual(len(out), 400)
+        _, out = self.walk({"token%03d" % i: "x" for i in range(900)})
+        self.assertEqual(len(out), 134)
+        _, out = self.walk(["abcdefg"] * 900)
+        self.assertEqual(len(out), 320)
+
+    def test_long_keys_and_deep_nesting_count_as_cut(self):
+        result, out = self.walk({"n" * 201: 1, "a": 1})
+        self.assertEqual((out, result.cut), ({"a": 1}, True))
+        deep = 1
+        for _ in range(importers.DEPTH_MAX + 1):
+            deep = [deep]
+        result, _ = self.walk(deep)
+        self.assertTrue(result.cut)
+
+    def test_a_colon_assignment_is_a_value_too(self):
+        _, records = self.cap([step(1, "click", target="token:abc12", requests=[
+            request("https://a.test/token:abc12")])])
+        self.assertEqual(sorted(r["key"] for r in records), ["1 click token:<redacted>", "GET a.test/{id}"])
+        study, got = self.tree("jadx", {"sources/a.java": 'x = "/api/password=abc";\ny = "/api/token:abc";\n'})
+        self.assertEqual(got, [])
+        self.assertIn("2 literals or names held a credential-like string and were not recorded",
+                      study["coverage"]["notes"])
+
+    def test_unknowns_that_are_not_understood_are_counted(self):
+        study, _ = self.rea([], [1, {"unknown_id": "u"}])
+        self.assertIn("2 unknowns of the bundle were not understood and were skipped", study["coverage"]["notes"])
+
+    def test_a_mime_type_that_is_not_one_is_left_out(self):
+        def entry(n, mime):
+            return {"request": {"method": "GET", "url": f"https://a.test/m{n}x"},
+                    "response": {"status": 200, "content": {"mimeType": mime}}}
+        bad = ["text/", "/html", "text", "text/a b", "a/" + "b" * 100, "tex\u00e9/html", 5]
+        _, records = self.cap([step(1, "wait")], har={"log": {"entries": [entry(i, m) for i, m in enumerate(bad)]
+                                                            + [entry(99, "Text/HTML; q=1")]}})
+        types = {r["key"]: r["data"]["responseTypes"] for r in records if r["kind"] == "web.endpoint"}
+        self.assertEqual(types.pop("GET a.test/m99x"), ["text/html"])
+        self.assertEqual(set(map(tuple, types.values())), {()})
+
+
 class CommandOutputTest(Project):
     def test_a_stopped_study_says_so_and_both_commands_return_0(self):
         study = {"id": "S-x", "coverage": {"skipped": {}, "truncated": True, "stoppedBy": "time-limit"},
