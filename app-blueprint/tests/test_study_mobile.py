@@ -4,6 +4,7 @@ The archives come from fixtures_archives (built by another workstream from the s
 output); the hostile inputs are built here. Only this lane is used. Every secret-looking value is built from pieces."""
 import ast
 import json
+import os
 import plistlib
 import random
 import re
@@ -1486,8 +1487,18 @@ class LeakTest(Project):
         self.assertIn("2 path literals that name a file on a computer", text)
         self.assertTrue(leaks(text + str(self.tmp), machine_strings(self.tmp)))
 
+    def known(self):
+        """The folder of this test becomes the temp folder, and one in it the home folder: known folders everywhere,
+        whatever this machine's own are (/tmp and /root have one segment and are not used)."""
+        home = str(self.tmp / "home folder")
+        for patch in (mock.patch.object(tempfile, "tempdir", str(self.tmp)),
+                      mock.patch.dict(os.environ, HOME=home, USERPROFILE=home)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return home
+
     def test_the_folders_of_this_machine_are_not_stored(self):
-        for folder in (str(self.tmp), str(self.root), str(Path.home() / "planted")):
+        for folder in (self.known(), str(self.tmp), str(self.root), str(self.tmp / "a.apk")):
             for f in (folder, folder.replace("\\", "/")):
                 with self.subTest(form=f == folder):
                     manifest = [(0, "manifest", {"package": "ok.app", "android:versionName": f}), (1, "uses-permission", {
@@ -1511,6 +1522,7 @@ class LeakTest(Project):
                     self.assertTrue(leaks(text + f, machine_strings(self.tmp, self.root)))
 
     def test_a_folder_of_this_machine_is_left_out_and_counted(self):
+        self.known()
         folder = str(self.tmp)
         head = [(0, "manifest", {"package": "ok.app", "android:versionName": "1"}), (1, "application", {})]
         for manifest, n in ((head + [(2, "activity", {"android:name": folder})], 0), (head + filters(
