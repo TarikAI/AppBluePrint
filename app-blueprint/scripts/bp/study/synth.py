@@ -426,12 +426,14 @@ class CopyCheck:
 
     def _own_words(self, f):
         """The fields of a behaviour to compare. What synth wrote from a key a tool stored (the key itself as title,
-        the WHEN of its template) names a fact and is left out."""
+        its area, the WHEN of its template) names a fact and is left out."""
         out = {k: f[k] for k in COMPARED if f[k]}
         if f["triggerKey"] in self.tool_keys:
             del out["triggerKey"]
             if f["title"] == f["triggerKey"]:
                 del out["title"]
+            if f["area"] == area_of(f["triggerKind"], f["triggerKey"]):
+                out.pop("area", None)
             if f["when"] == when_of(f["triggerKind"], f["triggerKey"]):
                 del out["when"]
         return out
