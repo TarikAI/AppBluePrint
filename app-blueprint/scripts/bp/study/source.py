@@ -48,6 +48,7 @@ UNCLOSED = "input ends inside an unclosed block"          # reading rule 2
 VCS = frozenset(safety.VCS_FOLDERS)
 LITERAL_MAX = 2048                                        # reading rule 7
 EXPR_LINES = 64        # lines of an expression an excerpt is made of: 16 methods, one a line, with room for comments
+HELD_MAX = 2000        # records of a file held back for a place with an excerpt: stored in about 0.1 s after a stop
 LOCAL_MAX = 10_000     # texts whose check for a folder of this machine is remembered
 CALL_MAX = 4096        # how far into a call its methods= argument is looked for
 ALIAS_MAX = 1000       # tsconfig path aliases read per file
@@ -1166,6 +1167,7 @@ class _Study:
         self.room = em.budget.limits["laneFileBytes"]   # what is left of the cap of graph.json
         self.left_out = {}                  # what -> how many texts named a path on this machine
         self._local = {}
+        self.ending = False                 # finish() runs: a second Stop there would lose the graph
         self.forms = evidence.known_folders(self.root, target.folders)  # evidence.machine_path, built once
 
     # ---- listing
@@ -1241,7 +1243,8 @@ class _Study:
         """True for a text that names a folder of this machine: it is not stored, and counted under what. Only for a
         text that would cost more than its own record: the engine refuses a graph, or a list in a record, as a whole."""
         if text not in self._local:
-            self.em.budget.check_time()
+            if not self.ending:
+                self.em.budget.check_time()
             if len(self._local) >= LOCAL_MAX:
                 self._local.clear()
             self._local[text] = evidence.names_folder(text, self.forms)
@@ -1338,7 +1341,7 @@ class _Study:
         return set(sorted(kept)[:limits["evidence"]])
 
     def finish(self):
-        em = self.em
+        em, self.ending = self.em, True
         gaps = [] if self.listed else ["the listing of the folder was stopped by a limit"]
         if self.unlisted:
             gaps.append(f"{self.unlisted} entries of the folder were skipped when it was listed")
@@ -1431,15 +1434,18 @@ class _File:
     def emit(self, kind, key, claim, data=None, at=None, shows=(), limits=()):
         """One record of this file, once per kind and key. at is an offset, for the line of the record; shows is what
         its excerpt is made of (see excerpt). The first place that gives an excerpt counts. A record whose place gives
-        none is held back until the file is read: a later place may give one, and line and excerpt stay together."""
+        none is held back until the file is read: a later place may give one, and line and excerpt stay together. Past
+        HELD_MAX of them it is stored at once. Nothing looks at the clock once a record is stored or held."""
         one = (kind, key)
         if one in self.seen and one not in self.held:
             return
         self.seen.add(one)
         self.em.budget.check_time()
         text, why = self.excerpt(shows) if shows else (None, None)
-        if why:
+        if why and (one in self.held or len(self.held) < HELD_MAX):
             self.held.setdefault(one, (why, (kind, key, claim, data, at, limits)))
+        elif why:
+            self.store_bare(why, (kind, key, claim, data, at, limits))
         elif text is not None or one not in self.held:
             self.held.pop(one, None)
             self.store(kind, key, claim, data, at, limits, text)
@@ -1450,12 +1456,15 @@ class _File:
         return self.em.emit(kind, key, claim, path=self.rel, digest=self.digest, data=data, limitations=limits,
                             coverage="partial" if limits else "complete", **extra)
 
+    def store_bare(self, why, args):
+        """Store a record without an excerpt, and count why. A folder is counted and said by the engine, as an excerpt
+        it left out itself."""
+        (self.em._bare if why == "folder" else self.study.bare[why]).add(self.store(*args))
+
     def flush(self):
-        """Store the records no place gave an excerpt for, and count why."""
+        """Store the records no place gave an excerpt for. It also runs after a Stop: it never looks at the clock."""
         for why, args in self.held.values():
-            self.em.budget.check_time()
-            # a folder is counted and said by the engine, as an excerpt it left out itself
-            (self.em._bare if why == "folder" else self.study.bare[why]).add(self.store(*args))
+            self.store_bare(why, args)
 
     def spans(self):
         if self.secrets is None:
@@ -1508,8 +1517,10 @@ class _File:
         return "".join(parts), None
 
     def facts(self):
-        self.read()
-        self.flush()
+        try:
+            self.read()
+        finally:
+            self.flush()
 
     def read(self):
         rel, study = self.rel, self.study
@@ -1676,12 +1687,12 @@ class _File:
         study.keep(study.imports, rel, resolved)
         study.keep(study.unresolved, rel, missing)
         if is_test(rel):
-            study.tests.append(rel)
             shown, less = study.paths(resolved, "imported paths")
             nearest = next((f for f in _ancestors(_folder(rel)) if f in study.aliases), None)
             if self.suffix in JS_EXT and nearest in study.cut_aliases:
                 less.append("the path aliases of its tsconfig.json were not all read")
             self.emit("source.test", self.shown, f"{self.shown} is a test file.", {"imports": shown}, limits=less)
+            study.tests.append(rel)             # after its record: a Stop between the two leaves neither
         return [(start, end) for _, _, start, end in found]
 
     def route(self, method, path, at=None, shows=(), literal=None):
@@ -1694,10 +1705,10 @@ class _File:
         # the key too: a route group or a double slash inside a path is gone in it
         if self.study.local(path, "route paths") or self.study.local(key.partition(" ")[2], "route paths"):
             return
-        self.study.keep(self.study.routes, self.rel, (key,))
         self.emit("source.route", key, f"{self.shown} declares the route {key}.", {}, at=at, shows=[
             (*part, self.src.code[part[0]] + back(masked) + self.src.code[part[0]]) if part == literal else part
             for part in shows])
+        self.study.keep(self.study.routes, self.rel, (key,))    # after its record, as a test file
 
     def route_facts(self):
         src, rel = self.src, self.rel

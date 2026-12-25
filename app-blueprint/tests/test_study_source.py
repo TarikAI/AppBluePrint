@@ -585,6 +585,38 @@ class LimitsTest(Base):
                 self.assertEqual(self.cov["stoppedBy"], "time-limit")
                 self.assertTrue(any("the import graph covers" in x for x in self.cov["notes"]), n)
 
+    def test_the_graph_and_the_records_agree_wherever_the_time_limit_stops(self):
+        key = FT.SECRETS["aws-key"]
+        lines = [f"app.get('/r{i}', h); process.env.V{i}" + (f" // {key}" if i % 2 else "") for i in range(12)]
+        files = {"a.js": "\n".join(lines), "b.test.js": f"import './a'; app.put('/b', h) // {key}", "c.js": "app.get('/c', h)\n" * 3,
+                 "package.json": '{"dependencies": {"next": "1"}}', "pages/p.js": f"app.get('/p', h) // {key}"}
+        seen = set()
+        for n in range(2, 400):
+            self.lane(files, clock=Clock(n))
+            graph = self.graph
+            self.assertIsNotNone(graph, n)          # a manifest is judged after the stop: that looks at no clock
+            routes = {(path, k) for path, ks in graph["routes"].items() for k in ks}
+            self.assertEqual({(r["source"]["path"], r["key"]) for r in self.recs if r["kind"] == "source.route"}, routes, n)
+            self.assertEqual(self.keys("source.test"), graph["tests"], n)
+            seen.add(len(routes))
+            if self.cov["stoppedBy"] is None:
+                break
+        self.assertIsNone(self.cov["stoppedBy"])
+        self.assertEqual(seen, set(range(16)), len(seen))      # at every route, at the start, and between the files
+
+    def test_what_is_held_back_is_bounded(self):
+        key = FT.SECRETS["aws-key"]
+        text = "".join(f"process.env.K{i} // {key}\n" for i in range(5)) + "".join(f"process.env.K{i}\n" for i in range(5))
+        with mock.patch.object(source, "HELD_MAX", 3):
+            self.lane({"a.js": text})
+        self.assertEqual({r["key"]: (r["source"]["line"], r["source"]["excerpt"]) for r in self.recs if r["kind"] == "source.env"},
+                         {"K0": (6, "process.env.K0"), "K1": (7, "process.env.K1"), "K2": (8, "process.env.K2"), "K3": (4, None), "K4": (5, None)})
+        self.note("2 excerpts were left out: the line holds a credential-like string")
+        with mock.patch.object(source, "HELD_MAX", 1):      # one that is held stays so: a second bad place does not store it
+            self.lane({"a.js": f"process.env.A // {key}\nprocess.env.A // {key}\nprocess.env.B // {self.root.as_posix()}\nprocess.env.A"})
+        self.assertEqual({r["key"]: r["source"]["line"] for r in self.recs if r["kind"] == "source.env"}, {"A": 4, "B": 3})
+        self.note("1 excerpt named a folder of this machine and was left out")
+
     def test_time_is_checked_within_one_file(self):
         calls, real = [], safety.Budget.check_time
         with mock.patch.object(safety.Budget, "check_time", lambda b: calls.append(1) or real(b)):
@@ -2238,10 +2270,31 @@ class LinearTest(Base):
         budget.check_time = lambda: looks.append(1)
         f.excerpt([(0, len(text))])
         self.assertGreaterEqual(len(looks), 61)
-        looks.clear()
-        f.held = {n: ("long", ("source.env", f"K{n}", "x", {}, 0, ())) for n in range(9)}
-        f.flush()
-        self.assertGreaterEqual(len(looks), 9)
+        for ending, want in ((False, 1), (True, 0)):        # the check of one text looks as well, but not after a stop
+            looks.clear()
+            study.ending = ending
+            study.local(f"x{ending}", "names")
+            self.assertEqual(len(looks), want)
+
+    def test_a_stop_stores_what_is_held_back_and_soon(self):
+        key = FT.SECRETS["aws-key"]
+        for names in (1000, 260000):                # every name on a line with a key: none has an excerpt
+            text = f"var k='{key}';" + "".join(f"app.get('/r{i}',h);" for i in range(1000)) + "".join(f"process.env.X{i};" for i in range(names))
+            now, ended, real = [0], [], source._File.flush
+
+            def flush(f, now=now, ended=ended, real=real):
+                now[0] = 1e9                        # the time is up before what is held back is stored
+                ended.append((time.monotonic(), len(f.held)))
+                real(f)
+                ended.append((time.monotonic(), 0))
+            with mock.patch.object(source._File, "flush", flush):
+                self.lane({"a.js": text}, clock=lambda now=now: now[0])
+            self.assertLess(ended[1][0] - ended[0][0], 2, names)     # a tenth of a second on an idle machine
+            self.assertEqual(ended[0][1], min(names + 1000, source.HELD_MAX))
+            self.assertEqual(len(self.keys("source.route")), 1000)
+            self.assertEqual(len(self.keys("source.env")), min(names, 2000))
+            self.assertEqual(len(self.graph["routes"]["a.js"]), 1000)
+            self.note(f"{1000 + min(names, 2000)} excerpts were left out: the line holds a credential-like string")
 
     def test_cleaning_is_linear(self):
         for part in ("data:", "/data:", "!", "a!", "a/", "a@", "a:b@", "/a:b@", "/x@", "://", "a://b/", "a:b@c://", "&", "&a=", ";a=b", "?", "#", "a.b" + "@" + "c.de/"):
