@@ -1182,7 +1182,7 @@ class PageTest(Project):
                      f"<!-- a > {dead} -->", f"<!--!>{dead}-->", f"<!---!>{dead}-->", "<!----!>", f"<p title='<!--'>", "<p title=\"<textarea>\">", "<p title='<script>'>",
                      "<p it's>", "<p a=b'c>", "<p a='>' b=\"it's\">", "<!doctype html>", "<?xml version='1.0'?>", "</p a='<!--'>",
                      "<!-->", "<!--->", "<!---->", "a < b <3 </>", "<br/>", "<title/></title>", "<svg><title/><style/></svg>",
-                     "<svg><title>a</title></svg>", "<svg><svg></svg><title/></svg>", f"<p a='> {dead}'>", f'<p a="> {dead}">', "</template>", "</svg>", "<svg/>"):
+                     "<svg><title>a</title></svg>", "<svg><svg></svg><title/></svg>", "<svg><script/></svg>", "<script>/* <!-- */</script>", f"<p a='> {dead}'>", f'<p a="> {dead}">', "</template>", "</svg>", "<svg/>"):
             with self.subTest(page=page):
                 cov, records = self.page(page + run)
                 self.assertEqual(facts(records), [("ipc", "live"), ("process", "renderer:ui/p.html")])
@@ -1230,7 +1230,7 @@ class PageTest(Project):
         run = f"<script>{self.RUN}; fetch('/api/x')</script>"
         for page in (run + "<!-- <script>", run + "<div a='", run + "<div", run + "<title>", run + "<template>",
                      f"<script>{self.RUN}; fetch('/api/x')", run + "<script src=\"a.js", run + "<!x",
-                     f"<svg><script>{self.RUN}; fetch('/api/x')</script></svg>", run + "<svg>",
+                     f"<svg><script>{self.RUN}; fetch('/api/x')</script></svg><title>a</title>", run + "<svg>",
                      f"<script>{self.RUN}; fetch('/api/x'); /* <!-- <script> </script> --> */</script>"):
             with self.subTest(page=page):
                 _, records = self.page(page)
@@ -1357,7 +1357,7 @@ class CodeTest(Project):
             self.assertEqual(one(records, "desktop.ipc")["coverage"], "complete", text)
 
     def test_the_comments_html_has_in_a_script(self):
-        for text in ("--> ipcMain.on('dead')\n{}", "a\n  --> ipcMain.on('dead')\n{}",
+        for text in ("--> ipcMain.on('dead')\n{}", "a; <!-- ipcMain.on('dead')\n{}", "a\n  --> ipcMain.on('dead')\n{}",
                      "a /* b\n */ --> ipcMain.on('dead')\n{}", "/* b */ --> it's\n{}", "while (n --> 0) {}",
                      "a; --> 0; {}", "x = '\\\n' --> 0; {}"):
             text = text.replace("{}", "ipcMain.on('live')")
