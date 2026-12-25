@@ -599,6 +599,23 @@ def run_git(root, *args, timeout):
     return subprocess.run([git, *GIT_OPTIONS, *args], cwd=root, env=git_env(), capture_output=True, timeout=timeout)
 
 
+def git_is_ignored(root):
+    """True when a git would be found, but only one that run_git does not trust, so the tool works as without git."""
+    if not os.path.isdir(root):
+        return False
+    try:
+        run_git(root, "rev-parse", "--show-prefix", timeout=10)
+        return False
+    except FileNotFoundError:
+        pass
+    except (OSError, subprocess.SubprocessError):
+        return False
+    windows = os.name == "nt"  # which looks in the current folder too
+    found = [os.path.join(entry or ".", "git.exe" if windows else "git")
+             for entry in os.environ.get("PATH", "").split(os.pathsep) + ["."] * windows]
+    return any(os.path.isfile(path) and os.access(path, os.X_OK) for path in found)
+
+
 def _git(root, *args):
     try:
         out = run_git(root, *args, timeout=10)

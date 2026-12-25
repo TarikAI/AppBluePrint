@@ -183,6 +183,11 @@ def unlisted(home, listed):
     return sorted(out)
 
 
+def some(names):
+    """The first five names for a message, in plain characters: a file can be called anything."""
+    return ", ".join(map(ascii, names[:5])) + (f", and {len(names) - 5} more" if len(names) > 5 else "")
+
+
 def own_leftover(name, listed):
     """A name (of unlisted) that an interrupted refresh leaves behind. Python cannot import from any of them, so a copy
     that holds one still runs; the next refresh removes it."""
@@ -395,10 +400,9 @@ def copy_tool(root, _stop_after=None):
                     "may be in this folder, where Python looks for modules. Remove it, "
                     "then run: python <skill>/scripts/blueprint.py init --refresh-tool")
         if not mine and name not in before:
-            removed.append(ascii(name))
+            removed.append(name)
     if removed:
-        print(f"Removed from .blueprint/bin, not part of the tool: {', '.join(removed[:5])}"
-              + (f", and {len(removed) - 5} more" if len(removed) > 5 else ""))
+        print(f"Removed from .blueprint/bin, not part of the tool: {some(removed)}")
     # step 4m: MANIFEST, the list of every file copied, through a temp file (see check_package for how it is read)
     write_manifest(dest, written)
     if _stop_after == "manifest":

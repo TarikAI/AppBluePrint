@@ -8,7 +8,8 @@ import platform
 import sys
 
 from bp.version import MIN_SCHEMA2_TOOL, TOOL_VERSION
-from bp.core import TOOL_HOME, append_log, bp_dir, die, find_root, read_json, read_jsonl
+from bp.core import TOOL_HOME, append_log, bp_dir, die, find_root, git_is_ignored, read_json, read_jsonl
+from bp.install import read_manifest, some, unlisted
 from bp.learn import (FEEDBACK_KINDS, ISSUES_URL, NO_CAPTURE_ENV, _copy_version, _version_tuple, capture_on, copy_layout,
                       installed_skill_versions, project_ident, redact, store_append, store_dir)
 from bp.migrate import plan_version
@@ -27,7 +28,8 @@ def register(name, p):
         p.add_argument("incident", nargs="?", help="incident id (default: the latest)")
         p.set_defaults(fn=cmd_report)
     elif name == "doctor":
-        p.add_argument("--strict", action="store_true", help="exit 1 if this project's tool copy is out of date")
+        p.add_argument("--strict", action="store_true", help="exit 1 if this project's tool copy is out of date or holds files that "
+                                                              "are not the tool's")
         p.set_defaults(fn=cmd_doctor)
 
 
@@ -97,12 +99,25 @@ def cmd_doctor(args):
         if copied == "missing" or layout == "single-file" or _version_tuple(copied) < _version_tuple(newest):
             stale = True
             print(f"  Out of date: run  python <skill>/scripts/blueprint.py init --refresh-tool  (newest is {newest})")
+        manifest = read_manifest(vfile.parent)  # a 1.x copy has none
+        try:
+            foreign = unlisted(vfile.parent, manifest[1]) if manifest else []
+        except OSError as e:
+            foreign = [f"a folder that cannot be read ({type(e).__name__})"]
+        if foreign:
+            stale = True
+            print(f"  Warning [foreign-tool-files]: .blueprint/bin holds what its MANIFEST does not list: {some(foreign)}. "
+                  "Python looks for modules there, so it could run them; a finished copy of this version refuses to run. "
+                  "To remove them: python <skill>/scripts/blueprint.py init --refresh-tool")
         if plan_version(raw) == 2 and copied != "missing" and _version_tuple(copied) < _version_tuple(MIN_SCHEMA2_TOOL):
             stale = True
             print(f"  This project's tool copy is older than {MIN_SCHEMA2_TOOL} and cannot read schema version 2: "
                   "run  python <skill>/scripts/blueprint.py init --refresh-tool")
     else:
         print(f"  no blueprint in {root}")
+    if git_is_ignored(root):
+        print("  Warning [git-ignored]: the only git found is in this project or in the current folder. It is not used: "
+              "the tool works as without git. Install git elsewhere and put its folder on the PATH as a full path.")
     d = store_dir()
     counts = {n: len(read_jsonl(d / n)) for n in ("incidents.jsonl", "feedback.jsonl", "friction.jsonl")}
     print(f"  learning store: {d} · capture {'on' if capture_on() else 'off'} · " + ", ".join(f"{k.split('.')[0]} {v}" for k, v in counts.items()))

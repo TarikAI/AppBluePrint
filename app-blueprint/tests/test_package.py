@@ -1272,6 +1272,23 @@ class DoctorTest(CopyTestBase):
         r = S.run_script(S.LAUNCHER, ["doctor", "--strict", "--root", self.root], self.elsewhere, env=self.env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"this project's tool copy: {bp.TOOL_VERSION} (package)", r.stdout)
+        self.assertNotIn("Warning", r.stdout)
+
+    def test_files_that_are_not_the_tools(self):
+        self.init_package_copy()
+        doctor = [S.LAUNCHER, ["doctor", "--strict", "--root", self.root], self.elsewhere]
+        (self.bin / "bp" / "views" / "__pycache__").mkdir()
+        (self.bin / "\u202ejson.py").write_text("", encoding="utf-8")
+        r = S.run_script(*doctor, env=self.env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("  Warning [foreign-tool-files]: .blueprint/bin holds what its MANIFEST does not list: "
+                      "'bp/views/__pycache__', '\\u202ejson.py'.", r.stdout)
+        self.assertIn("init --refresh-tool", r.stdout)
+        self.age_package_copy()  # an older copy has no check of its own: the warning is all there is
+        self.assertIn("[foreign-tool-files]", S.run_script(*doctor, env=self.env).stdout)
+        self.refresh()
+        r = S.run_script(*doctor, env=self.env)
+        self.assertEqual((r.returncode, "Warning" in r.stdout), (0, False), r.stdout)
 
 
 if __name__ == "__main__":
@@ -1786,6 +1803,28 @@ class PlantedProgramTest(PlantedProgramBase):
         except FileNotFoundError:
             pass
         self.assertFalse(self.ran(self.root))
+
+    def test_doctor_says_that_a_git_is_ignored(self):
+        def doctor(cwd, *path):
+            env = S.tool_env(HOME=str(self.base), USERPROFILE=str(self.base), PATH=os.pathsep.join(map(str, path)))
+            r = S.run_script(S.LAUNCHER, ["doctor", "--strict", "--root", self.root], cwd, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return "  Warning [git-ignored]: the only git found is in this project or in the current folder" in r.stdout
+
+        tools, empty, name = self.base / "tools", self.base / "empty", "git" + self.EXE
+        empty.mkdir()
+        self.assertFalse(doctor(self.here, empty), "no git at all is not a warning")
+        self.plant(self.root / "bin", name)
+        self.assertFalse(doctor(self.here, empty), "nothing would find that one")
+        self.assertTrue(doctor(self.here, self.root / "bin", empty))
+        self.assertTrue(doctor(self.root, "bin"), "a relative entry")
+        self.plant(self.here, name)
+        self.assertEqual(doctor(self.here, empty), os.name == "nt", "Windows would find the one in the current folder")
+        self.assertTrue(doctor(self.here, ".", empty))
+        for folder in (self.root / "bin", self.here):
+            self.assertFalse(self.ran(folder), "it is named, never run")
+        self.plant(tools, name)
+        self.assertFalse(doctor(self.here, self.root / "bin", tools), "another git is used")
 
     @unittest.skipIf(os.name == "nt", "POSIX looks on PATH only")
     def test_control_a_relative_path_entry_on_posix(self):
