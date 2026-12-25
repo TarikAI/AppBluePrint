@@ -1254,6 +1254,65 @@ class CodeTest(Project):
         self.assertEqual([(k, one(records, "desktop.ipc", k)["coverage"]) for k in "xy"],
                          [("x", "complete"), ("y", "partial")])
 
+    def test_every_word_before_a_pattern(self):
+        fake = "/\"/; n = \"; ipcMain.on('fake', f)\"; m = '; ipcMain.on(`fake2`, f)'"
+        for before, sure in (("for await (const l of rl) ", False), ("for /* a */ await\n(const l of rl) ", False),
+                             ("export default ", True), ("yield ", False), ("return ", True), ("x = typeof ", False),
+                             ("case ", False), ("x = () => ", True), ("do ", False), ("else ", False), ("throw ", False),
+                             ("break\n", True), ("continue\n", True), ("debugger\n", True), ("class A extends ", False),
+                             ("await ", False), ("x = a in ", False), ("for (;;) ", False), ("with (a) ", False),
+                             ("", True), ("a, ", True), ("x = !", True), ("x = [", True)):
+            with self.subTest(before=before):
+                cov, records = self.js(before + fake + ";\nipcMain.on('live')")
+                self.assertEqual(facts(records), [("ipc", "live")])
+                self.assertEqual(one(records, "desktop.ipc")["coverage"], "complete" if sure else "partial")
+                self.assertEqual(cov["notes"], [] if sure else [desktop.LEFT["unsure"].format(2)])
+        for before in ("export default ", "for await (a of b) "):  # a comment begins inside the pattern
+            _, records = self.js(before + "/[/*]/;\nipcMain.on('real', f); /* z */")
+            self.assertEqual(facts(records), [("ipc", "real")])
+        for text in ("await (a) / 2; b = '/'; ", "x.default / 2; b = '/'; ", "for_await(a) / 2; b = '/'; ",
+                     "x.for.await(a) / 2; b = '/'; ", "x = await (a) / 2; b = '/'; "):
+            _, records = self.js(text + "ipcMain.on('live')")
+            self.assertEqual(one(records, "desktop.ipc")["coverage"], "complete", text)
+
+    def test_the_comments_html_has_in_a_script(self):
+        for text in ("--> ipcMain.on('dead')\n{}", "a\n  --> ipcMain.on('dead')\n{}",
+                     "a /* b\n */ --> ipcMain.on('dead')\n{}", "/* b */ --> it's\n{}", "while (n --> 0) {}",
+                     "a; --> 0; {}", "x = '\\\n' --> 0; {}"):
+            text = text.replace("{}", "ipcMain.on('live')")
+            _, records = self.js(text)
+            self.assertEqual((facts(records), one(records, "desktop.ipc")["coverage"]), ([("ipc", "live")], "complete"),
+                             text)
+        files = {"package.json": package(), "m.mjs": "a<!--b; ipcMain.on('x')\n--> 0; ipcMain.on('y')"}
+        self.assertEqual(facts(self.app(files)[1]), [("ipc", "x"), ("ipc", "y")])  # a module has none
+        _, records = self.js("a" + " " * 300 + "\n" + " " * 300 + "--> ipcMain.on('x')")  # too far to look back
+        self.assertEqual(one(records, "desktop.ipc")["coverage"], "partial")
+
+    def test_the_edges_of_what_is_no_code(self):
+        for text in ("a = `${ipcMain.on('live')}`", "a = `${'`'}`; ipcMain.on('live')", "/**/ipcMain.on('live')",
+                     "/**/ a = 1; /* */ ipcMain.on('live')", "a = b /'x'.y; ipcMain.on('live')",
+                     "a = b /(ipcMain.on('live'))", "/'/.test(a); ipcMain.on('live')", "/[']/.test(a); ipcMain.on('live')",
+                     "x = /\\d'/; ipcMain.on('live')", "x = /\\/'/; ipcMain.on('live')",
+                     "x = /[\\]']/; ipcMain.on('live')", "a = `\\``; ipcMain.on('live')",
+                     "a = `$${'`'}`; ipcMain.on('live')"):
+            with self.subTest(text=text):
+                cov, records = self.js(text)
+                self.assertEqual((facts(records), cov["notes"]), ([("ipc", "live")], []))
+                self.assertEqual(one(records, "desktop.ipc")["coverage"], "complete")
+
+    def test_what_is_unsure_once_the_work_is_used_up(self):
+        """Many '/' in one line that no other one ends are looked at in vain until the allowance is gone; what stands
+        behind that place is unsure, what stands before it is not."""
+        text = "ipcMain.on('before');" + "x = a ? /[ : 1;" * 3000 + "ipcMain.on('live')"
+        _, records = self.js(text)
+        self.assertEqual({r["key"]: r["coverage"] for r in records if r["kind"] == "desktop.ipc"},
+                         {"before": "complete", "live": "partial"})
+        code = desktop._Code("x = /[ab\n" * 3, [(0, 27)], lambda: None)
+        self.assertEqual((code.doubts, code.work), ([None], 4 * 27 + 4096 - 3 * 4))
+        code.work = 2
+        self.assertIsNone(code.pattern(4, 27))
+        self.assertEqual((code.doubts, code.work), ([4], 0))
+
     def test_a_comment_of_a_page_holds_no_script(self):
         page = ('<!-- <script src="dead.js"></script> --><!--[if IE]><script src="ie.js"></script><![endif]-->'
                 '<!-- <script>ipcMain.on("dead")</script> --><!--><script src="a.js"></script><!---><script src="b.js">'

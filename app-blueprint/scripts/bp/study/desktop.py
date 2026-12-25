@@ -102,7 +102,7 @@ _FEED = re.compile(r"autoUpdater\s{0,32}\??\.\s{0,32}setFeedURL\s{0,8}\(")
 _PREFERENCES = re.compile(r'''webPreferences["']?\s{0,16}:\s{0,16}\{''')
 _LITERAL = re.compile(_LIT)
 _INTERPOLATION = re.compile(r"\$\{([^{}]{0,200})\}")
-_TOKEN = re.compile(r'''["'`/(){}]|<!--''')         # what tells code from comments, strings, templates and patterns
+_TOKEN = re.compile(r'''["'`/(){}]|<!--|-->''')     # what tells code from comments, strings, templates and patterns
 _EOL = re.compile(r"[\n\r\u2028\u2029]")
 _TEMPLATE = re.compile(r"[`\\$]")
 _PATTERN = re.compile(r"[\\\n\r\u2028\u2029/\[\]]")  # what matters inside a regular expression
@@ -133,8 +133,9 @@ _NEEDLES = ("ipcMain", "ipcRenderer", "webContents", "contextBridge", "webPrefer
             "registerSchemesAsPrivileged", "electron-updater", "autoUpdater") + tuple(_UNSAFE)
 _BEFORE_PATTERN = frozenset("(,=:[!&|?{;+-*%~^<>")    # behind one of them no division can stand
 _CONTROL = ("if", "while", "for", "with")                # a ')' of theirs ends no value
+_STATEMENTS = ("return", "default", "break", "continue", "debugger")  # no division stands behind one of them ...
 _OPERATORS = ("typeof", "case", "in", "of", "delete", "void", "instanceof", "new", "throw", "else", "do", "yield",
-              "await")
+              "await", "extends")                        # ... nor behind one of these; some can be names, too
 _SIGNS = frozenset("@%=?#;:,&")    # a name without any of them holds no credential jsscan.mask knows
 _SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
 _SCRIPT_TYPES = ("", "module", "text/javascript", "application/javascript", "text/ecmascript",
@@ -596,10 +597,10 @@ class _File:
                 self.em.budget.check_time()
             yield g, m
 
-    def read_code(self, text, parts):
+    def read_code(self, text, parts, modules=()):
         """The _Code of text, read once."""
         if self.code is None:
-            self.code = _Code(text, parts, self.em.budget.check_time)
+            self.code = _Code(text, parts, self.em.budget.check_time, modules)
         return self.code
 
     def dead(self, offset):
@@ -1027,10 +1028,11 @@ class _Code:
     parts: the (start, end) of each script in text; each is read by itself. A '/' divides or begins a regular
     expression. What stands before it tells which, but not for certain behind the ')' of an if, a while or a for, a '}',
     '++', '--' or an operator word; then, when the line has a '/' that could end the expression, everything behind that
-    place is unsure. So is what follows a string without an end."""
+    place is unsure. So is what follows a string without an end. modules: the numbers of the parts that are modules,
+    where '<!--' and '-->' begin no comment."""
 
-    def __init__(self, text, parts, tick):
-        self.text, self.tick, self.mask = text, tick, bytearray(len(text))
+    def __init__(self, text, parts, tick, modules=()):
+        self.text, self.tick, self.mask, self.modules = text, tick, bytearray(len(text)), modules
         self.starts, self.ends = [s for s, _ in parts], [e for _, e in parts]
         self.doubts = [None] * len(parts)
         self.steps = 0
@@ -1090,10 +1092,10 @@ class _Code:
                 i = self.template(i, i + 1, stop, stack)
             elif c == "/":
                 i = self.slash(i, stop, closed)
-            elif c == "<!--":
-                i = self.line(i, stop)
+            elif c == "<!--" or c == "-->":
+                i = self.line(i, stop) if k not in self.modules and (c == "<!--" or self.first(i)) else m.end()
             elif c == "(":
-                control = text[i - 1:i] not in _BEFORE_PATTERN and self.word(i) in _CONTROL  # no word ends in a sign
+                control = text[i - 1:i] not in _BEFORE_PATTERN and self.controls(i)  # no word ends in a sign
                 stack.append("if" if control else "(")
                 i += 1
             elif c == ")":
@@ -1112,6 +1114,25 @@ class _Code:
     def doubt(self, i):
         if self.doubts[self.k] is None:
             self.doubts[self.k] = i
+
+    def controls(self, i):
+        """True when the '(' at i belongs to an if, a while, a for, a for await or a with."""
+        word = self.word(i)
+        return word in _CONTROL or (word == "await" and self.word(self.back(i) + 1 - len(word)) == "for")
+
+    def first(self, i):
+        """True when only white space and comments stand before i in its line (or none is seen in 256 characters: then
+        it is unsure)."""
+        start = max(self.starts[self.k], i - 256)
+        for k in range(i - 1, start - 1, -1):
+            if self.text[k] in "\n\r\u2028\u2029" and self.mask[k] in (0, _COMMENT):
+                return True
+            if self.mask[k] != _COMMENT and not self.text[k].isspace():
+                return False
+        if start > self.starts[self.k]:
+            self.doubt(i)
+            return False
+        return True
 
     def line(self, i, stop):
         """A comment to the end of its line."""
@@ -1185,7 +1206,7 @@ class _Code:
         if c in _BEFORE_PATTERN:
             return True, True
         word = self.word(i)
-        return word == "return" or word in _OPERATORS, word not in _OPERATORS
+        return word in _STATEMENTS or word in _OPERATORS, word not in _OPERATORS
 
     def word(self, i):
         """The word before i, when it is short and not the name of a member (x.return)."""
@@ -1204,7 +1225,10 @@ class _Code:
         while True:
             self.check()
             m = _PATTERN.search(text, k, last)
-            if m is None or m.group() in "\n\r\u2028\u2029":
+            if m is None:
+                break
+            if m.group() in "\n\r\u2028\u2029":
+                k = m.start()
                 break
             k, c = m.end(), m.group()
             if c == "\\":
@@ -1376,17 +1400,18 @@ def _literal(m, first=1):
 
 def _script(f, preloads):
     f.secrets()
-    _facts(f, f.text, [(0, len(f.text))], preloads)
+    _facts(f, f.text, [(0, len(f.text))], preloads, (0,) if f.path.lower().endswith(".mjs") else ())
     f.flush()
     f.leave("route", jsscan.analyze(f.text, f.stored, f.digest, f.em, replaced=f.replaced))
 
 
-def _facts(f, text, parts, preloads):
+def _facts(f, text, parts, preloads, modules=()):
     """The desktop facts of JavaScript text: a file's whole text, or the same length with everything that is not a
-    script (parts: where each script stands) blank. Adds to preloads the preload scripts the text names."""
+    script (parts: where each script stands; modules: which of them are modules) blank. Adds to preloads the preload
+    scripts the text names."""
     if not any(word in text for word in _NEEDLES):
         return
-    code = f.read_code(text, parts)
+    code = f.read_code(text, parts, modules)
 
     def whole(end, closing):
         """True when what ends at end is the whole argument or value: only ',' or the closing bracket follows."""
