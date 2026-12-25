@@ -1111,6 +1111,28 @@ class CopiedTextTest(Base):
             want = [[s for s in range(len(d) - 39) if any(d[s:s + 40] in c for c in corpus)] for d in docs]
             self.assertEqual(synth._windows(docs, corpus, safety.Budget()), want)
 
+    def test_windows_of_texts_made_of_pieces(self):
+        """The same against texts put together from pieces of the corpus, often with a block that stands elsewhere
+        first. Rare shapes matter here: with fewer cases, or another seed, some faults of the search go unseen."""
+        import random
+        r = random.Random(5)
+        for _ in range(3500):
+            letters = r.choice(["ab", "abcdefgh", "abcdefgh"])
+            corpus = ["".join(r.choice(letters) for _ in range(r.randrange(0, 160))) for _ in range(r.randrange(1, 4))]
+            if r.random() < .5 and len(corpus[0]) > 70:
+                a = r.randrange(20, 45)
+                corpus.insert(0, "z" * 25 + corpus[0][a:a + 20] + "z" * 25)
+            docs = []
+            for _ in range(2):
+                text = ""
+                for _ in range(r.randrange(0, 5)):
+                    s = r.choice(corpus)
+                    a = r.randrange(0, len(s) + 1)
+                    text += "q" * r.choice([0, 1, 5, 19]) + s[a:a + r.randrange(0, 90)]
+                docs.append(text)
+            want = [[s for s in range(len(t) - 39) if any(t[s:s + 40] in c for c in corpus)] for t in docs]
+            self.assertEqual(synth._windows(docs, corpus, safety.Budget()), want)
+
     def test_a_copy_at_the_second_place_of_a_block(self):
         """The first place of the block in the corpus shares nothing else with the text; the copy reaches from the
         second place mostly to one side."""
