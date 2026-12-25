@@ -138,7 +138,7 @@ class Target:
                 raise safety.Skip(safety.MISSING)
             self.budget.check_time()
             return self.path
-        if not evidence._safe_rel(rel) or rel == ".":
+        if not evidence.safe_rel(rel) or rel == ".":
             raise safety.Skip("unsafe-path")
         full = self.path / rel
         real = os.path.normcase(os.path.realpath(full))
@@ -182,10 +182,14 @@ class Target:
             self._zip = None
 
 
+def _whole_note(text):
+    return safety.one_line(redact(safety.scrub(safety.clean_text(str(text)))[0]))
+
+
 def _note_text(text):
     """A study note as stored: secrets scrubbed, paths, URLs, e-mails and tokens redacted (6.2: learn.redact applies to
     notes), one line, at most 300 characters."""
-    return safety.one_line(redact(safety.scrub(safety.clean_text(str(text)))[0]))[:NOTE_LEN]
+    return _whole_note(text)[:NOTE_LEN]
 
 
 def _bare_name(v):
@@ -200,15 +204,12 @@ class _TooLarge(Exception):
     """A lane's file is over its cap (Emitter.file)."""
 
 
-class _NamesMachine(Exception):
-    """A lane's file holds a text that names a folder of this machine (Emitter.file)."""
-
-
 class Emitter:
     """What a lane writes through (6.3). emit() builds a record with evidence.make_record and returns its id (the
-    first of two records with one id wins); skip() counts a unit not read, by reason; note() adds a study note;
-    missing() names an expected part that is absent. Records are kept in memory until the study is written; the caps
-    of 6.2 keep the records with the lowest ids per kind and per study, so the kept set never depends on scan order."""
+    first of two records with one id wins, but for an excerpt it lacks); skip() counts a unit not read, by reason;
+    note() adds a study note; missing() names an expected part that is absent. Records are kept in memory until the
+    study is written; the caps of 6.2 keep the records with the lowest ids per kind and per study, so the kept set
+    never depends on scan order."""
 
     def __init__(self, study_id, artifact, budget, by):
         self.study = study_id
@@ -231,6 +232,8 @@ class Emitter:
         self._named = set()
         self._forms = None     # (target, the known folders' forms)
         self._refused = set()  # ids of records that named a folder of this machine
+        self._bare = set()     # ids of records stored without their excerpt, which did
+        self._unsaid = set()   # notes and missing parts that did
         self.coverage = evidence.empty_coverage()
 
     def text(self, path, text):
@@ -241,16 +244,27 @@ class Emitter:
             self._texts.pop(next(iter(self._texts)))
         self._texts[path] = safety.Prepared(text)
 
-    def _on_machine(self, text):
+    def prepared(self, path):
+        """The prepared text (safety.Prepared) registered for path by text(), or None: the last few are kept."""
+        return self._texts.get(path)
+
+    def _on_machine(self, text, cut=False):
         """True when a text to be stored names a folder of this machine: the project root, the studied folder, the home
-        or the temp folder (evidence.machine_path, its folders resolved once for a study)."""
+        or the temp folder (evidence.machine_path, its folders resolved once for a study). cut: the engine cut it."""
         if self._forms is None or self._forms[0] is not self.target:
             t = self.target
             self._forms = (t, evidence.known_folders(t.root if t else None, t.folders if t else ()))
-        return evidence.names_folder(text, self._forms[1])
+        return evidence.names_folder(text, self._forms[1], cut)
 
     def _names_machine(self, rec):
-        stack = [rec["key"], rec["claim"], rec["source"]["excerpt"], rec["limitations"], rec["data"]]
+        """True when anything of a record but its excerpt names a folder of this machine."""
+        lims = rec["limitations"]
+        ends = [rec["key"]] if evidence.KEY_CUT in lims else []  # the texts that were cut
+        ends += [rec["claim"]] if evidence.CLAIM_CUT in lims else []
+        ends += [v for v in rec["data"].values() if isinstance(v, str)] if evidence.DATA_TRIMMED in lims else []
+        if any(self._on_machine(v, True) for v in ends):
+            return True
+        stack = [rec["key"], rec["claim"], rec["by"], lims, rec["data"]]
         while stack:
             v = stack.pop()
             if isinstance(v, str):
@@ -263,7 +277,7 @@ class Emitter:
                 stack.extend(v)
         return False
 
-    def _shown_path(self, path):
+    def shown_path(self, path):
         """The path as stored: a path holding a credential-like string is stored with the match replaced, and a
         second path that scrubs to the same text gets ~2 after its first placeholder (~3, ...), in the order the lane
         emits them (sorted, 6.3): two files never collapse into one, and nothing of the secret is stored."""
@@ -282,24 +296,29 @@ class Emitter:
                 self.note("a path held a credential-like string; it is stored with the match replaced")
         return shown
 
+    _shown_path = shown_path  # as in safety: until the lanes have moved
+
     def emit(self, kind, key, claim, *, path, digest, basis="observed", line=None, offset=None, excerpt=None,
              data=None, limitations=(), coverage="complete", links=(), by=None, col=None, artifact=None):
         """Store one record and return its id, or None when the record rules refuse a value or when its key, claim,
-        excerpt, limitations or data, as they would be stored, name a folder of this machine (counted; one study note
-        at the end). This is the last guard: a lane leaves such a fact out itself, or changes it. artifact (importers
+        limitations, data or by, as they would be stored, name a folder of this machine (counted; one study note at
+        the end; another record with the same id is judged by itself). When only its excerpt names one, the record is
+        stored without the excerpt (counted in a note of its own): the line and the digest still say where. The first of
+        two records with one id stays, but takes the other's clean excerpt when it has none. This is the last guard: a lane leaves such a fact out itself, or changes it. artifact (importers
         only, 6.3 G3) is stored as source.artifact in place of the target's name: a bare name (_bare_name); anything else is
         refused like any bad value, never cut."""
-        ready = False
-        prepared = self._texts.get(path) if excerpt is None else None
+        ready = cut = False
+        prepared = self.prepared(path) if excerpt is None else None
         if prepared is not None and (line is not None or col is not None):
             try:
-                excerpt, ready = (prepared.at(col) if col is not None else prepared.line(line)) or None, True
+                excerpt, cut = prepared.excerpt_at(col) if col is not None else prepared.excerpt_of(line)
+                excerpt, ready = excerpt or None, True
             except (TypeError, ValueError):
                 excerpt = None
         name = self.artifact
         if artifact is not None:
             name = artifact if _bare_name(artifact) else None  # None is refused below
-        src = {"artifact": name, "path": self._shown_path(path), "line": line, "offset": offset,
+        src = {"artifact": name, "path": self.shown_path(path), "line": line, "offset": offset,
                "digest": digest, "excerpt": excerpt}
         try:
             rec = evidence.make_record(self.study, kind, key, claim, basis, src, data, limitations, coverage, links,
@@ -311,16 +330,28 @@ class Emitter:
             self.skip(".", "malformed", f"a {kind} record was not stored: a value the record rules refuse" if valid
                       else "a record with an invalid kind was not stored")
             return None
-        rid = rec["id"]
-        if rid in self.records:
-            return rid
-        if rid in self._refused or self._names_machine(rec):
+        rid, stored = rec["id"], rec["source"]["excerpt"]
+        if stored and not ready:  # the lane's text, one character less when a space at its end was dropped
+            cut = len(stored) >= safety.LIMITS["excerpt"] - 1
+        if self._names_machine(rec):
             self._refused.add(rid)
             return None
+        old = self.records.get(rid)
+        if old is not None:  # the first one stays; only an excerpt it lacks is taken, so their order does not count
+            if stored and old["source"]["excerpt"] is None:
+                if self._on_machine(stored, cut):
+                    self._bare.add(rid)
+                else:
+                    old["source"]["excerpt"] = stored
+                    self._bare.discard(rid)
+            return rid
         cap = self.budget.limits["evidencePerKind"]
         if kind in self._limit and rid > self._limit[kind]:
             return rid  # past the per-kind cap and above every kept id: it can never be kept
         self.budget.evidence(kind)
+        if stored and self._on_machine(stored, cut):  # a neighbour on the line of a bundle: the fact itself is good
+            rec["source"]["excerpt"] = None
+            self._bare.add(rid)
         self.records[rid] = rec
         ids = self._kinds.setdefault(kind, [])
         ids.append(rid)
@@ -331,7 +362,8 @@ class Emitter:
     def file(self, name, data):
         """Hand the engine a JSON object to store beside the study's records (6.3 G1): written by commit in the same
         locked step. True when it will be stored; False, with a study note, when it is over 32 MiB or
-        when any string in it, as it would be stored, names a folder of this machine. Every string in it,
+        when any string in it, as it would be stored, names a folder of this machine; a path that Target.files gave is
+        relative to the target and is not checked, as source.path is not. Every string in it,
         keys included, is scrubbed like any stored string, and a path is named as emit names it. A name off the list,
         the wrong lane, a second call with one name, or a value that is not a JSON object is a bug of the lane."""
         if not isinstance(name, str) or LANE_FILES.get(name) is None or LANE_FILES[name] != self.lane:
@@ -344,6 +376,7 @@ class Emitter:
         cap = self.budget.limits["laneFileBytes"]
         room, seen = [cap - 1], {}  # what is left of the cap; the file ends with a line feed
         listed = self.target.listed if self.target is not None else ()
+        bad, first = [0], []  # strings that name a folder of this machine; the file whose entry held the first one
 
         def spend(n):  # at least this many bytes of the file
             room[0] -= n
@@ -353,36 +386,39 @@ class Emitter:
         def spend_brackets(count, depth, more):  # brackets, line feeds, indentation and commas, as dump_json writes them
             spend(2 + (count * (2 * depth + 2 + more) + 2 * (depth - 1) if count else 0))
 
-        def text(s):
+        def text(s, entry):
             spend(len(s) + 2)
-            out = seen.get(s)
-            if out is None:
+            if s not in seen:
                 path = s in self._alias or s in listed
-                out = seen[s] = safety.clean_text(self._shown_path(s)) if path else safety.final(safety.clean_text(s))
-                if self._on_machine(out):
-                    raise _NamesMachine
+                out = safety.clean_text(self.shown_path(s)) if path else safety.final(safety.clean_text(s))
+                seen[s] = out, s not in listed and self._on_machine(out)
+            out, names = seen[s]
+            if names:
+                bad[0] += 1
+                if entry is not None and not first:
+                    first.append(text(entry, None))
             return out
 
-        def clean(v, depth):
+        def clean(v, depth, entry=None):
             if depth > LANE_FILE_DEPTH:
                 raise RuntimeError(f"{name} is nested deeper than {LANE_FILE_DEPTH} levels")
             if isinstance(v, str):
-                return text(v)
+                return text(v, entry)
             if isinstance(v, dict):
                 spend_brackets(len(v), depth, 2)  # and ": " after each key
                 out, used = {}, {}
                 for k, x in v.items():
                     if not isinstance(k, str):
                         raise RuntimeError(f"{name} holds a key that is not text")
-                    key = first = text(k)
+                    key = plain = text(k, entry)
                     while key in out:  # two keys that scrub to one text: both are kept
-                        n = used[first] = used.get(first, 1) + 1
-                        key = f"{first}~{n}"
-                    out[key] = clean(x, depth + 1)
+                        n = used[plain] = used.get(plain, 1) + 1
+                        key = f"{plain}~{n}"
+                    out[key] = clean(x, depth + 1, k if k in listed else entry)
                 return out
             if isinstance(v, (list, tuple)):
                 spend_brackets(len(v), depth, 0)
-                return [clean(x, depth + 1) for x in v]
+                return [clean(x, depth + 1, entry) for x in v]
             spend(1)
             if v is None or isinstance(v, (bool, int)):
                 return v
@@ -401,8 +437,10 @@ class Emitter:
         except _TooLarge:
             self.note(f"{name} is larger than {cap // safety.MIB} MiB and was not stored", force=True)
             return False
-        except _NamesMachine:
-            self.note(f"{name} named a folder of this machine and was not stored", force=True)
+        if bad[0]:
+            where = f", the first in the entry of {first[0]}" if first else ""
+            self._add_note(_note_text(f"{name} named a folder of this machine in {bad[0]} "
+                                      f"string{'s' if bad[0] != 1 else ''}{where}, and was not stored"), True)
             return False
         self.lane_files[name] = body
         return True
@@ -427,7 +465,18 @@ class Emitter:
             self.note(note)
 
     def note(self, text, force=False):
-        text = _note_text(text)
+        """Add a study note; one that names a folder of this machine is counted instead."""
+        self._add_note(self._sayable(text), force)
+
+    def _sayable(self, text):
+        """The text of a note or missing part as stored, or "" (and counted) when it names a folder of this machine."""
+        whole = _whole_note(text)
+        if self._on_machine(whole[:NOTE_LEN], len(whole) > NOTE_LEN):
+            self._unsaid.add(whole)
+            return ""
+        return whole[:NOTE_LEN]
+
+    def _add_note(self, text, force):
         if not text or text in self._notes:
             return
         if len(self._notes) >= NOTES_MAX and not force:
@@ -437,7 +486,7 @@ class Emitter:
         self.coverage["notes"].append(text)
 
     def missing(self, part):
-        part = _note_text(part)
+        part = self._sayable(part)
         if part and part not in self.coverage["missing"]:
             self.coverage["missing"].append(part)
 
@@ -472,6 +521,14 @@ class Emitter:
             n = len(self._refused)
             self.note(f"{n} record{'s' if n != 1 else ''} that named a folder of this machine "
                       f"{'were' if n != 1 else 'was'} not stored", force=True)
+        n = len(self._bare.intersection(kept))
+        if n:
+            self.note(f"{n} excerpt{'s' if n != 1 else ''} named a folder of this machine and "
+                      f"{'were' if n != 1 else 'was'} left out", force=True)
+        if self._unsaid:
+            n = len(self._unsaid)
+            self.note(f"{n} study note{'s' if n != 1 else ''} or missing part{'s' if n != 1 else ''} that named a folder "
+                      f"of this machine {'were' if n != 1 else 'was'} not stored", force=True)
         if self._dropped:
             cov["notes"].append(f"{len(self._dropped)} more notes not kept")
         return [self.records[r] for r in kept], cov
@@ -628,8 +685,10 @@ def _set_aside(folder):
 
 
 def _drop(path):
-    """Delete a folder set aside, read-only files too; a link in it is removed itself, never followed. What cannot be
-    deleted stays under its .tmp name, which nothing reads, until the next study."""
+    """Delete a folder set aside, read-only files too; a link in it is removed itself, never followed. A file's mode is
+    changed only when its removal was refused and it has no other name (a hard link shares its mode with a file that
+    may lie outside the study). What cannot be deleted stays under its .tmp name, which nothing reads, until the next
+    study."""
     todo, folders = [path], []
     while todo:
         p = todo.pop()
@@ -640,8 +699,13 @@ def _drop(path):
                 folders.append(p)
                 todo.extend(e.path for e in os.scandir(p))
             else:
-                os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
-                os.unlink(p)
+                try:
+                    os.unlink(p)
+                except PermissionError:
+                    if os.lstat(p).st_nlink > 1:
+                        raise
+                    os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
+                    os.unlink(p)
         except OSError:
             continue
     for p in reversed(folders):
@@ -684,17 +748,22 @@ def commit(root, study, records, replace=False, files=None):
                 new[old["id"]] = dict(old, superseded=True)
         out = evidence.sort_records(list(new.values()))
         study = dict(study, counts=evidence.counts_of(out))
-        evidence._ensure_dir(root, sid)  # a study folder that is a link is refused before anything in it is removed
+        evidence.ensure_dir(root, sid)  # a study folder that is a link is refused before anything in it is removed
         aside = _set_aside(folder)
         try:
             for path in places.values():
                 _remove_held(path)
-        except BaseException:
+        except BaseException as e:
             if aside is not None:
                 try:
                     core._retry_windows(os.rename, aside, folder / TRACES)
-                except OSError:
-                    pass  # it stays under its .tmp name
+                except OSError:  # it stays under its .tmp name: say so
+                    if isinstance(e, BlueprintError):
+                        raise BlueprintError(
+                            e.error, e.message.replace("nothing was written", "the study's records were not changed, but "
+                                                       f"its {TRACES} could not be put back and are in {aside.name}"),
+                            entry=e.entry, next=f"rename {aside.name} back to {TRACES}, make {e.entry} writable, then "
+                                                f"{core.AGAIN}") from None
             raise
         try:
             evidence.write_records_held(root, sid, out)

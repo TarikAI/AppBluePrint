@@ -14,8 +14,10 @@ stderr) where every study is listed; a record that cannot be identified or rehas
 
 Imports core, version and study.safety only (contract 1.2); asar freshness reaches it through the resolvers table.
 """
+import bisect
 import functools
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -45,10 +47,12 @@ BEHAVIOUR_STATUSES = ("candidate", "reviewed", "rejected")
 FRESHNESS = ("fresh", "stale", "missing", "unknown")
 KEY_MAX, CLAIM_MAX, DATA_MAX = 200, 300, 4096
 DATA_TRIMMED = "data trimmed"
+KEY_CUT, CLAIM_CUT = f"key cut to {KEY_MAX} characters", f"claim cut to {CLAIM_MAX} characters"
 BAD_STUDY = "bad-study"  # error identifier for a damaged study.json or behaviours.json (proposed for 7.3)
 EVIDENCE_FILE, STUDY_FILE, BEHAVIOURS_FILE = "evidence.jsonl", "study.json", "behaviours.json"
 BUNDLE_MAX = 256 * 1024 * 1024
-_CONTROL = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
+CONTROL = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
+_CONTROL = CONTROL
 
 
 # ------------------------------------------------------------------------------------------------ paths
@@ -79,10 +83,13 @@ def not_found(root, sid):
                           entry=f"study {shown}" if is_study_id(sid) else None, next=_cmd(root, "study list"))
 
 
-def _bad_study(root, sid, name, why):
+def bad_study(root, sid, name, why):
     return BlueprintError(BAD_STUDY, f".blueprint/studies/{sid}/{name} {why}; nothing was changed",
                           entry=f".blueprint/studies/{sid}/{name}",
                           next=f"fix or remove .blueprint/studies/{sid}/{name}, then run: {_cmd(root, 'study list')}")
+
+
+_bad_study = bad_study
 
 
 # ------------------------------------------------------------------------------------------------ strict JSON
@@ -132,7 +139,7 @@ def loads(text):
 _SURROGATE_ESCAPE = re.compile(r"\\[uU][dD][89a-fA-F]")
 
 
-def _read_bytes(path):
+def read_bytes(path):
     """The bytes of a project file that is a plain file; None when it does not exist. A link, a folder, a named pipe
     or a device in its place is ValueError (never read through a link, never opened when it is not a regular file)."""
     try:
@@ -157,10 +164,13 @@ def _read_bytes(path):
         raise ValueError(f"cannot be read ({e.strerror or e})") from None
 
 
+_read_bytes = read_bytes
+
+
 def _read_json_file(path):
     """(obj, problem): obj None and problem None when the file does not exist."""
     try:
-        data = _read_bytes(path)
+        data = read_bytes(path)
         if data is None:
             return None, None
         return loads(data.decode("utf-8")), None
@@ -241,13 +251,16 @@ def _trim_data(data):
 
 # ------------------------------------------------------------------------------------------------ records
 
-def _safe_rel(p):
+def safe_rel(p):
     """A stored relative path (5.1): forward slashes, not absolute, no drive, no '..' part, no NUL."""
-    if not isinstance(p, str) or not p or "\\" in p or _CONTROL.search(p):
+    if not isinstance(p, str) or not p or "\\" in p or CONTROL.search(p):
         return False
     if p.startswith("/") or re.match(r"[A-Za-z]:", p):
         return False
     return all(part != ".." for step in p.split("!/") for part in step.split("/"))
+
+
+_safe_rel = safe_rel
 
 
 def _id_object(kind, key, basis, source, claim):
@@ -301,9 +314,9 @@ def make_record(study, kind, key, claim, basis, source, data=None, limitations=(
         artifact = _scrubbed(artifact)
     if isinstance(path, str):
         path = _scrubbed(path)
-    if not isinstance(artifact, str) or not artifact or "/" in artifact or "\\" in artifact or _CONTROL.search(artifact):
+    if not isinstance(artifact, str) or not artifact or "/" in artifact or "\\" in artifact or CONTROL.search(artifact):
         raise ValueError(f"source.artifact {artifact!r} must be a base name or '.'")
-    if path is not None and not _safe_rel(path):
+    if path is not None and not safe_rel(path):
         raise ValueError(f"source.path {path!r} must be a relative path with forward slashes")
     if digest is not None and not (isinstance(digest, str) and DIGEST.fullmatch(digest)):
         raise ValueError(f"source.digest {digest!r} must be sha256:<64 hex>")
@@ -324,12 +337,12 @@ def make_record(study, kind, key, claim, basis, source, data=None, limitations=(
             raise ValueError(f"link {x!r} is not an evidence id")
         if x not in link_ids:
             link_ids.append(x)
-    key = _scrubbed(_CONTROL.sub(" ", safety.clean_text(key)))  # normalise first, scrub last (R2-M1)
+    key = _scrubbed(CONTROL.sub(" ", safety.clean_text(key)))  # normalise first, scrub last (R2-M1)
     if len(key) > KEY_MAX:
-        key, lims = _scrubbed(key[:KEY_MAX]), lims + [f"key cut to {KEY_MAX} characters"]
+        key, lims = _scrubbed(key[:KEY_MAX]), lims + [KEY_CUT]
     claim = _scrubbed(safety.one_line(safety.clean_text(claim)))
     if len(claim) > CLAIM_MAX:
-        claim, lims = _scrubbed(claim[:CLAIM_MAX]), lims + [f"claim cut to {CLAIM_MAX} characters"]
+        claim, lims = _scrubbed(claim[:CLAIM_MAX]), lims + [CLAIM_CUT]
     if not key.strip() or not claim:
         raise ValueError("key and claim must not be empty")
     ex = source.get("excerpt")
@@ -388,7 +401,7 @@ def validate_record(rec):
         art = src.get("artifact")
         if not isinstance(art, str) or not art or "/" in art or "\\" in art:
             p.append("source.artifact is not a base name")
-        if src.get("path") is not None and not _safe_rel(src.get("path")):
+        if src.get("path") is not None and not safe_rel(src.get("path")):
             p.append("source.path is not a relative path")
         if not _int_or_none(src.get("line"), 1):
             p.append("source.line is not a whole number from 1")
@@ -398,7 +411,7 @@ def validate_record(rec):
         if d is not None and not (isinstance(d, str) and DIGEST.fullmatch(d)):
             p.append("source.digest is not sha256:<64 hex>")
         ex = src.get("excerpt")
-        if ex is not None and (not isinstance(ex, str) or len(ex) > safety.LIMITS["excerpt"] or _CONTROL.search(ex)):
+        if ex is not None and (not isinstance(ex, str) or len(ex) > safety.LIMITS["excerpt"] or CONTROL.search(ex)):
             p.append("source.excerpt is not one line of at most 160 characters")
     data = rec.get("data", {})
     if not isinstance(data, dict):
@@ -472,7 +485,7 @@ def load_info(root, study_id):
     cannot be read counts as one malformed line and gives no records (fail closed: nothing reads as present)."""
     path = study_dir(root, study_id) / EVIDENCE_FILE
     try:
-        data = _read_bytes(path)
+        data = read_bytes(path)
     except ValueError:
         return [], 1
     if data is None:
@@ -521,7 +534,7 @@ def _study_problem(sid, obj):
     t = obj.get("target")
     if not isinstance(t, dict) or not isinstance(t.get("name"), str) or not isinstance(t.get("own"), bool):
         return "has no target with a name and own"
-    if t.get("path") is not None and not _safe_rel(t.get("path")) and t.get("path") != ".":
+    if t.get("path") is not None and not safe_rel(t.get("path")) and t.get("path") != ".":
         return "has a target path that is not inside the project"
     if t.get("digest") is not None and not (isinstance(t["digest"], str) and DIGEST.fullmatch(t["digest"])):
         return "has a target digest that is not sha256:<64 hex>"
@@ -545,7 +558,7 @@ def load_study(root, sid):
         raise not_found(root, sid)
     obj, problem = read_study(root, sid)
     if problem:
-        raise _bad_study(root, sid, STUDY_FILE, problem)
+        raise bad_study(root, sid, STUDY_FILE, problem)
     if obj is None:
         raise not_found(root, sid)
     return obj
@@ -587,7 +600,7 @@ def behaviour_counts(behaviours):
 
 # ------------------------------------------------------------------------------------------------ writing
 
-def _ensure_dir(root, sid):
+def ensure_dir(root, sid):
     """The study folder, created when missing; refused (write-failed, nothing written) when it or .blueprint/studies
     is a link or not a folder, so nothing is ever written through a link."""
     base = studies_dir(root)
@@ -601,6 +614,9 @@ def _ensure_dir(root, sid):
             raise BlueprintError("write-failed", f"cannot create {label} ({e.strerror or e}); nothing was written",
                                  entry=label, next=f"make the folder .blueprint writable, then {core.AGAIN}") from None
     return base / sid
+
+
+_ensure_dir = ensure_dir
 
 
 def write_text(path, text):
@@ -697,7 +713,7 @@ def sort_records(records):
 
 def write_records_held(root, sid, records):
     """Rewrite a study's evidence.jsonl (sorted, deduplicated) atomically. The caller holds core.state_lock."""
-    folder = _ensure_dir(root, sid)
+    folder = ensure_dir(root, sid)
     write_text(folder / EVIDENCE_FILE, "".join(_line(r) for r in sort_records(records)))
 
 
@@ -709,14 +725,14 @@ def write_study_records(root, study_id, records):
 
 
 def write_study_held(root, study):
-    folder = _ensure_dir(root, study["id"])
+    folder = ensure_dir(root, study["id"])
     write_text(folder / STUDY_FILE, dump_json(study))
 
 
 def sharing_held(root, sid, own):
     """A study that is not the user's own gets .blueprint/studies/<S>/.gitignore holding '*' (6.1, decision 12.1 #2,
     pending the owner's confirmation); an own study loses that file when it holds exactly what the tool writes."""
-    path = _ensure_dir(root, sid) / ".gitignore"
+    path = ensure_dir(root, sid) / ".gitignore"
     if not own:
         if safety.is_link(path) or not path.is_file() or path.read_bytes() != b"*\n":
             write_text(path, "*\n")
@@ -769,7 +785,7 @@ def _ensure_newline(path):
 
 def append_held(root, sid, records):
     """Append whole lines to a study's evidence.jsonl (each record one write). The caller holds core.state_lock."""
-    path = _ensure_dir(root, sid) / EVIDENCE_FILE
+    path = ensure_dir(root, sid) / EVIDENCE_FILE
     try:
         mode = os.lstat(path).st_mode
     except FileNotFoundError:
@@ -828,11 +844,13 @@ LIMIT_REASONS = ("too-large", "ratio", "depth", "limit")
 class _Hashes:
     """Digests of files on disk for one freshness pass, keyed by the file's identity and version; bytes of members and
     the open archives read on the way, so a study of 20,000 records hashes each file once and opens each container
-    once. Listing an archive is not counted as reading files."""
+    once. Of the containers read whole for a resolver only the last is held (freshness_check visits the records
+    container by container). Listing an archive is not counted as reading files."""
 
     def __init__(self, budget):
         self.budget = budget
         self.raw, self.proof, self.blobs, self.zips = {}, {}, {}, {}
+        self.held = None  # (container key, its bytes)
 
     @staticmethod
     def _key(path):
@@ -865,7 +883,15 @@ class _Hashes:
             z = self.zips[key] = safety.SafeZip(data_or_path, self.budget, depth=depth, count_files=False)
         return z
 
+    def whole(self, key, path):
+        """The bytes of a container on disk, read and counted once while its records are visited."""
+        if self.held is None or self.held[0] != key:
+            self.held = None  # let the last one go before the next is read
+            self.held = key, safety.read_file(path, self.budget.limits["totalBytes"], self.budget)
+        return self.held[1]
+
     def close(self):
+        self.held = None
         for z in self.zips.values():
             z.close()
         self.zips.clear()
@@ -891,7 +917,7 @@ def _member(hashes, container_key, data_or_path, suffix, inner, depth, resolvers
         if fn is None:
             return None
         if not isinstance(data_or_path, (bytes, bytearray)):
-            data_or_path = safety.read_file(data_or_path, hashes.budget.limits["totalBytes"], hashes.budget)
+            data_or_path = hashes.whole(container_key, data_or_path)
         data = fn(data_or_path, inner, hashes.budget)
     hashes.blobs[key] = data
     return data
@@ -905,16 +931,19 @@ def locate(root, study, target=None):
         return None
     p = t.get("path")
     if isinstance(p, str) and p and "<secret:" not in p:  # a path stored with a placeholder cannot be located
-        if p != "." and not _safe_rel(p):
+        if p != "." and not safe_rel(p):
             return None
         return Path(root) if p == "." else Path(root) / p
     return Path(target) if target is not None else None
 
 
-def _digest_of(rec):
+def digest_of(rec):
     src = rec.get("source") if isinstance(rec, dict) else None
     digest = src.get("digest") if isinstance(src, dict) else None
     return digest if isinstance(digest, str) and DIGEST.fullmatch(digest) else None
+
+
+_digest_of = digest_of
 
 
 UNREADABLE = "unreadable"  # a not-checked reason: the file is there but the system refused to read it
@@ -926,11 +955,11 @@ def _one(hashes, located, base, is_dir, rec, resolvers):
     (it cannot be located), or no reader for a container's suffix. A target that is there but can no longer be read
     as what the study recorded (a file replaced by a link or a folder, an archive or member that does not parse) is
     stale."""
-    digest = _digest_of(rec)
+    digest = digest_of(rec)
     if digest is None or located is None:
         return "unknown", None
     path = rec["source"].get("path")
-    if not (isinstance(path, str) and (path == "." or _safe_rel(path))) or "<secret:" in path:
+    if not (isinstance(path, str) and (path == "." or safe_rel(path))) or "<secret:" in path:
         return "unknown", None
     parts = path.split("!/")
     try:
@@ -976,6 +1005,13 @@ def _one(hashes, located, base, is_dir, rec, resolvers):
         return "unknown", UNREADABLE
 
 
+def _container(rec):
+    """The archive a record's path lies in ("" for none), so that the records of one archive are visited together."""
+    src = rec.get("source") if isinstance(rec, dict) else None
+    path = src.get("path") if isinstance(src, dict) else None
+    return path.split("!/", 1)[0] if isinstance(path, str) and "!/" in path else ""
+
+
 def freshness_check(root, study, records, target=None, resolvers=None, budget=None):
     """({record id: fresh | stale | missing | unknown}, {record id: limit}) for records of one study (5.6). The
     second map holds the records that are unknown because the check was stopped: one of the tool's own limits (a
@@ -997,7 +1033,7 @@ def freshness_check(root, study, records, target=None, resolvers=None, budget=No
     def every(state, limit=None):
         for r in records:
             rid = r.get("id") if isinstance(r, dict) else None
-            has = _digest_of(r) is not None
+            has = digest_of(r) is not None
             out[rid] = state if has else "unknown"
             if has and limit:
                 unchecked[rid] = limit
@@ -1021,7 +1057,9 @@ def freshness_check(root, study, records, target=None, resolvers=None, budget=No
                 return every("unknown", e.stoppedBy)
             except OSError:
                 return every("unknown", UNREADABLE)
-        for r in records:
+        records = list(records)
+        out = dict.fromkeys(r.get("id") if isinstance(r, dict) else None for r in records)  # in their order
+        for r in sorted(records, key=_container):
             rid = r.get("id") if isinstance(r, dict) else None
             out[rid], limit = _one(hashes, located, base, is_dir, r, resolvers)
             if limit:
@@ -1079,7 +1117,7 @@ def export_bundle(root, study_ids_=None):
         records += load(root, sid)
         beh, problem = read_behaviours(root, sid)
         if problem:
-            raise _bad_study(root, sid, BEHAVIOURS_FILE, problem)
+            raise bad_study(root, sid, BEHAVIOURS_FILE, problem)
         if (study_dir(root, sid) / BEHAVIOURS_FILE).exists():
             behaviours.append({"study": sid, "behaviours": beh})
     return {"format": FORMAT, "tool": TOOL_VERSION, "studies": sorted(studies, key=lambda s: s["id"]),
@@ -1265,7 +1303,7 @@ def import_bundle(root, bundle):
                 continue
             old, problem = read_behaviours(root, sid) if sid in present else ([], None)
             if problem:
-                raise _bad_study(root, sid, BEHAVIOURS_FILE, problem)
+                raise bad_study(root, sid, BEHAVIOURS_FILE, problem)
             have = {b["id"]: b for b in old if isinstance(b, dict) and isinstance(b.get("id"), str)}
             new = []
             for b in items:
@@ -1288,7 +1326,7 @@ def import_bundle(root, bundle):
         made = [p for p in [studies_dir(root) / sid for sid in folders] + [studies_dir(root)] if not p.exists()]
         try:
             for sid in folders:
-                folder = _ensure_dir(root, sid)
+                folder = ensure_dir(root, sid)
                 if sid in study_writes:
                     writes.add(folder / STUDY_FILE, dump_json(study_writes[sid]))
                 if sid in new_studies and new_studies[sid]["target"]["own"] is not True:
@@ -1296,9 +1334,9 @@ def import_bundle(root, bundle):
                 if sid in appends:
                     path = folder / EVIDENCE_FILE
                     try:
-                        old = _read_bytes(path) or b""
+                        old = read_bytes(path) or b""
                     except ValueError as e:
-                        raise _bad_study(root, sid, EVIDENCE_FILE, str(e)) from None
+                        raise bad_study(root, sid, EVIDENCE_FILE, str(e)) from None
                     if old and not old.endswith(b"\n"):
                         old += b"\n"
                     writes.add(path, old + "".join(_line(r) for r in appends[sid][0]).encode("utf-8"))
@@ -1329,46 +1367,76 @@ def _short_name(path):
         return None
 
 
+_ANY_CASE = os.name == "nt" or sys.platform == "darwin"   # how a folder without a drive is compared
 _RUNS = re.compile(r"/(?:\.?/)+")   # a run of separators, with "." segments between them
 _GOES_ON = re.compile(r"[\w~+@-]|\.[\w-]")   # what continues a folder's name: /srv/x is not /srv/xy or /srv/x.bak
+_ESCAPED = re.compile(r"""\\(?:[nrt0"']|u[0-9A-Fa-f]{4})(?=\\?/)""")   # an escape right before a "/": "seen\n/srv/x"
+_NOT_PATH = re.compile(r"[^\w.~+@%$#*()\[\]{}/\x00-]|(?<![\w\[({])(?<!\w\.\.\.)[\[({]|\((?=\])")   # ends a path, backwards
+_CLOSES = {"(": ")", "[": "]", "{": "}"}
+_PORT = re.compile(r"[0-9]{1,5}/")
+_ADDRESS = re.compile(r"\[(?=[^:\]]{0,4}:[^:\]]{0,4}:)[0-9A-Fa-f:.]{2,45}(?:%[\w.~%-]{1,64})?\]/")   # a host in brackets: [::1]/
+_COLOUR = re.compile(   # a colour code of a terminal before a path; ESC may be written out, or gone (a stored line: " [0m")
+    r"(?i)(?:\x1b\[|\x9b|(?:/(?:u001b|u\{1b\}|x1b|033|e)|%1b|\^\[|^|[\s\x00])\[(?=[0-9;:]{0,32}[mk]\Z))[0-?]{0,32}[a-z]\Z")
+_ON_DRIVE = re.compile(r"(?:([A-Za-z]):|/(?:mnt/|cygdrive/)?([A-Za-z]))(/.*)?")
+_USER_FOLDER = re.compile(r"/(Users|users|home)/([^/]+)")
+_SHARED_USERS = frozenset(("public", "shared", "default", "default user", "all users"))
+_HEX = re.compile(r"%[0-9A-F]{2}")
 
 
 def _plain(text):
-    """text for comparing: every separator '/', runs of separators and '.' segments as one, any case on Windows."""
+    """text with every separator as '/', and runs of separators and '.' segments as one."""
     t = text.replace("\\", "/")
-    if "//" in t or "/./" in t:
-        t = _RUNS.sub("/", t)
-    return t.lower() if os.name == "nt" else t
+    return _RUNS.sub("/", t) if "//" in t or "/./" in t else t
+
+
+def _with_quoted(below):
+    """below, and its spellings in a URL when they differ (a space, an accent): with and without the characters a
+    browser leaves as they are, and with small hex digits."""
+    import urllib.parse
+    out = {below}
+    for safe in ("/", "/:@!$&'()*+,;="):
+        quoted = urllib.parse.quote(below, safe=safe, errors="replace")
+        out |= {quoted, _HEX.sub(lambda m: m.group(0).lower(), quoted)}
+    return out
+
+
+def path_forms(path):
+    """The forms of one absolute path, by its text alone. A path on a drive (C:\\x, /mnt/c/x, /cygdrive/c/x, /c/x) has
+    the form "c:/x", in small letters, at any depth; names_folder() knows it by it in all these spellings and as an
+    admin share (\\\\host\\c$\\x), without case, on every system, and never without its drive. Any other path has the
+    form "/a/b", as written (in small letters where the system ignores case), and none when it has fewer than two
+    segments (/tmp, /root, /app). The folder of the user around it counts too: <drive or root>/Users/<name> and
+    /home/<name>, but not a shared one (Public). A path that a URL spells in another way has that form as well."""
+    below = _plain(path).rstrip("/")
+    for device in ("/?/unc", "/?/"):  # \\?\UNC\host and \\?\C:, separators collapsed
+        if os.name == "nt" and below.lower().startswith(device):
+            below = below[len(device):]
+    on = _ON_DRIVE.fullmatch(below)
+    letter, below = ((on.group(1) or on.group(2)).lower() + ":", on.group(3) or "") if on else ("", below)
+    if not below.startswith("/") or below.count("/") < (1 if on else 2):
+        return set()
+    small = bool(on) or _ANY_CASE
+    found = [below]
+    user = _USER_FOLDER.match(below.lower() if small else below)
+    if user and user.group(2).lower() not in _SHARED_USERS and (small or user.group(1) != "users"):
+        found.append(below[:user.end()])
+    return {letter + (q.lower() if small else q) for f in found for q in _with_quoted(f)}
 
 
 def folder_forms(folders):
-    """The texts by which names_folder() knows some folders of this machine: each folder as given, absolute, resolved
-    and, on Windows, in its 8.3 short form, all as _plain gives them. A folder two segments or more below its root is
-    known without its drive, so /c/Users/x and file:///C:/Users/x are found too; one of a single segment (/tmp, /proj)
-    is left out, except on Windows, where it counts with its drive. This is the only place that looks at the disk, and
-    only for the folders themselves."""
+    """The forms (path_forms) of some folders of this machine, each taken absolute, resolved and, on Windows, in its
+    8.3 short form. This is the only place that looks at the disk, and only for the folders themselves."""
     forms = set()
-    for folder in folders:
-        folder = str(folder)
+    for folder in map(str, folders):
         if not folder or not os.path.isabs(folder):
             continue
-        spelled = [folder, os.path.abspath(folder), _short_name(folder)]
+        spelled = [os.path.abspath(folder), _short_name(folder)]
         try:
             spelled.append(os.path.realpath(folder))
         except (OSError, ValueError):
             pass
-        for form in filter(None, spelled):
-            form = _plain(form).rstrip("/")
-            if os.name == "nt":
-                for device in ("/?/unc", "/?/"):  # \\?\UNC\host and \\?\C:, separators collapsed
-                    if form.startswith(device):
-                        form = form[len(device):]
-            drive, below = (form[:2], form[2:]) if os.name == "nt" and form[1:2] == ":" else ("", form)
-            depth = len([p for p in below.split("/") if p])
-            if depth >= 2:
-                forms.add(below)
-            elif depth and drive:
-                forms.add(form)
+        for path in filter(None, spelled):
+            forms |= path_forms(path)
     return tuple(sorted(f for f in forms if not any(f.startswith(g + "/") for g in forms)))
 
 
@@ -1379,39 +1447,142 @@ def _forms_of(folders):
 
 def known_folders(root, folders=()):
     """The forms (folder_forms) of this machine's folders that stored text must not name: the project root, each of
-    folders (what a study reads, Target.folders), the user's home and the temp folder. Built once for one set of
+    folders (what a study reads, Target.folders), the temp folder and the user's home. Built once for one set of
     folders."""
     import tempfile
-    given = [os.path.abspath(str(f)) if not os.path.isabs(str(f)) else str(f) for f in (root, *folders) if f]
-    return _forms_of((*given, os.path.expanduser("~"), tempfile.gettempdir(), os.environ.get("TEMP") or "",
-                      os.environ.get("TMP") or ""))
+    given = [os.path.abspath(str(f)) for f in (root, *folders) if f]
+    return _forms_of((*given, tempfile.gettempdir(), os.environ.get("TEMP") or "", os.environ.get("TMP") or "",
+                      os.path.expanduser("~")))
 
 
-def names_folder(text, forms):
-    """True when text holds one of the forms, up to the end of a segment. It may start anywhere, so nothing written in
-    front of it (file://, @fs, a loader's prefix, a quote) hides it. Linear, and nothing is looked up."""
-    t = _plain(text)
-    if "/" not in t:
-        return False
-    for form in forms:
-        i = t.find(form)
-        while i >= 0:
-            if not _GOES_ON.match(t, i + len(form)):
+class _PathText:
+    """A text (as _plain gives it) in which folders are looked for. The path around a match is walked once, however
+    many matches lie in it, and the matches of all folders are visited in the order of the text, so a walked piece is
+    added at (or next to) the end of the lists: linear, however many folders occur."""
+
+    def __init__(self, t):
+        self.t = t
+        self._starts, self._ends = [], []  # the walked pieces, sorted, apart from each other
+
+    def _begin(self, p):
+        """Where the path that reaches up to p begins; p when no character of a path stands before it."""
+        t, k = self.t, bisect.bisect_right(self._starts, p) - 1
+        if k >= 0 and p <= self._ends[k]:
+            return self._starts[k]
+        floor = self._ends[k] if k >= 0 else 0
+        lo, size = p, 64
+        while lo > floor:
+            a = max(floor, lo - size)
+            back = t[a:lo + 4][::-1]
+            m = _NOT_PATH.search(back, len(back) - (lo - a))
+            if m:
+                begin = a + len(back) - m.start()
+                break
+            lo, size = a, min(size * 8, 1 << 16)
+        else:
+            if k >= 0:  # it goes on into the piece before
+                self._ends[k] = p
+                return self._starts[k]
+            begin = 0
+        self._starts.insert(k + 1, begin)
+        self._ends.insert(k + 1, p)
+        return begin
+
+    def _counts(self, p):
+        """True unless p lies inside a plain relative path: one whose first segment begins with a letter, a digit or
+        "_" (frontend/src/app). The host of a URL is no such segment, with or without a port."""
+        t = self.t
+        near = max(0, p - 48)
+        if t[p - 1:p].isalpha() and (t.rfind("[", near, p) >= 0 or t.rfind("\x9b", near, p) >= 0) \
+                and _COLOUR.search(t, near, p):
+            return True
+        begin = first = self._begin(p)
+        while first < min(p, begin + 8) and t[first] in _CLOSES and t.find(_CLOSES[t[first]], first, min(p, first + 256)) < 0:
+            first += 1  # a bracket that is still open at p is not of the path: (web/src/app)
+        if first == p or t[p - 1] == "\0" or not (t[first].isalnum() or t[first] == "_"):
+            return True
+        if not begin or t[begin - 1] != ":":
+            return False
+        if _PORT.match(t, begin):
+            return True
+        opened = t.rfind("[", max(0, begin - 48), begin)
+        if opened >= 0 and _ADDRESS.match(t, opened):  # https://[::1]/...
+            before = self._begin(opened)
+            if before == opened or t[before:opened] == "/" or t[opened - 1] == "@":
                 return True
-            i = t.find(form, i + 1)
+        host = self._begin(begin - 1)  # //user:password@host/...
+        return 0 < host < begin - 1 and t[host] == "/" and t[host - 1] == ":"
+
+    def _place(self, i, letter):
+        """True when a folder's form found at i counts: on its drive, or where a path may begin."""
+        t = self.t
+        if not letter:
+            return self._counts(i)
+        if t.endswith((letter + ":", letter + "%3a"), 0, i):
+            return True
+        at = i - 2 - t.endswith("$", 0, i)
+        return at >= 0 and t.startswith("/" + letter, at) and self._counts(at)
+
+    def names(self, forms, cut):
+        """True when one of forms, (drive letter or "", what stands below it), is named."""
+        t = self.t
+        found = [(i, below, letter) for letter, below in forms for i in (t.find(below),) if i >= 0]
+        heapq.heapify(found)  # the next match of each form, the first in the text on top
+        while found:
+            i, below, letter = found[0]
+            if not _GOES_ON.match(t, i + len(below)) and self._place(i, letter):
+                return True
+            i = t.find(below, i + 1)
+            if i >= 0:
+                heapq.heapreplace(found, (i, below, letter))
+            else:
+                heapq.heappop(found)
+        for letter, below in forms if cut else ():
+            least = below.rfind("/") + 2
+            if t.find(below[:least], max(0, len(t) - len(below))) >= 0 and any(
+                    t.endswith(below[:n]) and self._place(len(t) - n, letter) for n in range(least, len(below))):
+                return True
+        return False
+
+
+def names_folder(text, forms, cut=False):
+    """True when text holds one of the forms (folder_forms), from a separator to the end of a segment, anywhere but
+    inside a plain relative path (frontend/src/app/main.ts); the form of a drive counts wherever its drive stands
+    before it. cut says that the text was cut short: then its end counts too when it is the start of a form that
+    reaches into the folder's own name. Linear, and nothing is looked up."""
+    if "\0" in text:
+        text = text.replace("\0", " ")
+    readings = [text]
+    if "\\" in text and _ESCAPED.search(text):
+        readings.append(_ESCAPED.sub("\0", text))  # a second reading: "\n/x" may also be the folder n
+    for reading in readings:
+        t = _plain(reading)
+        if "/" not in t:
+            continue
+        small, exact = [], []  # the forms looked for without case, and as written
+        for form in forms:
+            if "%" in form and "%" not in t:
+                continue
+            if form[0] == "/":
+                (small if _ANY_CASE else exact).append(("", form))
+            else:
+                small.append((form[0], form[2:]))
+        if small and _PathText(t.lower()).names(small, cut) or exact and _PathText(t).names(exact, cut):
+            return True
     return False
 
 
-def machine_path(root, text, folders=()):
-    """True when text names a place on THIS machine: it holds the project root, one of folders (a lane passes
-    Target.folders), the user's home or the temp folder, in any spelling folder_forms knows. The rule is on the text
-    alone: whether anything exists there is never asked, so the same bytes give the same evidence. A place outside
-    those folders (/etc/hosts, /users/public) is the target's own content and is no machine path. Not undone:
-    percent-encoding and '..'."""
-    return names_folder(str(text), known_folders(root, folders))
+def machine_path(root, text, folders=(), cut=False):
+    """True when text names a place on THIS machine: the project root, one of folders (a lane passes Target.folders),
+    the user's home, the temp folder or the folder of the user around one of them, in any spelling path_forms knows
+    (names_folder says where in a text; cut: the text was cut short). The rule is on the text alone: whether anything
+    exists there is never asked, so the same bytes give the same evidence. A place outside those folders (/etc/hosts,
+    /users/public) is the target's own content and is no machine path. '..' inside a path is not undone."""
+    return names_folder(str(text), known_folders(root, folders), cut)
 
 
-_DRIVE_PATH = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]")       # 1. a Windows drive path, C:\ or C:/
+DRIVE_PATH = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]")       # 1. a Windows drive path, C:\ or C:/
+_DRIVE_PATH = DRIVE_PATH
 _UNC_PATH = re.compile(r"\\\\(?:[?.]\\|[A-Za-z0-9_.$-]{1,255}\\[A-Za-z0-9_.$-])")   # 2. \\host\share, \\?\, \\.\
 _LOGIN_MIN = 3
 
@@ -1441,7 +1612,7 @@ def typed_path(root, text):
     user: the login name after a Users or home segment, with more after it. Stricter than what holds for a target's
     own text, because a person can say it in words. Nothing is looked up here either."""
     s = str(text)
-    return bool(_DRIVE_PATH.search(s) or _UNC_PATH.search(s) or _login_hit(s, _login_name()) or machine_path(root, s))
+    return bool(DRIVE_PATH.search(s) or _UNC_PATH.search(s) or _login_hit(s, _login_name()) or machine_path(root, s))
 
 
 # ------------------------------------------------------------------------------------------------ hooks
