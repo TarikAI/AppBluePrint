@@ -1366,7 +1366,7 @@ class SecondRoundTest(Project):
                                    '<uses-permission android:name="%s"/>' % xml, 'package="com.x" '
                                    'android:versionName="%s"' % xml)})
         folders = [str(self.root), str(self.tmp / "in"), tempfile.gettempdir(), str(Path.home())]
-        known = evidence.known_folders(self.root, [str(self.tmp / "in")])
+        known = evidence.known_folders(self.root)  # the engine knows the project, the temp and the home folder
         for path in sorted((self.root / ".blueprint" / "studies").rglob("evidence.jsonl")):
             for line in path.read_text(encoding="utf-8").splitlines():
                 record = json.loads(line)
