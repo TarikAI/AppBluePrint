@@ -157,12 +157,11 @@ def repo_files(root, plan, ignored_tracked=None):
 
     files = None
     try:
-        out = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-                             cwd=root, capture_output=True, timeout=60)
+        out = core.run_git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z", timeout=60)
         if out.returncode == 0:
             files = [norm(p) for p in out.stdout.decode("utf-8", "replace").split("\0") if p]
             if ignored_tracked is not None:
-                tr = subprocess.run(["git", "ls-files", "--cached", "-z"], cwd=root, capture_output=True, timeout=60)
+                tr = core.run_git(root, "ls-files", "--cached", "-z", timeout=60)
                 if tr.returncode == 0:
                     tracked = {norm(p) for p in tr.stdout.decode("utf-8", "replace").split("\0") if p}
                     ignored_tracked.extend(sorted(p for p in tracked if (root / p).is_file() and not kept(p, DEFAULT_IGNORE)

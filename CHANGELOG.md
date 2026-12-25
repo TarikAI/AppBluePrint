@@ -57,6 +57,18 @@ Work toward 2.0 on the `v2` branch. The tool reports version 1.9.N until 2.0.0 i
 - The repository now plans itself: `.blueprint/` at the repo root holds this project's own blueprint, with one owner per file. `maintainers/check_owned.py` checks that a branch changed only its owner's files before it is merged; it reads the plan and the tool from the base branch only and must be run with `python -I`.
 - Test fixtures for the study lanes, all synthetic and built in code: APK, AAB, IPA, Electron asar and hostile archives (checked against the real `aapt2` and `dexdump`), and HAR files, source maps, bundles, captures, SQLite files and JADX, apktool and rea exports.
 
+## [1.9.3] - 2026-12-25
+
+A security fix for 1.9.2 and every earlier version. Update the skill, then update each project's copy of the tool (last line below).
+
+### Security
+
+- **Windows: a program in the project folder could be run.** The tool started `git` by its bare name, and Windows looks for such a name in the folder a program is started from before it looks anywhere else. If you worked in a folder from someone else that contained a file `git.exe`, the tool could run that file: in `sync`, in the automatic hook after each edit, in `feedback`, and in `validate` when the plan has an error. On Linux and macOS the same needed an unusual `PATH` (one with `.` or an empty entry).
+- **All systems: a folder that arrives with its own `.git` could name a program.** Such a folder (from a zip file or a shared drive) can carry git settings that make git start a program of its choice, and `sync` and the hook read the project with git. A normal `git clone` does not carry those settings.
+- Now `git` is looked up on `PATH` only, by its full path. A `git` in the current folder, in the project, or in the repository around the project is never started, also not through a link; with no other `git` on `PATH`, the tool works as it does without git. The project's own git settings can no longer start a program from the tool's git commands, and those commands never fetch anything.
+- The maintainers' scripts `check_owned.py` and `learn.py` look up `git` and `gh` in the same way.
+- **What to do:** update the skill, then run `init --refresh-tool` from the updated skill in each project, because the hooks run the project's own copy of the tool. Until both are done, do not run the tool in folders you do not trust. Afterwards the hooks still run the copy in `.blueprint/bin` of the project: a project from someone else can bring a changed copy, so refresh it before you turn hooks on there.
+
 ## [1.3.0] - 2026-11-18
 
 ### Changed

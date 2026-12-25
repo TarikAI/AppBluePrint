@@ -209,7 +209,7 @@ class HarvestTests(LearnTestCase):
 
     def test_missing_gh_warns_and_continues(self):
         self.write_jsonl("incidents.jsonl", [incident("3f2a9c1b7d4e")])
-        with mock.patch.object(learn.shutil, "which", return_value=None):
+        with mock.patch.object(learn, "program", return_value=None):
             code, out, err = self.run_learn("harvest", "--issues")
         self.assertEqual(code, 0)
         self.assertIn("gh", err)
@@ -217,7 +217,7 @@ class HarvestTests(LearnTestCase):
 
     def test_failing_gh_warns_and_continues(self):
         failed = subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="HTTP 401: Bad credentials")
-        with mock.patch.object(learn.shutil, "which", return_value="gh"), \
+        with mock.patch.object(learn, "program", return_value="gh"), \
                 mock.patch.object(learn.subprocess, "run", return_value=failed):
             code, out, err = self.run_learn("harvest", "--issues", "--repo", "someone/else")
         self.assertEqual(code, 0)
@@ -725,6 +725,64 @@ class CliTests(LearnTestCase):
         p = self.cli("harvest")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("1 new observation", p.stdout)
+
+
+class TrustedProgramsTest(LearnTestCase):
+    """git and gh are never the ones of the current folder or of the repository (test_package.py tests the lookup)."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(os.chdir, os.getcwd())
+        self.here = self.tmp / "here"
+        self.here.mkdir()
+        for name in ("git", "gh"):
+            planted = self.here / (name + (".exe" if os.name == "nt" else ""))
+            planted.write_text("not a program", encoding="utf-8")
+            planted.chmod(0o755)
+
+    def started(self, call):
+        seen = []
+
+        def run(cmd, **kwargs):
+            seen.append((cmd, kwargs.get("env")))
+            return subprocess.CompletedProcess(cmd, 1, b"", b"failed")
+        with mock.patch.object(learn.subprocess, "run", run), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                call()
+            except learn.LearnError as e:
+                return seen, str(e)
+        return seen, None
+
+    def calls(self, cwd):
+        args = mock.Mock(staged=False, all=True)
+        return {"_git": lambda: learn._git(["status"], cwd), "_git_paths": lambda: learn._git_paths(args, cwd),
+                "fetch_issues": lambda: learn.fetch_issues("o/r")}
+
+    def test_only_the_planted_programs_are_there(self):
+        os.chdir(self.here)
+        for path in (str(self.here), "", "."):
+            for name, call in self.calls(self.here).items():
+                with self.subTest(path=path, call=name), mock.patch.dict(os.environ, PATH=path):
+                    os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+                    seen, error = self.started(call)
+                    self.assertEqual(seen, [])
+                    self.assertEqual(error, None if name == "fetch_issues" else learn.NO_GIT)
+
+    @unittest.skipUnless(GIT, "git is not installed")
+    def test_the_real_git_is_started_and_reads_only(self):
+        os.chdir(self.here)
+        with mock.patch.dict(os.environ, PATH=os.pathsep.join([".", str(self.here), os.environ["PATH"]])):
+            for name in ("_git", "_git_paths"):
+                seen, _error = self.started(self.calls(self.here)[name])
+                (cmd, env), = seen
+                self.assertTrue(os.path.isabs(cmd[0]))
+                self.assertNotEqual(Path(cmd[0]).parent.resolve(), self.here.resolve())
+                self.assertEqual(cmd[1:3], ["-c", "core.fsmonitor="])
+                if name == "_git_paths":  # the scan reads a checkout; the store's sync has to pull and push
+                    self.assertEqual(env["GIT_NO_LAZY_FETCH"], "1")
+                    self.assertRegex(env["GIT_ALLOW_PROTOCOL"], "^[0-9a-f]{32}$")
+                else:
+                    self.assertEqual(env.get("GIT_ALLOW_PROTOCOL"), os.environ.get("GIT_ALLOW_PROTOCOL"))
 
 
 if __name__ == "__main__":
