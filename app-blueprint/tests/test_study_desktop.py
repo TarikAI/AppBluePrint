@@ -922,6 +922,7 @@ class ScriptTest(Project):
                  ("a?.b ? 'pre.js' : __dirname + '/../pre.js'", ["pre.js", "src/pre.js"]),
                  ("a?.5:'pre.js'", ["src/pre.js"], 1), ("f(a ? 1 : 2, '?') ? 'pre.js' : '../pre.js'", ["pre.js", "src/pre.js"]),
                  # what code builds: counted, no record
+                 ("(1, p.join)(__dirname, 'pre.js')", [], 1), ("(p.join)(__dirname, 'pre.js')", [], 1),
                  ("PRELOAD_ENTRY", [], 1), ("path.join(x, `${y}.js`)", [], 1), ("path.join(__dirname, x, 'pre.js')", [], 1),
                  ("path.join(__dirname, 'preload-' + mode + '.js')", [], 1), ("path.join(__dirname, 'pre' + '.js')", [], 1),
                  ("getPath('userData')", [], 1), ("cfg.get('theme') && path.join(__dirname, 'pre.js')", [], 1),
@@ -948,7 +949,10 @@ class ScriptTest(Project):
                  ("path.join(__dirname, '/pre.js')", ["src/pre.js"]),
                  ("dev ? '/opt/x/pre.js' : 'pre.js'", ["src/pre.js"], "local"),
                  # files that are not there
-                 ("dev ? 'gone1.js' : 'gone2.js'", ["src/gone1.js", "src/gone2.js"])]
+                 ("dev ? 'gone1.js' : 'gone2.js'", ["src/gone1.js", "src/gone2.js"]),
+                 # signs inside a literal and a comment are none
+                 ("dev ? 'gone?||(.js' : 'gone2.js'", ["src/gone2.js", "src/gone?||(.js"]),
+                 ("dev /* ? ( */ ? 'pre.js' /* : ) */ : '../pre.js'", ["pre.js", "src/pre.js"])]
         for text in ("{webPreferences:{preload:a?", "{webPreferences:{preload:a?.", "{webPreferences:{preload:"):
             self.assertEqual(self.app({"package.json": package(), "m.js": text})[0]["skipped"], {}, text)
         for value, want, *left in cases:
@@ -1378,6 +1382,15 @@ class PrivacyTest(Project):
             self.assertEqual(cov["notes"][0] if len(cov["notes"]) == 1 else cov["notes"][-1],
                              desktop.LEFT["secret"].format(1), doc)
             self.assertEqual(keys(records, "desktop.process"), [])
+            self.assertNotIn("root:x", str(records))
+
+    def test_a_main_and_a_name_that_may_not_be_stored(self):
+        for doc, why in (({"main": "file:///x/m.js"}, "local"), ({"main": "http://h.example.test/m.js"}, "url"),
+                         ({"main": "m.js? = y"}, "secret")):
+            cov, records = self.app({"package.json": json.dumps(dict({"name": "a", "version": "1"}, **doc))})
+            self.assertEqual((keys(records, "desktop.process"), cov["notes"]), ([], [desktop.LEFT[why].format(1)]), doc)
+        _, records = self.js("ipcMain.on('x:node_modules/y', f)")  # a channel, not a file of a dependency
+        self.assertEqual(one(records, "desktop.ipc", "x:node_modules/y")["limitations"], [])
 
     def test_names_that_hold_no_credential_stay(self):
         names = ["user:created", "app:" + "@scope/x", "password:reset", "token", "a?b", "@scope/pkg", "x=", "a:b:c", "c#",
