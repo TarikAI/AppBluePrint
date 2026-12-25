@@ -504,9 +504,9 @@ class SqliteTest(TempProject):
             self.assertEqual(datafiles._uri(BS * 2 + "?" + BS + "C:" + BS + "a.db"),
                              "file:///C:/a.db?mode=ro&immutable=1")
         else:
-            self.assertEqual(datafiles._uri("/a/?#%.db"), "file:/a/%3F%23%25.db?mode=ro&immutable=1")
+            self.assertEqual(datafiles._uri("/a/?#%.db"), "file:///a/%3F%23%25.db?mode=ro&immutable=1")
             name = os.fsdecode(b"/x/\xff.db")
-            self.assertEqual(datafiles._uri(name), "file:/x/%FF.db?mode=ro&immutable=1")
+            self.assertEqual(datafiles._uri(name), "file:///x/%FF.db?mode=ro&immutable=1")
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
     def test_a_named_pipe_and_a_link_are_never_opened(self):
@@ -2844,6 +2844,7 @@ class ChildEndTest(ChildProject):
         time.sleep(2)       # by now it is parsing
         self.assertIsNone(child.poll())
         child.stdin.close()
+        child.stdin = None      # the cleanup's communicate() would flush it, which fails on a closed file
         self.assertEqual(child.wait(20), 2)
 
     def test_no_child_is_left_when_the_study_is_killed_hard(self):
