@@ -761,6 +761,8 @@ class CopiedTextTest(Base):
             synth.decode(odd).encode("utf-8")  # nothing raises, nothing is left that cannot be written
         self.assertEqual(synth.decode("\\u{110000}a"), "a")
         self.assertEqual(synth.decode("\\xe9\\u2019\\U0001f600"), "\u00e9\u2019\U0001f600")
+        self.assertEqual(synth.decode("\\" * 4096 + "ax"), "\\" * 128 + "ax")  # five times halved, no further
+        self.assertEqual(synth.decode("a\\\\nb"), "a b")
         self.assertEqual(synth.decode("\\'a\\\"b\\nc"), "'a\"b c")
         self.assertEqual(synth.decode("a \u2028 b"), "a \u2028 b")
         self.assertEqual(synth.decode("5 < 6 & 7 > 2, 100% sure"), "5   2, 100% sure")  # read as a tag; raw is compared too
@@ -1146,7 +1148,7 @@ class TimingTest(Base):
 
     def test_every_pattern_is_linear(self):
         n = FIVE_MIB
-        for bit in ("<", "<a", "<" + "a" * 999, "&", "&a", "&#", "&amp;", "%2", "%41", "%25", "\\", "\\u", "\\u{", "\\u{1",
+        for bit in ("<", "<a", "<" + "a" * 999, "&", "&a", "&#", "&amp;", "%2", "%41", "%25", "\\", "\\'", "\\\\n", "&ab", "\\u", "\\u{", "\\u{1",
                     "\\u0041", "&lt;b&gt;", "\\u005c"):
             with self.subTest(bit):
                 self.timed(synth.decode, (bit * (n // len(bit) + 1))[:n])

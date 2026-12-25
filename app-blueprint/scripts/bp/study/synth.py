@@ -379,7 +379,8 @@ _FOLD, _LETTERS = _Fold(), _Letters()
 
 # as text: safety.finditer runs it window by window
 _ESCAPE = (r"""\\u\{[0-9A-Fa-f]{1,8}\}|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8}|\\x[0-9A-Fa-f]{2}"""
-           r"""|\\[ntrbfv0'"`/\\]|&#?[0-9A-Za-z]{1,32};?|(?:%[0-9A-Fa-f]{2}){1,300}|<[^<>]{1,1000}>""")
+           r"""|(?:\\\\){1,500}|\\[ntrbfv0'"`/]|&(?:#[0-9A-Za-z]|[A-Za-z][0-9A-Za-z])[0-9A-Za-z]{0,30};?"""
+           r"""|(?:%[0-9A-Fa-f]{2}){1,300}|<[^<>]{1,1000}>""")
 _ROUNDS = 5         # escapes inside escapes ("&amp;nbsp;", "%2520") that decode() undoes
 _PIECE = 64 * 1024  # characters handled between two looks at the clock
 
@@ -395,6 +396,8 @@ def _unescaped(s):
     if s[1] in "uUx":  # _ESCAPE matches these only with their digits
         code = int(s[2:].strip("{}"), 16)
         return chr(code) if code < 0x110000 else ""
+    if s[1] == "\\":  # a run of escaped backslashes
+        return s[1::2]
     return " " if s[1] in "ntrbfv0" else s[1]
 
 
@@ -403,12 +406,18 @@ def decode(text, clock=lambda: None):
     for _ in range(_ROUNDS):
         if not any(c in text for c in "\\&%<"):
             break
-        out, pos = [], 0
+        out, pos, known = [], 0, {}
         for n, (at, m) in enumerate(safety.finditer(_ESCAPE, text)):
             if not n % 4096:
                 clock()
-            out += (text[pos:at], _unescaped(m.group()))
-            pos = at + len(m.group())
+                known.clear()
+            s = m.group()
+            if s not in known:
+                known[s] = _unescaped(s)
+            if pos < at:
+                out.append(text[pos:at])
+            out.append(known[s])
+            pos = at + len(s)
         before, text = text, "".join(out) + text[pos:]
         if text == before:
             break
