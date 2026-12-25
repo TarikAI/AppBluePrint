@@ -637,6 +637,51 @@ class PlistTest(TempProject):
         self.assertIn(f"more than 500 plist key paths; at least {datafiles.PLIST_COUNT - 500} not recorded",
                       study["coverage"]["notes"])
 
+    def wide(self, keys, own_values):
+        """`keys` root keys that share one dictionary of `keys` equal keys: every path is given `keys` times. With
+        own_values each of the equal keys has its own value, so none of them can be left out."""
+        objects = [b_str("k%05d" % i) for i in range(keys)] + [b_str("e")]
+        first = len(objects)
+        values = list(range(first, first + keys)) if own_values else [first] * keys
+        objects += [b"\x09"] * (keys if own_values else 1)
+        inner = len(objects)
+        objects.append(b_dict([(keys, v) for v in values]))
+        objects.append(b_dict([(i, inner) for i in range(keys)]))
+        return bplist(objects, top=len(objects) - 1)
+
+    def test_equal_keys_do_not_use_up_the_time(self):
+        data = self.wide(20_000, False)
+        started = time.monotonic()
+        study = self.study(self.put("a.plist", data), time_limit=60)
+        self.assertLess(time.monotonic() - started, 5 + len(data) / 50_000)
+        self.assertEqual((len(self.records()), study["coverage"]["stoppedBy"]), (500, None))
+        self.assertIn("more than 500 plist key paths; 39500 not recorded", study["coverage"]["notes"])
+
+    def test_the_walk_over_the_paths_stops_after_a_number_of_steps(self):
+        data = self.wide(20_000, True)      # 20,000 steps for each path: about 100 paths are reached
+        started = time.monotonic()
+        study = self.study(self.put("a.plist", data), time_limit=60)
+        self.assertLess(time.monotonic() - started, 10 + len(data) / 50_000)
+        self.assertEqual((study["coverage"]["skipped"], study["coverage"]["stoppedBy"]), ({"limit": 1}, None))
+        self.assertIn(datafiles.STEPS_NOTE, study["coverage"]["notes"])
+        records = self.records()     # what was found before the walk stopped is kept, and says that it is not all
+        self.assertTrue(0 < len(records) < 500)
+        self.assertTrue(all((r["coverage"], datafiles.STEPS_NOTE in r["limitations"]) == ("partial", True)
+                            for r in records))
+
+    def test_the_steps_at_their_limit(self):
+        target = self.put("a.plist", plistlib.dumps({"k%04d" % i: i for i in range(600)}, fmt=plistlib.FMT_BINARY))
+        for steps, records, skipped, note in (
+                (600, 500, {}, "more than 500 plist key paths; 100 not recorded"),
+                (550, 500, {}, "more than 500 plist key paths; at least 50 not recorded"),
+                (500, 500, {}, datafiles.STEPS_NOTE), (499, 499, {"limit": 1}, datafiles.STEPS_NOTE),
+                (0, 0, {"limit": 1}, datafiles.STEPS_NOTE)):
+            with mock.patch.object(datafiles, "PLIST_STEPS", steps):
+                study = self.study(target, replace=True)
+            self.assertEqual((len(self.records()), study["coverage"]["skipped"]), (records, skipped), steps)
+            self.assertIn(note, study["coverage"]["notes"], steps)
+            self.assertEqual({r["coverage"] for r in self.records()} - {"partial"}, set())
+
     def test_crafted_sizes_are_bounded(self):
         data = bplist([b_str("k"), b_dict([(0, 0)] * 100)], top=1)
         self.assertEqual(len(self.read(data)[1]), 1)

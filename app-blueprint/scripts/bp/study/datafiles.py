@@ -8,9 +8,9 @@ path, read-only and immutable, and only sqlite_master is ever selected: no row o
 stored and never put in a note.
 
 SQLite reads and parses a whole schema before the first row, and does not call the progress handler inside one
-statement. Its memory is bounded by the heap limit. Its time is bounded by a length limit on statements where
-Connection.setlimit exists; on Python 3.10 the schema is read by a child process of this same module, which is killed
-at the time limit. That child is the one program this module starts; nothing of the target is run.
+statement. So the schema is always read by a child process of this same module, which is killed at the time limit. In
+it, memory is bounded by the heap limit, and a statement's length where Connection.setlimit exists. That child is the
+one program this module starts, it starts none itself, and nothing of the target is run.
 
 A name that overlaps a credential-like string of the text it stands in is not stored: a tokenizer splits names at '-',
 '.' and spaces, and a piece of a secret matches no pattern on its own. A file that was not read in full (a cap, a
@@ -58,6 +58,7 @@ BPLIST_MAGIC = b"bplist00"
 PLIST_DEPTH = 6
 PLIST_PATHS = 500
 PLIST_COUNT = 100_000           # distinct key paths counted for the note on the ones that were not recorded
+PLIST_STEPS = 1_000_000          # steps of the walk over the key paths: equal keys give one path many times
 PLIST_WORK = 500_000            # dictionary entries read from one binary plist, repeats included
 PLIST_KEY_BYTES = 16 * 1024 * 1024   # key text decoded from one binary plist, repeats included
 SEGMENT_MAX = 201               # one over the key cap, so a cut key is still reported as cut
@@ -72,7 +73,7 @@ PROGRESS_CALLS = 2_000_000      # ... and the most calls one database may take
 HEAP_LIMIT = 256 * 1024 * 1024
 STOPPED_KEPT = 2000             # records of an unfinished file still stored once the study has stopped
 COLUMN_TOKENS = 100             # tokens kept of one column definition
-# the child of Python 3.10: isolated, told where the tool is, the database and the seconds left
+# the child that reads a schema: isolated, told where the tool is and the seconds left
 _CHILD = ("import sys; sys.path.insert(0, sys.argv[1]); from bp.study import datafiles; "
           "datafiles._serve(sys.argv[2])")     # the database's path comes on standard input
 CHILD_ENVIRONMENT = ("SYSTEMROOT", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")  # what starting Python itself may need
@@ -85,6 +86,7 @@ MEMORY_NOTE = f"a SQLite database needs more than {HEAP_LIMIT >> 20} MiB of memo
 LONG_SQL_NOTE = f"a SQLite database was not read: it has a statement over {SQL_MAX >> 20} MiB"
 NO_CHILD_NOTE = "a SQLite database was not read: no helper process could be started to bound the time"
 SLOW_NOTE = "a SQLite database was not read within the time limit"
+STEPS_NOTE = "a property list was not read in full: the walk over its key paths stopped at the step limit"
 UNREAD_OBJECT_NOTE = "trigger or index entries without a table, and objects of an unknown type, were not read"
 BAD_SECTION_NOTE = "a part of an API description that does not have the expected shape was not read"
 BAD_RPC_NOTE = "an rpc statement that could not be read was left out"
@@ -211,6 +213,7 @@ class _File:
         self.capped = False         # one of the tool's limits, not damage
         self.records = []
         self.seen = set()
+        self.skipped_as = None      # (reason, note) of a file that is a skip and still has records
         self.secret_records = 0     # the first of the records: stored however the file ends
 
     def partial(self, limitation, cap=False):
@@ -262,6 +265,8 @@ class _File:
                 for rid in handed:
                     self._cut_short(rid)
             raise
+        if self.skipped_as:
+            return self.skipped_as[0]
         if records or self.coverage == "complete":
             return None
         return "limit" if self.capped else "malformed"
@@ -430,8 +435,8 @@ def _serve(seconds):
 
 def _schema(path, budget):
     """What _schema_here returns, always from another process: SQLite calls no progress handler while it parses one
-    statement, so only a process that can be killed holds the time limit. That process is killed when the study's time runs out. It starts nothing itself, so killing
-    it is enough: no other program is run, and none by a bare name, which Windows would look for in the current folder
+    statement, so only a process that can be killed holds the time limit. That process is killed when the study's time
+    runs out. It starts nothing itself, so killing it is enough: no other program is run, and none by a bare name, which Windows would look for in the current folder
     first. The interpreter by its full path, isolated, no shell, next to no environment, the folder of Python's own
     library as its working folder, and nothing of the target on the command line: the path goes on standard input."""
     budget.check_time()
@@ -749,13 +754,15 @@ class _KeyPaths:
             if kind == _ARRAY:
                 out = [("[]", True, child) for child in self.source.first(node) if self.source.kind(child)]
             elif kind == _DICT:
+                seen = set()    # equal keys with one value give the same paths: once is enough
                 for key, child in self.source.items(node):
                     self.budget.check_time()
                     if not isinstance(key, str) or not key or not self.source.kind(child):
                         self.left_out = True
                         continue
                     segment = self.segment(key)
-                    if segment is not None:
+                    if segment is not None and (segment, self.source.ident(child)) not in seen:
+                        seen.add((segment, self.source.ident(child)))
                         out.append((segment, False, child))
                 out.sort(key=lambda c: c[0])
             self._children[ident] = out
@@ -775,9 +782,10 @@ class _KeyPaths:
         return out
 
     def first_paths(self, root, most):
-        """[(path, type)]: the first `most` distinct paths in sorted order. A child's path starts with its parent's, so
+        """([(path, type)], whether the walk was cut): the first `most` distinct paths in sorted order, or those found
+        in PLIST_STEPS steps. A child's path starts with its parent's, so
         taking the smallest pending path, then adding its next sibling and its first child, gives sorted order."""
-        heap, out, seen, seq = [], [], set(), 0
+        heap, out, seen, seq, steps = [], [], set(), 0, 0
         expanded = set()    # (path, node): equal keys give one path many times, and its node is opened once
 
         def push(prefix, items, i, depth):
@@ -789,7 +797,8 @@ class _KeyPaths:
                 heapq.heappush(heap, (path, seq, prefix, items, i, depth))
 
         push("", self.children(root), 0, 1)
-        while heap and len(out) < most:
+        while heap and len(out) < most and steps < PLIST_STEPS:
+            steps += 1
             self.budget.check_time()
             path, _, prefix, items, i, depth = heapq.heappop(heap)
             child = items[i][2]
@@ -802,17 +811,21 @@ class _KeyPaths:
             if path not in seen:
                 seen.add(path)
                 out.append((path, self.source.kind(child)))
-        return out
+        return out, bool(heap) and len(out) < most
 
 
 def _plist_records(f, source, root):
     paths = _KeyPaths(source, f.em.budget, f.holds_secret)
     deeper = paths.deeper(root, PLIST_DEPTH)
-    found = paths.first_paths(root, PLIST_COUNT)    # distinct paths: equal keys name one path once
+    found, cut = paths.first_paths(root, PLIST_COUNT)   # distinct paths: equal keys name one path once
+    if cut and len(found) <= PLIST_PATHS:   # how many are not recorded cannot be said
+        f.partial(STEPS_NOTE, cap=True)
+        if len(found) < PLIST_PATHS:
+            f.skipped_as = ("limit", STEPS_NOTE)
     if deeper:
         f.partial(safety.deeper_note(PLIST_DEPTH), cap=True)
     if len(found) > PLIST_PATHS:
-        least = "at least " if len(found) == PLIST_COUNT else ""
+        least = "at least " if cut or len(found) == PLIST_COUNT else ""
         f.partial(f"more than {PLIST_PATHS} plist key paths; {least}{len(found) - PLIST_PATHS} not recorded", cap=True)
     if paths.left_out:
         f.partial(NOT_TEXT_NOTE)
@@ -1194,7 +1207,7 @@ def run(target, em, opts):
                 reason = reading[0].flush() if reading else None
                 if reason is None:
                     continue
-                note = None
+                note = reading[0].skipped_as[1] if reading[0].skipped_as else None
             except safety.Stop:
                 if reading:     # what the file gave before the study stopped is stored, and says so
                     reading[0].partial(STOPPED_NOTE, cap=True)
