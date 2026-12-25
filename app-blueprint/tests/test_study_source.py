@@ -1308,7 +1308,7 @@ class LeakTest(Base):
         with mock.patch.dict(safety.LIMITS, evidencePerKind=1):        # only a record that is kept counts
             self.lane({"a.js": "".join(f"process.env.K{n}; f('{key}');" for n in range(3)), "b.js": "", "c.py": ""})
         self.note("1 excerpt was left out: the line holds a credential-like string")
-        for limit in ({"evidencePerKind": 2}, {"evidence": 3}):       # counted as the engine cuts them, by their ids
+        for limit in (*({"evidencePerKind": n} for n in range(2, 9)), {"evidence": 3}):       # counted as the engine cuts them, by their ids
             with mock.patch.dict(safety.LIMITS, limit):
                 self.lane({"a.js": "\n".join(f"process.env.K{n}; {'' if n % 2 else key}" for n in range(9)), "b.js": "", "c.py": ""})
             bare = len([r for r in self.recs if r["kind"] == "source.env" and r["source"]["excerpt"] is None])
@@ -1320,18 +1320,22 @@ class LeakTest(Base):
         self.lane({"a.js": f"process.env.A // {key}\nprocess.env.A\nprocess.env['A']", "b.js": f"process.env.A // {home}\nprocess.env.A // {key}",
                    "c.py": f"if __name__ == '__main__': '{key}'\nif __name__ == '__main__': 1\nif __name__ == \"__main__\": 1", "d.js": f"app.get('/d', h) // {key}\n\napp.get('/d', h)",
                    "e.js": f"process.env.A\nprocess.env.A // {key}", "f.py": f"\"\"\"\nif __name__ == '__main__'\n\"\"\"\nif __name__ == '__main__': '{key}'",
-                   "package.json": '{"dependencies": {"next": "1"}}', "app/g/route.js": f"export const GET = '{key}'\nexport const GET = 1", "app/g/page.js": ""})
+                   "package.json": '{"dependencies": {"next": "1"}}', "app/g/route.js": f"export const GET = '{key}'\nexport const GET = 1", "app/g/page.js": "",
+                   "pages/p.js": f"app.get('/p', h) // {key}"})
         self.assertEqual(sorted((r["source"]["path"], r["source"]["line"], r["source"]["excerpt"]) for r in self.recs if r["source"]["line"]), [
             ("a.js", 2, "process.env.A"), ("app/g/route.js", 2, "export const GET"), ("b.js", 1, None), ("c.py", 2, "if __name__ == '__main__'"), ("d.js", 3, "app.get('/d'"),
-            ("e.js", 1, "process.env.A"), ("f.py", 4, None)])
+            ("e.js", 1, "process.env.A"), ("f.py", 4, None), ("pages/p.js", 1, None)])      # the route of the file has no line
         self.note("1 excerpt named a folder of this machine and was left out")
-        self.note("1 excerpt was left out: the line holds a credential-like string")
+        self.note("2 excerpts were left out: the line holds a credential-like string")
 
     def test_an_expression_over_many_lines_gives_no_excerpt(self):
         for gap, want in ((62, "app.get( '/x'"), (63, "app.get( '/x'"), (64, None)):
             self.lane({"a.js": "app.get(" + "\n" * gap + "'/x', h)"})
             self.assertEqual(self.one("source.route", "GET /x")["source"]["excerpt"], want, gap)
             self.assertEqual([n for n in self.cov["notes"] if "excerpt" in n], [] if want else ["1 excerpt was left out: the expression spans more than 64 lines"])
+        self.lane({"a.py": "@app.route(" + "\n" * 64 + f"'/x',\nmethods=['PUT']) # {FT.SECRETS['aws-key']}", "a.js": ""})
+        self.note("1 excerpt was left out: the line holds a credential-like string")
+        (self.repo / "a.py").unlink()
         # what lies between two parts of an expression is not followed, so it does not count
         self.lane({"a.prisma": "model A {\n" + "  // x\n" * 99 + '  @@map("a1")\n}'})
         self.assertEqual(self.one("source.table", "a1")["source"]["excerpt"], 'model A { @@map("a1")')
@@ -2234,6 +2238,10 @@ class LinearTest(Base):
         budget.check_time = lambda: looks.append(1)
         f.excerpt([(0, len(text))])
         self.assertGreaterEqual(len(looks), 61)
+        looks.clear()
+        f.held = {n: ("long", ("source.env", f"K{n}", "x", {}, 0, ())) for n in range(9)}
+        f.flush()
+        self.assertGreaterEqual(len(looks), 9)
 
     def test_cleaning_is_linear(self):
         for part in ("data:", "/data:", "!", "a!", "a/", "a@", "a:b@", "/a:b@", "/x@", "://", "a://b/", "a:b@c://", "&", "&a=", ";a=b", "?", "#", "a.b" + "@" + "c.de/"):

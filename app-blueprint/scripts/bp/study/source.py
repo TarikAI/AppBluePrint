@@ -518,14 +518,14 @@ def _media_type(rest):
 
 
 def _is_dense(segment):
-    """True for the file name of a picture for a denser screen: name@2x.png, name@1.5x.png. It reads as an e-mail
-    address and is none."""
+    """True for the file name of a picture for a denser screen: a name, then @2x.png or @1.5x.png. It reads as an
+    e-mail address and is none."""
     name, _, rest = segment.partition("@")
     size, _, ext = rest.rpartition(".")
     whole, dot, part = size[:-1].partition(".")
     if size[-1:] != "x" or "." + ext.lower() not in _DENSE_EXT or not all(c.isalnum() or c in "-_." for c in name):
         return False
-    return all(n.isascii() and n.isdigit() and len(n) < 3 for n in ([whole, part] if dot else [whole]))
+    return all(n.isdigit() and len(n) < 3 for n in ([whole, part] if dot else [whole]))
 
 
 def _certain_host(host):
