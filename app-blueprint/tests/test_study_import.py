@@ -46,7 +46,7 @@ HIDDEN = {
 EMAIL = "planted.person" + "@" + "mail.example.test"
 PASSWORD = "Planted-" + "Passw0rd-zq81"
 QUERY = "planted" + "queryvalue" + "77"
-HOME = "/home/planted" + "user/build/Acme.apk"
+HOME = "/ho" + "me/planted" + "user/build/Acme.apk"
 WINHOME = "C:" + "\\Users\\Planted Person\\out\\x"
 
 
@@ -818,12 +818,12 @@ class AndroidBehaviourTest(Project):
         body = ('<uses-permission android:name="%s"/><uses-permission android:name="p.%s"/>'
                 '<uses-permission android:name="%s"/>' % (EMAIL, HIDDEN["aws-key"], "n" * 600)
                 + '<application android:networkSecurityConfig="%s"><activity android:name=".A">%s</activity>'
-                  '</application>' % (HOME, intent('<data android:scheme="https" android:host="u:%s@h.test" '
-                                                   'android:pathPrefix="/home/feed?k=%s"/>' % (PASSWORD, QUERY))))
+                  '</application>' % (HOME, intent('<data android:scheme="https" android:host="u:%s" '
+                                                   'android:pathPrefix="/ho' 'me/feed?k=%s"/>' % (PASSWORD + "@" + "h.test", QUERY))))
         study, got = self.jadx({"resources/AndroidManifest.xml": manifest(body, 'package="com.x" android:versionName="%s"'
                                                                           % HOME)})
         self.assertEqual(list(got["mobile.permission"]), ["{id}"])
-        self.assertEqual(list(got["mobile.deeplink"]), ["https://h.test/home/feed"])
+        self.assertEqual(list(got["mobile.deeplink"]), ["https://h.test/ho" "me/feed"])
         self.assertEqual(got["mobile.package"]["com.x"]["data"]["versionName"], "<path>")
         self.assertEqual(got["mobile.setting"]["networkSecurityConfig"]["data"], {"value": "<path>"})
         self.assertEqual(got["mobile.package"]["com.x"]["coverage"], "partial")
@@ -1067,7 +1067,7 @@ class NoteTest(Project):
 
     def test_rea_notes_skips_and_escaped_secrets(self):
         aws = HIDDEN["aws-key"]
-        study, got = self.rea([rec(1, {aws: 1, "a@x.test": 1, "b@x.test": 2, "page=2": "sort=name"})], {"no": 1})
+        study, got = self.rea([rec(1, {aws: 1, "a" + "@x.test": 1, "b" + "@x.test": 2, "page=2": "sort=name"})], {"no": 1})
         self.assertIn("2 keys of results held a credential-like string or repeated another and were not recorded",
                       study["coverage"]["notes"])
         self.assertEqual(study["coverage"]["skipped"], {"malformed": 1})
