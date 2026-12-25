@@ -77,6 +77,7 @@ def register(name, p):
     c.add_argument("study1")
     c.add_argument("study2")
     c.add_argument("--id")
+    c.add_argument("--replace", action="store_true", help="compare again under the same id, keeping cited evidence")
     _common(c)
     cap = sub.add_parser("capture", help="turn an agent-recorded flow into a study (or print the procedure)")
     cap.add_argument("path", nargs="?")
@@ -253,6 +254,8 @@ def _show(args, root):
 
 
 def _delegate(args, root, sub):
+    """Call command(sub, args, root) of the module that owns the subcommand. args.resolvers holds the archive readers
+    for freshness (6.3 G4): the module gives them to evidence.freshness_check."""
     mod = _module(DELEGATED[sub], sub)
     fn = getattr(mod, "command", None)
     if not callable(fn):
@@ -260,6 +263,7 @@ def _delegate(args, root, sub):
         raise BlueprintError("not-built", f"study {sub} is not built in tool {TOOL_VERSION} (bp/study/"
                              f"{DELEGATED[sub]}.py has no command())",
                              next="update the skill, then run: python <skill>/scripts/blueprint.py init --refresh-tool")
+    args.resolvers = resolvers()
     code = fn(sub, args, root)
     if code:
         sys.exit(code)

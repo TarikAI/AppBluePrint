@@ -557,7 +557,11 @@ def git_env():
 
 def run_git(root, *args, timeout):
     """git <args> in root, output captured as bytes: the only way the tool starts git. FileNotFoundError (an OSError,
-    as before) when there is no git to trust."""
+    as before) when there is no git to trust.
+
+    A git inside the project, or inside the repository around it, is ignored: with no other git on PATH the tool works
+    as it does without git. A full PATH entry into any other folder is trusted, also one that came with the project but
+    has no .git to show it. And this protects the tool that runs: hooks run the project's own copy (.blueprint/bin)."""
     git = program("git", root)
     if git is None:
         raise FileNotFoundError(errno.ENOENT, "no git on PATH outside the project and the current folder")

@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1022,7 +1023,20 @@ class InstallHelpersTest(unittest.TestCase):
 #   "program"  subprocess.run([name, ...]) where name is set once, from core.program("..."), in the same function
 #   "python"   subprocess.Popen([sys.executable, ...])
 #   "shell"    shell=True, in the one function of SHELL_STARTS: the plan's own check commands
-# (run or Popen, called directly, the list written in the call; no executable=, preexec_fn=, startupinfo= or **.)
+# (run or Popen, called directly, the list written in the call and the only argument without a name: the third one is
+# executable; no executable=, preexec_fn=, startupinfo= or **.)
+# IMPORTS lists the outside modules a file may import. A test that stops here on a new one asks to read that module
+# first: does it start programs, or run code it is given? If not, add it to the line of the folder that needs it.
+IMPORTS = {
+    "": {"argparse", "bisect", "codecs", "collections", "contextlib", "csv", "datetime", "errno", "fcntl", "functools",
+         "getpass", "hashlib", "heapq", "io", "itertools", "json", "math", "msvcrt", "os", "pathlib", "platform",
+         "posixpath", "random", "re", "secrets", "shutil", "signal", "sqlite3", "stat", "string", "sys", "tempfile",
+         "time", "traceback", "unicodedata", "urllib.parse"},
+    "bp/study/": {"array", "base64", "calendar", "html", "plistlib", "struct", "threading", "types",
+                  "xml.etree.ElementTree", "xml.parsers.expat", "zipfile", "zlib"}}  # the readers of studied files
+# getattr with a name that is not written there: only on these, which are not modules, and in the registry, which asks
+# the package's own modules for the names its tables hold. self and what hangs on it are allowed too.
+DYNAMIC = {"": {"args", "errno", "set"}, "bp/registry.py": {"m", "found[0]"}}
 STARTS = {"bp/core.py": {"program"}, "bp/records.py": {"program", "shell"}, "bp/verify.py": {"shell"},
           "bp/study/datafiles.py": {"python"},  # the SQLite child of the data lane
           "bp/api.py": set(), "bp/status.py": set()}  # they name the module (a 1.x binding, its errors), no start
@@ -1041,7 +1055,11 @@ NEVER = {"asyncio", "multiprocessing", "pty", "webbrowser", "runpy", "shlex", "u
 THROUGH = (GUARDED | {"asyncio", "multiprocessing", "webbrowser", "runpy", "_winapi", "_posixsubprocess"}) - {"platform"}
 OS_STARTS = re.compile(r"system|popen|startfile|(posix_)?spawn\w*|exec[lv]\w*|fork\w*|_exec\w*")
 BUILTINS = {"__import__", "eval", "exec", "compile", "globals", "vars", "__builtins__", "breakpoint"}
-HIDDEN = {"ProcessPoolExecutor", "__dict__", "__getattribute__", "__globals__", "__builtins__", "__subclasses__"}
+HIDDEN = {"ProcessPoolExecutor", "__dict__", "__getattribute__", "__globals__", "__builtins__", "__subclasses__",
+          "f_globals", "f_builtins", "f_locals"} | {"_" + name for name in GUARDED | NEVER}  # tempfile._os, random._os
+PRIVATE = {"os._exit"}  # the names with a _ that may be used of an outside module; __file__ and __name__ besides
+TRUSTED = {"sys", "subprocess"}  # the names the forms above are read by: nothing else may be called so; and where
+TRUSTED_PROGRAM = {"core", "program"}  # the form "program" is allowed, these two as well
 
 
 def program_start_problems(rel, source):
@@ -1049,6 +1067,12 @@ def program_start_problems(rel, source):
     problems, tree = [], ast.parse(source)
     parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     kinds, shells = STARTS.get(rel), []
+    allowed = set().union(*(names for folder, names in IMPORTS.items() if rel.startswith(folder)))
+    allowed |= {"subprocess"} if kinds is not None else set()
+    allowed |= {"ctypes"} if rel in CTYPES else set()
+    allowed |= {"importlib", "importlib.util"} if rel in IMPORTLIB_FILES else set()
+    outside = {(a.asname or a.name).split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import)
+               for a in node.names if a.name.split(".")[0] != "bp"}
 
     def scopes(node):
         """The functions and classes around node, the outermost first."""
@@ -1078,28 +1102,52 @@ def program_start_problems(rel, source):
     def is_program_call(node):
         return isinstance(node, ast.Call) and chain(node.func) in ("program", "core.program")
 
+    def bound(node):
+        """The names this node gives a new meaning: set, deleted, a parameter, an import, def, class, except, match."""
+        if isinstance(node, ast.Name):
+            return [] if isinstance(node.ctx, ast.Load) else [node.id]
+        if isinstance(node, ast.alias):
+            return [node.asname or node.name.split(".")[0]]
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            return node.names
+        if isinstance(node, ast.arg):
+            return [node.arg]
+        if isinstance(node, ast.MatchMapping):
+            return [node.rest]
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler, ast.MatchAs,
+                             ast.MatchStar)):
+            return [node.name]
+        return []
+
+    def is_the_trusted_one(node):
+        """The one place where a name of TRUSTED gets its meaning: its plain import, or def program in core.py."""
+        if isinstance(node, ast.FunctionDef):
+            return (rel, node.name, parent[node]) == ("bp/core.py", "program", tree)
+        if not isinstance(node, ast.alias) or node.asname:
+            return False
+        up = parent[node]
+        return isinstance(up, ast.Import) or (up.module, node.name) in (("bp", "core"), ("bp.core", "program"))
+
     def from_program(name):
         """The name has one binding in its function, and that is name = core.program(...)."""
         around = scopes(name)
         if not around:
             return False
-        bindings = [n for n in ast.walk(around[0]) if name.id in (
-            n.id if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load) else None, getattr(n, "arg", None),
-            getattr(n, "asname", None), n.name if isinstance(n, (ast.ExceptHandler, ast.alias)) else None)
-            and not isinstance(n, ast.keyword)]
+        bindings = [n for n in ast.walk(around[0]) if name.id in bound(n)]
         up = parent[bindings[0]] if len(bindings) == 1 else None
         return isinstance(up, ast.Assign) and up.targets == bindings and is_program_call(up.value)
 
     def check_start(call, name):
         keywords = {k.arg for k in call.keywords}
-        if name not in ("run", "Popen") or keywords & {None, "executable", "preexec_fn", "startupinfo"}:
+        if name not in ("run", "Popen") or keywords & {None, "executable", "preexec_fn", "startupinfo"} \
+                or len(call.args) != 1 or isinstance(call.args[0], ast.Starred):
             return bad(call, f"subprocess.{name} in a form that is not allowed")
         if "shell" in keywords:
             shells.append(call)
             if SHELL_STARTS.get(rel) != where(call):
                 bad(call, "shell=")
             return None
-        first = call.args[0].elts[0] if call.args and isinstance(call.args[0], ast.List) and call.args[0].elts else None
+        first = call.args[0].elts[0] if isinstance(call.args[0], ast.List) and call.args[0].elts else None
         if not ("python" in kinds and chain(first) == "sys.executable"
                 or "program" in kinds and isinstance(first, ast.Name) and from_program(first)):
             bad(call, "starts " + (ast.unparse(first) if first is not None else "something not written in the call"))
@@ -1107,26 +1155,31 @@ def program_start_problems(rel, source):
 
     for node in ast.walk(tree):
         up = parent.get(node)
+        for name in (TRUSTED | (TRUSTED_PROGRAM if "program" in (kinds or ()) else set())).intersection(bound(node)):
+            if not is_the_trusted_one(node):
+                bad(node if hasattr(node, "lineno") else up, f"{name} gets another meaning")
         if isinstance(node, ast.Import):
             for a in node.names:
                 top = a.name.split(".")[0]
-                if top in NEVER or a.name == "concurrent.futures.process" or (top in GUARDED and a.asname) \
-                        or (top == "subprocess" and kinds is None) or (top == "ctypes" and (rel not in CTYPES or a.name != top)) \
-                        or (top == "importlib" and rel not in IMPORTLIB_FILES):
-                    bad(node, f"import {a.name}" + (f" as {a.asname}" if a.asname else ""))
+                if (top != "bp" and a.name not in allowed) or (top in GUARDED and a.asname):
+                    bad(node, f"import {a.name}" + (f" as {a.asname}" if a.asname else "") + ": see IMPORTS")
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
             for a in node.names:
-                refused = module.split(".")[0] in NEVER | {"subprocess", "ctypes", "importlib", "sys"} \
-                    or a.name in NEVER | GUARDED | HIDDEN or module == "concurrent.futures.process" \
+                other = module.split(".")[0] != "bp" and not node.level
+                refused = (other and (not {module, module + "." + a.name} & allowed or a.name.startswith("_"))) \
+                    or module.split(".")[0] in {"subprocess", "ctypes", "importlib", "sys"} \
+                    or a.name in NEVER | GUARDED | HIDDEN \
                     or (module == "os" and OS_STARTS.fullmatch(a.name)) or (module, a.name) == ("shutil", "which") \
                     or (module == "platform" and a.name not in PLATFORM_NAMES) \
                     or (a.name == "*" and (rel, module) != ("blueprint.py", "bp.api"))
                 if refused:
-                    bad(node, f"from {module} import {a.name}")
+                    bad(node, f"from {module} import {a.name}: see IMPORTS")
         elif isinstance(node, ast.Name):
             if node.id in BUILTINS or node.id in HIDDEN:
                 bad(node, node.id)
+            elif node.id in ("getattr", "setattr", "delattr") and not (isinstance(up, ast.Call) and up.func is node):
+                bad(node, f"{node.id} used as a value")
             elif node.id in GUARDED and not isinstance(up, ast.Attribute):
                 asks = isinstance(up, ast.Call) and chain(up.func) in ("getattr", "hasattr") and up.args[0] is node
                 if not (asks and node.id in ("os", "sys") and literal(up, 1)):  # the name asked for: see ast.Call
@@ -1135,8 +1188,14 @@ def program_start_problems(rel, source):
                 bad(node, "program used as a value")
         elif isinstance(node, ast.Call):
             if chain(node.func) in ("getattr", "setattr", "delattr"):
-                name = literal(node, 1) or ""
-                if name in THROUGH | HIDDEN | NEVER or OS_STARTS.fullmatch(name) or name == "program":
+                name, of = literal(node, 1), ast.unparse(node.args[0]) if node.args else ""
+                if name is None:
+                    fixed = chain(node.func) == "getattr" and of.split(".")[0] != "self" \
+                        and of not in DYNAMIC[""] | DYNAMIC.get(rel, set())
+                    if fixed or of.split(".")[0] in outside - {"errno"}:
+                        bad(node, f"{chain(node.func)} of {of} with a name that is not written there: see DYNAMIC")
+                elif name in THROUGH | HIDDEN | NEVER or OS_STARTS.fullmatch(name) or name == "program" \
+                        or (of.split(".")[0] in outside and name.startswith("_") and name not in ("__file__", "__name__")):
                     bad(node, f"{chain(node.func)} of {name}")
             elif is_program_call(node):
                 name = literal(node, 0)
@@ -1146,8 +1205,11 @@ def program_start_problems(rel, source):
             full = chain(node)
             top, _, rest = full.partition(".")
             whole = not isinstance(up, ast.Attribute)
-            if node.attr in THROUGH | HIDDEN:
+            if node.attr in THROUGH | HIDDEN or (top in outside and node.attr in NEVER):
                 bad(node, f"{full or '...'}: {node.attr} reached through another object")
+            elif top in outside and node.attr.startswith("_") and full not in PRIVATE \
+                    and node.attr not in ("__file__", "__name__"):
+                bad(node, f"{full}: a private name of another module")
             elif node.attr == "program" and top == "core" and not (isinstance(up, ast.Call) and up.func is node):
                 bad(node, "core.program used as a value")
             elif top == "subprocess":
@@ -1214,6 +1276,42 @@ PLANTS = {
     "git outside run_git": 'git = core.program("git")\n    subprocess.run([git, "status"])',
     "a computed name": 'kill = core.program("g" + "it")\n    subprocess.run([kill])',
     "program as a value": 'p = core.program\n    git = p("git")\n    subprocess.run([git])',
+    # review round 2 of PR 34: other modules' own names for os, names put together, modules that start or run code
+    "private alias": 'import tempfile\n    tempfile._os.system("git")',
+    "from a private alias": 'from random import _os\n    _os.system("git")',
+    "a private alias through a variable": 'import tempfile\n    t = tempfile\n    t._os.system("git")',
+    "a private name of a module": "import threading\n    threading._start_new_thread(print, ())",
+    "from a private name": "from threading import _start_new_thread",
+    "builtins of a module": 'import codecs\n    codecs.builtins.exec("1")',
+    "getattr on a module": 'n = "sub" + "process"\n    getattr(core, n).run(["git"])',
+    "getattr on another module": 'import tempfile\n    n = "_" + "os"\n    getattr(tempfile, n).system("git")',
+    "getattr on a module in a variable": 'c = core\n    n = "sub" + "process"\n    getattr(c, n).run(["git"])',
+    "getattr as a value": 'g = getattr\n    g(core, "sub" + "process").run(["git"])',
+    "attrgetter": 'import operator\n    operator.attrgetter("os.system")(core)("git")',
+    "globals of a frame": 'sys.exc_info()[2].tb_frame.f_globals["os"].system("git")',
+    "pickle": 'import pickle\n    pickle.loads(b"")', "code": 'import code\n    code.interact()',
+    "timeit": 'import timeit\n    timeit.timeit("1")', "pkgutil": 'import pkgutil\n    pkgutil.resolve_name("os:system")',
+    "imaplib": 'import imaplib\n    imaplib.IMAP4_stream("git")', "a module nobody listed": "import antigravity",
+    "from a module nobody listed": "from ftplib import FTP",
+    "executable by position": 'subprocess.Popen([sys.executable, "-c", ""], -1, "git")',
+    "executable by position in run": 'subprocess.run([sys.executable, "-c", ""], -1, "git")',
+    "shell by position": 'subprocess.run([sys.executable], -1, None, None, None, None, None, True, True)',
+    "starred arguments": 'subprocess.Popen(*[["git"]])',
+    "starred after the list": 'subprocess.Popen([sys.executable], *[-1, "git"])',
+    "trusted name in a match": 'kill = core.program("taskkill")\n    match "git":\n        case kill:\n'
+                               '            subprocess.run([kill])',
+    "trusted name in a match, rest of a list": 'kill = core.program("taskkill")\n    match ["git"]:\n        case [*kill]:\n'
+                                               '            subprocess.run([kill])',
+    "trusted name in a match, rest of a mapping": 'kill = core.program("taskkill")\n    match {}:\n        case {**kill}:\n'
+                                                  '            subprocess.run([kill])',
+    "trusted name as a function": 'kill = core.program("taskkill")\n    def kill():\n        pass\n    subprocess.run([kill])',
+    "trusted name as a class": 'kill = core.program("taskkill")\n    class kill:\n        pass\n    subprocess.run([kill])',
+    "trusted name is global": 'global kill\n    kill = core.program("taskkill")\n    subprocess.run([kill])',
+    "trusted name as a module": 'urllib = core.program("taskkill")\n    import urllib.parse\n    subprocess.run([urllib])',
+    "another core": 'from bp import data as core\n    kill = core.program("taskkill")\n    subprocess.run([kill])',
+    "core as a parameter": 'def inner(core):\n        kill = core.program("taskkill")\n        subprocess.run([kill])',
+    "another program": 'def program(name):\n        return name\n    kill = program("taskkill")\n    subprocess.run([kill])',
+    "another sys": 'def inner(sys):\n        subprocess.Popen([sys.executable])',
 }
 
 
@@ -1266,7 +1364,8 @@ class PlantedProgramBase(unittest.TestCase):
     """A harmless program under the name of a real one, in a temp folder: it only writes a file MARKER next to itself."""
 
     def setUp(self):
-        self.base = Path(tempfile.mkdtemp(prefix="bp-planted-")).resolve()
+        # The space is meant: a temp folder can have one in its long name, also when TEMP gives the 8.3 name (ANNLEE~1).
+        self.base = Path(tempfile.mkdtemp(prefix="bp planted ")).resolve()
         self.addCleanup(self.clean, os.getcwd())
         env = mock.patch.dict(os.environ)
         env.start()
@@ -1480,6 +1579,32 @@ class PlantedProgramTest(PlantedProgramBase):
         if os.name == "nt":
             self.assertTrue({"upper", "lower", "extended", "slashes"} <= set(tried), tried)
 
+    @unittest.skipUnless(os.name == "nt", "8.3 names are a Windows matter")
+    def test_everything_given_by_its_8_3_name(self):
+        """As when TEMP itself is short: the project, the current folder and PATH, each short or long."""
+        import ctypes
+        from bp import core
+
+        def short(path):
+            buf = ctypes.create_unicode_buffer(32768)
+            ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, 32768)
+            return buf.value
+
+        if short(self.base) == str(self.base):
+            self.skipTest("this disk keeps no 8.3 names")
+        self.plant(self.root / "bin", "git.exe")
+        self.plant(self.here, "git.exe")
+        good = self.plant(self.base / "tools", "git.exe")
+        for root in (str(self.root), short(self.root)):
+            for cwd in (str(self.here), short(self.here)):
+                os.chdir(cwd)
+                for form in (str, short):
+                    with self.subTest(root=root, cwd=cwd, form=form.__name__):
+                        self.assert_refused(form(self.root / "bin"), root)
+                        self.assert_refused(form(self.here), root)
+                        os.environ["PATH"] = os.pathsep.join(map(form, (self.root / "bin", self.here, good.parent)))
+                        self.assertEqual(core.program("git", root), os.path.join(form(good.parent), "git.exe"))
+
     def test_what_cannot_be_compared_is_refused(self):
         from bp import core
         good = self.plant(self.base / "tools", "git" + self.EXE)
@@ -1523,6 +1648,67 @@ class PlantedProgramTest(PlantedProgramBase):
         os.environ["PATH"] = os.pathsep.join([str(entry), str(other.parent)])
         self.assertEqual(core.program("git", app), str(other))
 
+    @unittest.skipUnless(os.name == "nt", "subst is a Windows program")
+    def test_a_drive_letter_for_a_folder_of_the_project(self):
+        """subst X: project\\bin: nothing above X:\\ says project, only the resolved path does."""
+        folder = self.plant(self.root / "bin", "git.exe").parent
+        subst = Path(os.environ.get("SystemRoot", "C:\\Windows")) / "System32" / "subst.exe"
+        drive = next((c + ":" for c in "ZYXWVUTSRQPONM" if not os.path.exists(c + ":\\")), None)
+        if not subst.is_file() or not drive or subprocess.run([str(subst), drive, str(folder)], capture_output=True).returncode:
+            self.skipTest("subst is not available")
+        self.addCleanup(subprocess.run, [str(subst), drive, "/D"], capture_output=True)
+        self.assert_refused(drive + "\\")
+
+    def test_the_repository_is_looked_for_from_both_paths_of_a_linked_project(self):
+        """The project folder is a link: the repository can be around the link, or around the folder it leads to."""
+        name = "git" + self.EXE
+        app = self.base / "elsewhere" / "app"
+        app.mkdir(parents=True)
+        (self.base / "one" / ".git").mkdir(parents=True)
+        around = self.plant(self.base / "one" / "tools", name).parent
+        self.assert_refused(around, self.link(self.base / "one" / "app", app))
+        inner = self.base / "two" / "app"
+        inner.mkdir(parents=True)
+        (self.base / "two" / ".git").mkdir()
+        around = self.plant(self.base / "two" / "tools", name).parent
+        self.assert_refused(around, self.link(self.base / "short", inner))
+
+    def test_a_git_folder_that_cannot_be_read_still_counts(self):
+        from bp import core
+        app, dot = self.base / "repo" / "app", self.base / "repo" / ".git"
+        app.mkdir(parents=True)
+        dot.mkdir()
+        entry = self.plant(self.base / "repo" / "tools", "git" + self.EXE).parent
+        real = os.lstat
+
+        def no_answer(path, *a, **k):
+            if str(path) == str(dot):
+                raise PermissionError(13, "no")
+            return real(path, *a, **k)
+
+        with mock.patch.object(core.os, "lstat", no_answer):
+            self.assert_refused(entry, app)
+
+    @unittest.skipIf(os.name == "nt", "Windows does not delete a folder in use")
+    def test_a_deleted_current_folder_does_not_hide_git(self):
+        from bp import core
+        good = self.plant(self.base / "tools", "git" + self.EXE)
+        os.environ["PATH"] = str(good.parent)
+        os.chdir(self.here)
+        self.here.rmdir()
+        self.assertEqual(core.program("git", self.root), str(good))
+
+    @unittest.skipIf(os.name == "nt", "Windows has no such right")
+    def test_a_file_without_the_right_to_run_is_passed_over(self):
+        from bp import core
+        plain = self.plant(self.base / "plain", "git")
+        plain.chmod(0o644)
+        if os.access(plain, os.X_OK):
+            self.skipTest("this file system does not keep the right")
+        good = self.plant(self.base / "tools", "git")
+        os.environ["PATH"] = os.pathsep.join([str(plain.parent), str(good.parent)])
+        self.assertEqual(core.program("git", self.root), str(good))
+
     def test_a_name_is_only_a_name(self):
         from bp import core
         self.plant(self.base / "away", "git" + self.EXE)
@@ -1555,9 +1741,12 @@ class HostileRepositoryTest(PlantedProgramBase):
         self.git("add", ".")
         self.git("-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "c")
         self.script = self.root / ".git" / "mark.sh"
-        self.script.write_text(f"#!/bin/sh\necho x >> '{(self.root / '.git' / 'MARKER').as_posix()}'\n",
+        self.script.write_text(f"#!/bin/sh\necho x >> {shlex.quote((self.root / '.git' / 'MARKER').as_posix())}\n",
                                encoding="utf-8", newline="\n")
         self.script.chmod(0o755)
+        # git gives these settings to a shell, which cuts a path at a space; ext:: has a notation of its own
+        self.quoted = shlex.quote(self.script.as_posix())
+        self.ext = "ext::sh " + self.script.as_posix().replace("%", "%%").replace(" ", "% ")
 
     def partial_clone(self, **settings):
         """The .gitignore is only in the index and its object is missing: git asks the promised remote for it as soon
@@ -1585,24 +1774,24 @@ class HostileRepositoryTest(PlantedProgramBase):
 
     def test_fsmonitor(self):
         from bp import core
-        self.git("config", "core.fsmonitor", self.script.as_posix())
+        self.git("config", "core.fsmonitor", self.quoted)
         self.check()
         self.assertEqual(core.git_ls_files(self.root), [".gitignore", "a.txt"])
         self.assertEqual(core.git_head(self.root), self.git("rev-parse", "--short", "HEAD"))
         self.assertEqual(core.GIT_OPTIONS, ("-c", "core.fsmonitor="), "git up to 2.35.1 starts a program named false")
 
     def test_a_missing_object_fetched_through_ext(self):
-        self.partial_clone(**{"remote.origin.url": f"ext::sh {self.script.as_posix()}"})
+        self.partial_clone(**{"remote.origin.url": self.ext})
         self.check()
 
     def test_a_missing_object_fetched_through_ssh(self):
         self.partial_clone(**{"remote.origin.url": "ssh://host.invalid/x",
-                              "core.sshCommand": f"sh {self.script.as_posix()}"})
+                              "core.sshCommand": f"sh {self.quoted}"})
         self.check()
 
     def test_a_missing_object_fetched_through_uploadpack(self):
         self.partial_clone(**{"remote.origin.url": (self.root / ".git").as_posix(),
-                              "remote.origin.uploadpack": f"sh {self.script.as_posix()}"})
+                              "remote.origin.uploadpack": f"sh {self.quoted}"})
         self.check()
 
     def only(self, *names):
@@ -1615,7 +1804,7 @@ class HostileRepositoryTest(PlantedProgramBase):
         return mock.patch.object(core, "git_env", env)
 
     def test_each_protection_against_the_fetch_is_enough_alone(self):
-        self.partial_clone(**{"remote.origin.url": f"ext::sh {self.script.as_posix()}"})
+        self.partial_clone(**{"remote.origin.url": self.ext})
         for name in ("GIT_ALLOW_PROTOCOL", "GIT_NO_LAZY_FETCH"):  # the first alone: a git that ignores the second
             with self.subTest(alone=name), self.only(name):
                 self.check()

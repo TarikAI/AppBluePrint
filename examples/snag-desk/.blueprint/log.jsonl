@@ -1,7 +1,7 @@
-{"event": "init", "name": "Snag Desk", "preset": "rust-agent-engine", "tool": "1.9.3", "at": "2026-12-24T05:20:30Z"}
-{"event": "claimed", "path": "apps/web/src/api.ts", "by": "frontend-engineer", "note": null, "at": "2026-12-24T05:20:34Z"}
-{"event": "built", "path": "crates/snag-api/src/main.rs", "by": "backend-engineer", "note": null, "at": "2026-12-24T05:20:35Z"}
-{"event": "verify", "cmd": "python -c \"pass\"", "ok": true, "files": 2, "at": "2026-12-24T05:20:38Z"}
-{"event": "verify", "cmd": "python -c \"pass\"", "ok": true, "files": 3, "at": "2026-12-24T05:20:39Z"}
-{"event": "blocked", "path": "apps/web/package.json", "by": "frontend-engineer", "note": "waiting on the generated API client", "at": "2026-12-24T05:20:41Z"}
-{"event": "sync", "head": "a0564c9", "counts": {"planned": 2, "claimed": 1, "ondisk": 2, "built": 1, "verified": 5, "blocked": 1}, "unplanned": 1, "dataIssues": 3, "at": "2026-12-24T05:20:42Z"}
+{"event": "init", "name": "Snag Desk", "preset": "rust-agent-engine", "tool": "1.9.4", "at": "2026-12-25T21:24:01Z"}
+{"event": "claimed", "path": "apps/web/src/api.ts", "by": "frontend-engineer", "note": null, "at": "2026-12-25T21:24:02Z"}
+{"event": "built", "path": "crates/snag-api/src/main.rs", "by": "backend-engineer", "note": null, "at": "2026-12-25T21:24:03Z"}
+{"event": "verify", "cmd": "python -c \"pass\"", "ok": true, "files": 2, "at": "2026-12-25T21:24:04Z"}
+{"event": "verify", "cmd": "python -c \"pass\"", "ok": true, "files": 3, "at": "2026-12-25T21:24:04Z"}
+{"event": "blocked", "path": "apps/web/package.json", "by": "frontend-engineer", "note": "waiting on the generated API client", "at": "2026-12-25T21:24:05Z"}
+{"event": "sync", "head": "6e18695", "counts": {"planned": 2, "claimed": 1, "ondisk": 2, "built": 1, "verified": 5, "blocked": 1}, "unplanned": 1, "dataIssues": 3, "at": "2026-12-25T21:24:06Z"}
