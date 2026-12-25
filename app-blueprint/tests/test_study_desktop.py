@@ -1164,6 +1164,72 @@ class PageTest(Project):
         self.assertEqual(keys(records, "desktop.ipc"), ["x"])
         self.assertEqual(keys(records, "desktop.process"), ["renderer:ui/p.html"])
 
+    RUN = "ipcMain.on('live')"
+    NOT = "ipcMain.on('dead'); y = {sandbox: false}; fetch('/api/dead')"
+
+    def test_only_what_a_browser_runs_is_read(self):
+        run, dead = f"<script>{self.RUN}</script>", f"<script>{self.NOT}</script>"
+        for page in (f'<script src="https://h.example.test/a.js">{self.NOT}</script>', f"<script src>{self.NOT}</script>",
+                     f"<script SRC=''>{self.NOT}</script>", f'<script data-type="text/javascript" type="text/plain">{self.NOT}</script>',
+                     f"<script type='importmap'>{self.NOT}</script>", f"<script type=text/babel>{self.NOT}</script>",
+                     f"<script type='text/javascript; charset=utf-8'>{self.NOT}</script>", f"<script type=json type=module>{self.NOT}</script>",
+                     f"<script language=vbscript>{self.NOT}</script>", f"<script nomodule>{self.NOT}</script>",
+                     f"<script id=__NEXT_DATA__>{self.NOT}</script>", f"<style>/* {dead} */</style>",
+                     *(f"<{n}>{dead}</{n.upper()} >" for n in ("textarea", "title", "noscript", "xmp", "iframe", "noembed",
+                                                              "noframes", "template")),
+                     f"<template><template></template>{dead}</template>", f"<title></style>{dead}</title>",
+                     f"<div data-x='{dead}'>", f'<div a=1 data-x = "{dead}" b>', f"<!-- {dead} -->", f"<!-- {dead} --!>",
+                     f"<!-- a > {dead} -->", f"<p title='<!--'>", "<p title=\"<textarea>\">", "<p title='<script>'>",
+                     "<p it's>", "<p a=b'c>", "<p a='>' b=\"it's\">", "<!doctype html>", "<?xml version='1.0'?>", "</p a='<!--'>",
+                     "<!-->", "<!--->", "<!---->", "a < b <3 </>", "<br/>", "<title/></title>", "<svg><title/><style/></svg>",
+                     "<svg><title>a</title></svg>", "</template>", "</svg>", "<svg/>"):
+            with self.subTest(page=page):
+                cov, records = self.page(page + run)
+                self.assertEqual(facts(records), [("ipc", "live"), ("process", "renderer:ui/p.html")])
+                self.assertEqual(keys(records, "web.api-call"), [])
+                self.assertEqual({(r["coverage"], *r["limitations"]) for r in records}, {("complete",)})
+        for tag in ("<script data-type='x'>", "<script data-src='a.js'>", "<script type>", "<script type=''>",
+                    "<script type=module>", "<script type=\"Text/JavaScript\">", "<script type='&#109;odule'>",
+                    "<script type='application/x-javascript'>", "<script language=JavaScript>", "<script a='>'>",
+                    "<script a=\"<!--\">", "<script/type=module>", "<script\n>", "<script type=module nomodule>",
+                    "<script type=module type=json>", "<script xtype=json x-src=b>", "<script a='type=json'>"):
+            with self.subTest(tag=tag):
+                cov, records = self.page(f"{tag}{self.RUN}; fetch('/api/x')</script>")
+                self.assertEqual(facts(records), [("ipc", "live"), ("process", "renderer:ui/p.html")])
+                self.assertEqual({(r["coverage"], *r["limitations"]) for r in records}, {("complete",)})
+        self.assertEqual(facts(self.page(run + "<plaintext>" + dead)[1]),
+                         [("ipc", "live"), ("process", "renderer:ui/p.html")])
+
+    def test_what_a_tag_loads(self):
+        for tag, there in (("type=text/plain src=a.js", False), ("nomodule src=a.js", False), ("type=module src=a.js", True),
+                           ("data-src=b.js src=a.js", True), ("src=a.js src=b.js", True), ("src = 'a.js'", True),
+                           ("a='src=b.js' src=a.js", True), ("src='\na\n.js '", True),
+                           ("src='" + "a/../" * 500 + "a.js'", None), ("src='data:," + "x" * 3000 + "'", "url")):
+            with self.subTest(tag=tag):
+                cov, records = self.page(f"<script {tag}></script>", **{"ui/a.js": "", "ui/b.js": ""})
+                self.assertEqual("renderer:ui/a.js" in keys(records, "desktop.process"), there is True)
+                self.assertNotIn("renderer:ui/b.js", keys(records, "desktop.process"))
+                self.assertEqual(cov["notes"], [desktop.LEFT[there or "built"].format(1)] if there in (None, "url") else [])
+
+    def test_a_page_that_can_not_be_followed(self):
+        run = f"<script>{self.RUN}; fetch('/api/x')</script>"
+        for page in (run + "<!-- <script>", run + "<div a='", run + "<div", run + "<title>", run + "<template>",
+                     f"<script>{self.RUN}; fetch('/api/x')", run + "<script src=\"a.js", run + "<!x",
+                     f"<svg><script>{self.RUN}; fetch('/api/x')</script></svg>", run + "<svg>",
+                     f"<script>{self.RUN}; fetch('/api/x'); /* <!-- <script> </script> --> */</script>"):
+            with self.subTest(page=page):
+                _, records = self.page(page)
+                self.assertEqual(facts(records), [("ipc", "live"), ("process", "renderer:ui/p.html")])
+                self.assertEqual(keys(records, "web.api-call"), ["ANY /api/x"])
+                for r in records:
+                    if r["kind"] != "desktop.package":
+                        self.assertEqual((r["coverage"], desktop.ODD_PAGE in r["limitations"]), ("partial", True), r)
+
+    def test_a_module_of_a_page_has_no_html_comments(self):
+        _, records = self.page("<script type=module>a<!--b; ipcMain.on('x')</script><script>a\n<!--b; ipcMain.on('y')\n"
+                               "ipcMain.on('z')</script>")
+        self.assertEqual(keys(records, "desktop.ipc"), ["x", "z"])
+
     def test_places_in_a_page_of_several_scripts(self):
         _, records = self.page('<html>\n<script>\nipcRenderer.send("x")\n</script>\n\n\n<script type="module">\n'
                                'ipcRenderer.send("y")</script>\n\n<script>\n\nipcRenderer.send("z")</script>\n')
@@ -1326,7 +1392,7 @@ class CodeTest(Project):
         _, records = self.app({"package.json": package(), "p.html": "<script>a = `</script><script>ipcMain.on('x')"
                                "</script><script>contextBridge.exposeInMainWorld('w', {a: 1,</script><script>b: 2})"})
         self.assertEqual(facts(records), [("exposed-api", "w.a"), ("ipc", "x"), ("process", "renderer:p.html")])
-        self.assertEqual(one(records, "desktop.exposed-api")["limitations"], [desktop.CUT_OBJECT])
+        self.assertEqual(one(records, "desktop.exposed-api")["limitations"], [desktop.CUT_OBJECT, desktop.ODD_PAGE])
 
     def test_the_whole_name_before_a_colon(self):
         for text in ('args = { "no-sandbox": false }', "args = { 'x-contextIsolation': !1 }", "z = [b ? sandbox:!1, 2]",
@@ -1754,10 +1820,12 @@ REGEX_CASES = {
     "desktop._TEMPLATE": _L,
     "desktop._PATTERN": [("[", "a", "]")],
     "desktop._QUOTED": _L,
-    "desktop._SCRIPT_OPEN": [("<script", "a", ">"), ("<!--", "-", ">")],
-    "desktop._SCRIPT_CLOSE": [("</script", "a", ">")],
-    "desktop._SCRIPT_TYPE": [("type", " ", "="), ("type=", "a", '"')],
-    "desktop._SCRIPT_SRC": [("src", " ", "="), ('src="', "a", '"'), ("src=", "a", ">")],
+    "desktop._TAG": [("<", "a", ">"), ("</", "/", "a"), ("<", "<", "!--")],
+    "desktop._COMMENT_END": [("-", "-", ">"), ("--", "!", ">")],
+    "desktop._TEXT_END": [("</script", "a", ">"), ("</", "/", "title>")],
+    "desktop._SCRIPT_OPEN": [("<script", "a", ">")],
+    "desktop._NAME_END": [("a", "a", "=")],
+    "desktop._VALUE_END": [("a", "a", ">")],
     "asar._BAD_CHAR": [("a", "a", "/")],
     "asar._DRIVE": [("a", "a", ":")],
 }
@@ -1766,7 +1834,8 @@ HAND_CASES = ['contextBridge.exposeInMainWorld("a",{', 'contextBridge.exposeInMa
               'contextBridge.exposeInMainWorld("a",{b:/[', 'contextBridge.exposeInMainWorld("a"/*', "=/[", "webPreferences:{",
               'webPreferences:{preload:/["', 'ipcMain.on("a" /*', "registerSchemesAsPrivileged([", "`${`${", "sandbox:false/*",
               "if(a)/", "a++/[", "{webPreferences:{preload:" + "(" * 1000 + "'x'" + ")" * 1000 + "}},", "{,sandbox:false,/**/", "(", "`${", "/*", "'\n",
-              "<script", "<script>", '<script src="a.js">']
+              "<script", "<script>", '<script src="a.js">', "<script src=a.js></script>", "<a b='", "<a b=''>", "<b>",
+              "<!--", "<!-- --!>", "<title></style>", "<script><!--<script></script>", "<a ", "<svg><title/>", "<a b"]
 
 
 def compiled():
@@ -1886,7 +1955,7 @@ class LinearTest(Project):
         """The largest file the lane reads, through the whole lane, and how far it runs past a time limit."""
         for i, piece in enumerate(HAND_CASES):
             text = ('ipcMain.on("z");\n' + piece * (FIVE_MIB // len(piece) + 1))[:FIVE_MIB]
-            name = "a.html" if i >= len(HAND_CASES) - 3 else "a.js"
+            name = "a.html" if i >= HAND_CASES.index("<script") else "a.js"
             path = FA.make_asar(self.tmp / "in" / f"{i}.asar", {"package.json": package(), name: text})
             for limit in (300, 1):
                 with self.subTest(piece=piece[:30], limit=limit):

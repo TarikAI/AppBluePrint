@@ -48,6 +48,7 @@ STOPPED = "the reading stopped inside a file; not all of its records are stored"
 DEEPER = "{} app.asar files lie deeper in the folder and were not read"
 NOT_IN_APP = "this file was not found in the app"
 STRAY_SCRIPT = "the page also names a script by a path that leads out of the app; it was left out"
+ODD_PAGE = "the page could not be followed to its end; more scripts are possible, and one here may not run"
 STRAY_MAIN = "main names a file by a path that leads out of the app; it was left out"
 DEPENDENCY = "this belongs to a dependency of the app (node_modules), not to the app itself"
 SIDE_NAMED = "the side is told by a webPreferences object that names this file as preload script"
@@ -109,16 +110,19 @@ _PATTERN = re.compile(r"[\\\n\r\u2028\u2029/\[\]]")  # what matters inside a reg
 _QUOTED = re.compile(r'''["'\\\n\r]''')
 _JUMP = re.compile(r"[(){}\[\],]")                # ... while a value of an object is skipped
 _CHOICE = re.compile(r"\|\||[?:(){}\[\]]")          # what matters while a value is split at ?: and ||
-_SCRIPT_OPEN = re.compile(r"(?i)<(?:!--|script(?=[\s/>]))")
-_SCRIPT_CLOSE = re.compile(r"(?i)</script(?=[\s/>])")
-_SCRIPT_TYPE = re.compile(r'''(?i)type\s{0,8}=\s{0,8}["']?([A-Za-z0-9.+/-]{0,80})''')
-_SCRIPT_SRC = re.compile(r'''(?i)src\s{0,8}=\s{0,8}(?:"([^"\n]{0,2048})"|'([^'\n]{0,2048})'|([^\s"'<>]{1,2048}))''')
+_TAG = re.compile(r"<(?:!--|[!?]|/?[A-Za-z][^\s/>]{0,64})")
+_COMMENT_END = re.compile(r"--!?>")
+_TEXT_END = re.compile(r"(?i)</(script|style|textarea|title|noscript|xmp|iframe|noembed|noframes)(?=[\s/>])")
+_SCRIPT_OPEN = re.compile(r"(?i)<script(?=[\s/>])")
+_NAME_END = re.compile(r"[\s/>=]")                 # what ends the name of an attribute ...
+_VALUE_END = re.compile(r"[\s>]")                  # ... and its value without quotes
 UPDATERS = {"electron-updater": "The app updates itself with electron-updater.",
             "autoUpdater": "The app sets the address autoUpdater asks for updates."}
-_TAG_MAX = 8192
+_TEXT_ONLY = ("script", "style", "textarea", "title", "noscript", "xmp", "iframe", "noembed", "noframes")
+_ASKED = ("src", "type", "language", "nomodule", "id")    # the attributes of a <script> that matter
 _BLANK = "".join(map(chr, range(33)))    # what a browser cuts off an address ...
 _BREAKS = dict.fromkeys(map(ord, "\t\n\r"))  # ... and leaves out inside it
-_VALUE_MAX = 2048        # characters of the value of preload
+_VALUE_MAX = 2048        # characters of the value of preload, and of src
 _BRANCHES = 32           # steps while it is split
 _ENDINGS = ("", ".js", ".json", ".node")            # what Node tries behind a name
 _PATH_MODULES = tuple(f"require({q}{name}{q})" for q in "\"'" for name in ("path", "node:path"))
@@ -138,8 +142,9 @@ _OPERATORS = ("typeof", "case", "in", "of", "delete", "void", "instanceof", "new
               "await", "extends")                        # ... nor behind one of these; some can be names, too
 _SIGNS = frozenset("@%=?#;:,&")    # a name without any of them holds no credential jsscan.mask knows
 _SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
-_SCRIPT_TYPES = ("", "module", "text/javascript", "application/javascript", "text/ecmascript",
-                 "application/ecmascript", "text/babel")
+_SCRIPT_TYPES = frozenset(f"{top}/{x}{sub}" for top in ("text", "application") for x in ("", "x-")
+                          for sub in ("javascript", "ecmascript")) \
+    | {"text/jscript", "text/livescript"} | {f"text/javascript1.{n}" for n in range(6)}
 
 
 # ------------------------------------------------------------------------------------------------ the target
@@ -414,6 +419,7 @@ class _File:
         self.facts = {}          # kind -> {parts: (offset, spans, limitations)}; _record() makes the texts of parts
         self.over = set()        # the kinds that have more facts than are kept
         self.html = path.lower().endswith(PAGES)
+        self.odd = False         # a page whose tags could not be followed
         self.code = None         # the _Code of its JavaScript
         self.work = 0            # characters of object literals that may still be read
         self.steps = 0           # characters of the values of preload that may still be looked at
@@ -575,7 +581,9 @@ class _File:
     def emit(self, kind, key, claim, data, limitations=(), **place):
         if _dependency(self.path) or (kind == "desktop.process" and _dependency(key.partition(":")[2])):
             limitations = (*limitations, DEPENDENCY)
-        partial = self.replaced or not {CUT_OBJECT, UNSURE, MORE, STRAY_SCRIPT}.isdisjoint(limitations)
+        if self.odd:
+            limitations = (*limitations, ODD_PAGE)
+        partial = self.replaced or not {CUT_OBJECT, UNSURE, MORE, STRAY_SCRIPT, ODD_PAGE}.isdisjoint(limitations)
         self.em.emit(kind, key, claim, path=self.stored, digest=self.digest, data=data,
                      limitations=tuple(limitations) + ((safety.UTF8_NOTE,) if self.replaced else ()),
                      coverage="partial" if partial else "complete", **place)
@@ -1531,33 +1539,40 @@ def _scheme(f, scheme, offset, spans, limits=()):
 
 # ------------------------------------------------------------------------------------------------ pages
 
+class _Odd:
+    """em for the web facts of a page that could not be followed: each record is partial and says why."""
+
+    def __init__(self, em):
+        self._em = em
+
+    def __getattr__(self, name):
+        return getattr(self._em, name)
+
+    def emit(self, *args, limitations=(), coverage=None, **more):
+        self._em.emit(*args, limitations=(*limitations, ODD_PAGE), coverage="partial", **more)
+
+
 def _page(f, preloads):
     """The page itself, the scripts it loads, and its inline scripts, read like any JavaScript."""
     f.secrets()
-    text, code, pos, inline = f.text, [], 0, []
-    end, stray = 0, False
-    for g, m in f.matches(_SCRIPT_OPEN):
-        if g < end:
+    text, code, pos, inline, modules = f.text, [], 0, [], []
+    stray, named = False, 0
+    for offset, attributes, start, end in _scripts(f):
+        kind = _script_kind(attributes)
+        if kind is None:
             continue
-        if m.group(0) == "<!--":  # as a browser reads it: "<!-->" and "<!--->" are whole ones
-            end = text.find("-->", g + 2)
-            if end < 0:
-                break
-            continue
-        close = text.find(">", g)
-        if close < 0:
-            break
-        found = _SCRIPT_CLOSE.search(text, close + 1)
-        end = found.start() if found else len(text)
-        tag = text[g:min(close + 1, g + _TAG_MAX)]
-        stray = _loads(f, tag, g) or stray
-        kind = _SCRIPT_TYPE.search(tag)
-        if "__NEXT_DATA__" in tag or (kind and kind.group(1).lower() not in _SCRIPT_TYPES):
-            continue
-        code += [_spaces(text[pos:close + 1]), text[close + 1:end]]
-        pos = end
-        if text[close + 1:end].strip():
-            inline.append((close + 1, end))
+        if "src" in attributes:  # then a browser does not run what the element holds
+            named += 1
+            if named > FACTS_MAX:
+                f.more("desktop.process", 1)
+            else:
+                stray = _loads(f, attributes["src"], offset) or stray
+        elif text[start:end].strip():
+            code += [_spaces(text[pos:start]), text[start:end]]
+            pos = end
+            if kind == "module":
+                modules.append(len(inline))
+            inline.append((start, end))
     if safety.scrub(f.stored)[1]:
         f.leave("secret")
     elif _unfit(f.stored):
@@ -1568,13 +1583,14 @@ def _page(f, preloads):
         owner = "A dependency of the app" if _dependency(f.path) else "The app"
         f.emit("desktop.process", f"renderer:{f.stored}", f"{owner} has the page {f.stored}.", {},
                (STRAY_SCRIPT,) if stray else ())
-    jsscan.framework_markers(f.text, f.stored, f.digest, f.em, source="html", replaced=f.replaced)
+    em = _Odd(f.em) if f.odd else f.em
+    jsscan.framework_markers(f.text, f.stored, f.digest, em, source="html", replaced=f.replaced)
     if inline:
-        _facts(f, "".join(code) + _spaces(text[pos:]), inline, preloads)
+        _facts(f, "".join(code) + _spaces(text[pos:]), inline, preloads, frozenset(modules))
     f.flush()
     for start, end in inline:
         f.em.budget.check_time()
-        f.leave("route", jsscan.analyze(text[start:end], f.stored, f.digest, f.em, embedded=True, replaced=f.replaced,
+        f.leave("route", jsscan.analyze(text[start:end], f.stored, f.digest, em, embedded=True, replaced=f.replaced,
                                         source="html", markers=False))
 
 
@@ -1582,20 +1598,129 @@ def _spaces(text):
     return "\n".join(" " * len(piece) for piece in text.split("\n"))
 
 
-def _loads(f, tag, offset):
-    """The script a <script src> names, when it is a file of the app. True when its path leads out of the app."""
-    for m in _SCRIPT_SRC.finditer(tag):
-        if tag[m.start() - 1:m.start()].isspace() or tag[m.start() - 1:m.start()] in ("\"", "'", "/"):
-            break
-    else:
-        return
-    k = next(i for i in (1, 2, 3) if m.group(i) is not None)
-    value, s, e = m.group(k), offset + m.start(k), offset + m.end(k)
-    address = html.unescape(value).strip(_BLANK).translate(_BREAKS)  # as a browser reads it
-    path = address.split("#", 1)[0].split("?", 1)[0]
+def _scripts(f):
+    """[(offset, attributes, start, end)] of the script elements of a page that a browser reads as such, start to end
+    being what they hold. Not one inside a comment, an attribute, a <template> or an element that holds only text. Sets
+    f.odd when the page can not be followed: something is not closed, or is nested in a way this does not read."""
+    text, i, out, steps = f.text, 0, [], 0
+    drawing, templates = 0, 0  # how many <svg> or <math>, and <template>, are open
+    while True:
+        steps += 1
+        if not steps % 256:
+            f.em.budget.check_time()
+        m = _TAG.search(text, i)
+        if m is None:
+            f.odd = f.odd or bool(drawing or templates)
+            return out
+        g, i, name = m.start(), m.end(), m.group()[1:].lower()
+        if name == "!--":
+            i = _comment_end(text, g)
+        elif name in ("!", "?"):
+            i = text.find(">", i) + 1
+        else:
+            close, attributes = text.find(">", i), {}
+            if name == "script" or text.find('"', i, close) >= 0 or text.find("'", i, close) >= 0:
+                attributes, close = _attributes(text, i, f.em.budget.check_time)
+            i = close + 1
+        if not i:  # it has no end
+            f.odd = True
+            return out
+        whole = text[i - 2] == "/"
+        if name in ("svg", "math"):
+            drawing += not whole
+        elif name in ("/svg", "/math"):
+            drawing = max(0, drawing - 1)
+        elif name == "template":
+            templates += 1
+        elif name == "/template":
+            templates = max(0, templates - 1)
+        elif name == "plaintext":
+            return out
+        elif name in _TEXT_ONLY and not (drawing and (whole or name in ("title", "style"))):
+            start, end = i, i
+            while True:
+                m = _TEXT_END.search(text, end)
+                if m is None or m.group(1).lower() == name:
+                    break
+                end = m.end()
+            i = m.start() if m else len(text)
+            f.odd = f.odd or m is None
+            if name == "script" and not templates:
+                out.append((g, attributes, start, i))
+                inner = text.find("<!--", start, i)
+                if drawing or (inner >= 0 and _SCRIPT_OPEN.search(text, inner, i)):  # </script> may not end it here
+                    f.odd = True
+
+
+def _comment_end(text, start):
+    """Behind the comment that begins at start, as a browser reads it ("<!-->" and "<!--->" are whole ones), or 0."""
+    m = _COMMENT_END.search(text, start + 2)
+    if m and m.group() == "--!>" and m.start() < start + 4:
+        m = _COMMENT_END.search(text, start + 4)
+    return m.end() if m else 0
+
+
+def _attributes(text, i, tick):
+    """({name: (value, its start, its end, start of the name)}, place of the '>') of the tag whose name ends at i; the
+    place is -1 when the tag has no end. Only the attributes in _ASKED are kept, the first of each name."""
+    out, size, steps = {}, len(text), 0
+
+    def skip(i, signs=""):
+        while i < size and (text[i].isspace() or text[i] in signs):
+            i += 1
+        return i
+    while True:
+        steps += 1
+        if not steps % 1024:
+            tick()
+        i = skip(i, "/")
+        if text[i:i + 1] in ("", ">"):
+            return out, i if i < size else -1
+        name = i
+        m = _NAME_END.search(text, i + 1)
+        if m is None:
+            return out, -1
+        end = m.start()
+        start = stop = i = skip(end)
+        if text[i:i + 1] == "=":
+            start = stop = i = skip(i + 1)
+            quote = text[i:i + 1]
+            if quote in ("\"", "'"):
+                start, stop = i + 1, text.find(quote, i + 1)
+                i = stop + 1
+            elif quote != ">":
+                m = _VALUE_END.search(text, i)
+                stop = i = m.start() if m else -1
+            if stop < 0:
+                return out, -1
+        if end - name <= 8 and text[name:end].lower() in _ASKED:
+            out.setdefault(text[name:end].lower(), (text[start:stop], start, stop, name))
+
+
+def _script_kind(attributes):
+    """"module", "script", or None for an element whose text a browser with modules does not run."""
+    if attributes.get("id", ("",))[0] == "__NEXT_DATA__":
+        return None
+    kind = html.unescape(attributes["type"][0]).strip().lower() if "type" in attributes else ""
+    if "type" not in attributes and attributes.get("language", ("",))[0]:
+        kind = "text/" + attributes["language"][0].lower()
+    if kind == "module":
+        return kind
+    return "script" if (not kind or kind in _SCRIPT_TYPES) and "nomodule" not in attributes else None
+
+
+def _loads(f, source, offset):
+    """The script a <script src> names, when it is a file of the app. True when its path leads out of the app. source:
+    the attribute, as _attributes() gives it."""
+    value, s, e, attribute = source
     if f.secret(s, e):
         f.leave("secret")
         return False
+    if len(value) > _VALUE_MAX:
+        f.leave("url" if ":" in value[:64].partition("/")[0] else "built")
+        return False
+    address = html.unescape(value).strip(_BLANK).translate(_BREAKS)  # as a browser reads it
+    path = address.split("#", 1)[0].split("?", 1)[0]
     if not path:
         return False
     name, rooted = _decoded(path), path.startswith("/")
@@ -1616,6 +1741,6 @@ def _loads(f, tag, offset):
     if place[1]:
         f.app.loaded.add(place[0])
     at = s + value.find(path)
-    f.process("renderer", place[0], place[1], offset, [(offset, offset + len("<script")), (offset + m.start(), s)]
+    f.process("renderer", place[0], place[1], offset, [(offset, offset + len("<script")), (attribute, s)]
               + ([(at, at + len(path))] if at >= s else []))
     return False
