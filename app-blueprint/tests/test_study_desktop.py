@@ -970,9 +970,9 @@ class ScriptTest(Project):
         self.assertEqual(keys(records, "desktop.process"), ["main:dist/main/index.js", "preload:dist/preload/index.js"])
         self.assertEqual([one(records, "desktop.ipc", k)["data"]["side"] for k in "xy"], ["preload", "renderer"])
 
-    def test_a_file_of_the_app_may_have_any_name(self):
-        _, records = self.js(window(f"preload: '{EMAIL}.js'"), **{f"{EMAIL}.js": ""})
-        self.assertEqual(keys(records, "desktop.process"), [f"preload:{EMAIL}.js"])
+    def test_a_file_of_the_app_named_like_an_address_is_no_name(self):
+        cov, records = self.js(window(f"preload: '{EMAIL}.js'"), **{f"{EMAIL}.js": ""})
+        self.assertEqual((keys(records, "desktop.process"), cov["notes"]), ([], [desktop.LEFT["built"].format(1)]))
 
     def test_a_choice_shows_the_literal_that_was_used(self):
         _, records = self.js(window("preload: dev ? canary('other-canary') : 'p.js'"), **{"p.js": ""})
@@ -1062,13 +1062,13 @@ class PageTest(Project):
         cases = [('src="a.js"', "ui/a.js", True), ("src='./a.js?v=1#x'", "ui/a.js", True), ("src=b/c.js", "ui/b/c.js", True),
                  ('src="../root.js"', "root.js", True), ('src="/root.js"', "root.js", True), ('defer src="g.js"', "ui/g.js",
                                                                                               False),
-                 ('src="https://cdn.example.test/x.js"', None, None), ('src="//cdn.example.test/x.js"', None, None),
+                 ('src="https://cdn.example.test/x.js"', None, "note"), ('src="//cdn.example.test/x.js"', None, "note"),
                  ('src="noext"', "ui/noext", False), ('src="fold"', "ui/fold", False), ('src="bare"', "ui/bare", True),
                  ('src="a%20b.js"', "ui/a b.js", True), ('src="%c3%A9.js"', "ui/é.js", True), ('src="%2e%2E/root.js"',
                                                                                                "root.js", True),
                  ('src="a%2520c.js"', "ui/a%20c.js", True), ('src="a%20c.js"', "ui/a c.js", False),
                  ('src="a%zz.js"', "ui/a%zz.js", False), ('src="a%0Ab.js"', None, "note"),
-                 ('src=""', None, None), ('a="b"src="a.js"', "ui/a.js", True), ('src="app://x/y.js"', None, None), ('data-src="a.js"', None, None),
+                 ('src=""', None, None), ('a="b"src="a.js"', "ui/a.js", True), ('src="app://x/y.js"', None, "note"), ('data-src="a.js"', None, None),
                  ('src="../../x.js"', None, "note"), (f'src="{EMAIL}/x.js"', None, "note"),
                   ('src="file:///x/a.js"', None, "note"), ('src="C:/x/a.js"', None, "note")]
         for tag, path, there in cases:
@@ -1242,6 +1242,14 @@ SECRETS = dict(FT.SECRETS, **{"url-password": "https" + "://svc:" + PASSWORD + "
 PEM_LINE = next(line for line in SECRETS["private-key"].split("\n") if "-----" not in line)
 
 
+# credentials no pattern of the engine knows, as they stand in a name
+CREDENTIALS = [form.replace("PW", PASSWORD) for form in (
+    "mysql://root:PW" + "@localhost/db", "root:PW" + "@10.0.0.5", "login?token=PW", "password=PW", "sid=PW;a",
+    "https://h.example.test/x?token=PW", "/api;jsessionid=PW", "redis://u:PW" + "@cache", "ftp://u:PW" + "@host/m.js",
+    "redis://:PW" + "@cache", "x%3Fa%3DPW", "root%3APW%40db", "root%253APW%2540db", "/a%3bs%3dPW", "/a?PW", "/a#PW",
+    "a b=PW", "lib/root:PW" + "@h/../m.js", "?a[b]=PW", "http://h.example.test/#PW")]
+
+
 def pieces(name):
     """What of a secret must never be stored: a private key's body line, else the whole value and its tail."""
     if name == "private-key":
@@ -1266,7 +1274,7 @@ class PrivacyTest(Project):
             window(f"preload: {q}{secret}{q}"), window(f"preload: path.join(__dirname, {q}{secret}{q}, 'p.js')"),
             f"nodeIntegration: true, /* {secret} */ x; ipcMain.on('beside'); // {secret}",
             f"require('electron-updater/{js}')"])
-        flat = secret.replace("\n", " ").replace("/", "_").replace(PASSWORD, "x")  # no pattern knows it in a file name
+        flat = "x" if PASSWORD in secret else secret.replace("\n", " ").replace("/", "_")  # no pattern knows it there
         return {"package.json": json.dumps({"name": secret, "version": secret, "main": secret,
                                             "dependencies": {secret: "1", "good": secret}}),
                 "m.js": script, f"{flat[:200]}.js": "ipcMain.on('named')",
@@ -1297,6 +1305,83 @@ class PrivacyTest(Project):
         with self.assertRaises(AssertionError):  # a positive control: the search finds a stored one
             (self.root / ".blueprint/planted.txt").write_text(PEM_LINE, encoding="utf-8")
             self.assertClean("private-key")
+
+    def test_every_credential_that_no_pattern_knows(self):
+        for form in CREDENTIALS:
+            with self.subTest(form=form):
+                files = self.positions(form)
+                self.assertTrue(all(PASSWORD in files[n] for n in ("package.json", "m.js", "p.html")))
+                cov, records = self.app(files)
+                self.assertNotIn(PASSWORD, self.stored())
+                self.assertIn("beside", keys(records, "desktop.ipc"))
+                self.assertEqual(set(keys(records, "desktop.exposed-api")), {"w.ok"})
+                self.assertEqual((keys(records, "desktop.protocol"), keys(records, "desktop.package")), ([], []))
+                self.assertTrue(any("credential-like string" in n for n in cov["notes"]))
+        for doc in ({"version": "1-root:x" + "@h"}, {"version": "b=c"}, {"dependencies": {"root:x" + "@h": 1}},
+                    {"main": "a=b.js"}, {"name": "root:x", "version": "1"}):
+            cov, records = self.app({"package.json": json.dumps(dict({"name": "a"}, **doc))})
+            self.assertEqual(cov["notes"][0] if len(cov["notes"]) == 1 else cov["notes"][-1],
+                             desktop.LEFT["secret"].format(1), doc)
+            self.assertEqual(keys(records, "desktop.process"), [])
+
+    def test_names_that_hold_no_credential_stay(self):
+        names = ["user:created", "app:" + "@scope/x", "password:reset", "token", "a?b", "@scope/pkg", "x=", "a:b:c", "c#",
+                 "a == b", "a = b", "50%", "a%zz", "app://window/open", "a" + "@b", "e: 5% off", "é:ü"]
+        _, records = self.js("\n".join(f"ipcMain.on('{n}');" for n in names)
+                             + "\ncontextBridge.exposeInMainWorld('session', {" + ", ".join(f"'{n}': 1" for n in names) + "})")
+        self.assertEqual(keys(records, "desktop.ipc"), sorted(names))
+        self.assertEqual(keys(records, "desktop.exposed-api"), sorted("session." + n for n in names))
+        for r in records:
+            if r["kind"] == "desktop.ipc":
+                self.assertEqual(r["source"]["excerpt"], f"ipcMain.on('{r['key']}'")
+
+    def test_what_the_excerpt_hides_is_in_no_key(self):
+        cov, records = self.js("contextBridge.exposeInMainWorld('w', { session, 'planted': 1, ok: 2 });\n"
+                               "ipcMain.on(`/a/${f(1)}/planted`); token = 'x' + ipcMain.on('planted');")
+        self.assertEqual(facts(records), [("exposed-api", "w.ok"), ("exposed-api", "w.session")])
+        self.assertNotIn("planted", self.stored())
+        self.assertIn(desktop.LEFT["secret"].format(3), cov["notes"])
+
+    def test_a_web_address_is_no_file_of_the_app(self):
+        for url in ("https://h.example.test/m.js", "//h.example.test/m.js", "app://x/m.js"):
+            cov, records = self.app({"package.json": package(main=url), "m.js": window(f"preload: '{url}'"),
+                                     "p.html": f"<script src='{url}'></script>"})
+            self.assertEqual(facts(records), [("process", "renderer:p.html")], url)
+            local = url.startswith("//")  # of a computer, when Node reads it
+            self.assertEqual(sorted(cov["notes"]), sorted([desktop.LEFT["url"].format(1 if local else 3)]
+                                                          + [desktop.LEFT["local"].format(2)] * local))
+            self.assertIsNone(one(records, "desktop.package")["data"]["main"])
+        cov, records = self.app({"package.json": package(), "p.html": "<script src='data:text/javascript,1'></script>"})
+        self.assertEqual((facts(records), cov["notes"]),
+                         ([("process", "renderer:p.html")], [desktop.LEFT["url"].format(1)]))
+
+    def test_a_name_with_a_character_that_is_not_seen(self):
+        for c in ("\u202e", "\u200b", "\u2066", "\ufeff"):
+            cov, records = self.app({
+                "package.json": json.dumps({"name": "a", "version": "1" + c, "dependencies": {"x" + c: 1}}),
+                "m.js": f"ipcMain.on('a{c}b'); contextBridge.exposeInMainWorld('w', {{ 'k{c}': 1 }}); "
+                        + window(f"preload: '{c}.js'"), f"{c}.js": "", f"p{c}.html": ""})
+            self.assertEqual(facts(records), [], ascii(c))
+            self.assertIn(desktop.LEFT["built"].format(6), cov["notes"])
+
+    def test_a_key_over_200_characters_is_left_out(self):
+        world, member = "w" * 150, "m" * 60
+        cov, records = self.js(f"contextBridge.exposeInMainWorld('{world}', {{ {member}a: 1, {member}b: 2, "
+                               f"{member[:49]}: 3, {member[:50]}: 4 }})")
+        self.assertEqual(keys(records, "desktop.exposed-api"), [world + "." + member[:49]])
+        self.assertEqual(cov["notes"], [desktop.LEFT["long"].format(3)])
+        folder = "/".join(["d" * 90] * 2) + "/"  # 182 characters
+        cov, records = self.app({"package.json": package(main=folder + "x" * 14), folder + "x" * 14: "",
+                                 folder + "p.html": f"<script src='{'a' * 9}'></script><script src='{'a' * 10}'></script>",
+                                 folder + "pppp12.html": ""})
+        self.assertEqual(keys(records, "desktop.process"), ["renderer:" + folder + "a" * 9, "renderer:" + folder + "p.html"])
+        self.assertEqual(cov["notes"], [desktop.LEFT["long"].format(3)])
+        cov, records = self.app({"package.json": json.dumps({"name": "n" * 100, "version": "1" * 100})})
+        r = one(records, "desktop.package")
+        self.assertEqual((r["key"], r["limitations"], cov["notes"]),
+                         ("n" * 100, [desktop.LONG_VERSION], [desktop.LEFT["long"].format(1)]))
+        self.assertEqual(len(one(self.app({"package.json": json.dumps({"name": "n" * 100, "version": "1" * 99})})[1],
+                                 "desktop.package")["key"]), 200)
 
     def test_each_name_left_out_is_counted_once(self):
         k = FT.SECRETS["aws-key"]

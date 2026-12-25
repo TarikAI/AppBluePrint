@@ -16,6 +16,7 @@ import bisect
 import itertools
 import json
 import re
+import unicodedata
 
 from bp import evidence
 from bp.study import asar, jsscan, safety
@@ -45,6 +46,7 @@ NOT_IN_APP = "this file was not found in the app"
 CUT_OBJECT = "the object could not be read to its end; more names are possible"
 UNSURE = "a '/' or a quote before this place can be read in two ways; what is code and what is text may be wrong here"
 NO_VERSION = "package.json gives no version"
+LONG_VERSION = "the version is too long to stand in the key"
 WHY = {"too-large": "a script, page or package.json over 5 MiB was not read",
        "binary": "a script, page or package.json is not text and was not read",
        "malformed": "a package.json or an archive could not be parsed",
@@ -52,7 +54,9 @@ WHY = {"too-large": "a script, page or package.json over 5 MiB was not read",
 LEFT = {  # what was left out: the study note, with its count
     "secret": "{} names that hold a credential-like string were not recorded",
     "local": "{} names that are a path on a computer were not recorded",
+    "url": "{} files named by a web address are no files of the app and were not recorded",
     "built": "{} names that code builds or that can not be a name were not recorded",
+    "long": "{} names were not recorded because their key would be longer than 200 characters",
     "object": "{} exposeInMainWorld calls pass no object written in the call; its names were not read",
     "cut": "{} objects could not be read to their end",
     "unsure": "{} facts that stand in what may be a comment or a string were not recorded",
@@ -61,7 +65,7 @@ LEFT = {  # what was left out: the study note, with its count
     "route": "{} path literals that name a file on a computer were not recorded as routes",
 }
 
-NAME_MAX = 200           # characters of a channel, an API name, a package name
+NAME_MAX = 200           # characters of a channel, an API name, a package name, and of a key (the engine cuts there)
 DEPENDENCIES_BYTES = 3000    # of the names in one record (a record holds 4,096 bytes of data)
 OBJECT_MAX = 1024 * 1024     # characters of one object literal
 SHARE = 4                # members may share bytes; reading more than this many archives' worth stops
@@ -110,6 +114,7 @@ _BEFORE_PATTERN = frozenset("(,=:[!&|?{;+-*%~^<>")    # behind one of them no di
 _CONTROL = ("if", "while", "for", "with")                # a ')' of theirs ends no value
 _OPERATORS = ("typeof", "case", "in", "of", "delete", "void", "instanceof", "new", "throw", "else", "do", "yield",
               "await")
+_SIGNS = frozenset("@%=?#;:,&")    # a name without any of them holds no credential jsscan.mask knows
 _SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
 _SCRIPT_TYPES = ("", "module", "text/javascript", "application/javascript", "text/ecmascript",
                  "application/ecmascript", "text/babel")
@@ -419,8 +424,12 @@ class _File:
             self.leave("local")
             return None
         if not value.strip() or len(value) > NAME_MAX or "${" in value or value != safety.one_line(value) \
-                or any(c in "<>\"'`" for c in value) or jsscan.hide_emails(value) != value:
+                or any(c in "<>\"'`" for c in value):
             self.leave("built")
+            return None
+        why = _unfit(value)
+        if why:
+            self.leave(why)
             return None
         return value
 
@@ -431,21 +440,31 @@ class _File:
         same = (kind, key, json.dumps(data, sort_keys=True))
         if same in self.found:
             return
+        if len(key) > NAME_MAX:  # the engine would cut it, and two names could become one record
+            self.leave("long")
+            return
         if safety.scrub(key)[1]:  # two halves of one, joined by the key
             self.leave("secret")
             return
         self.em.budget.check_time()
-        self.found[same] = (claim, offset, data, limitations)
+        self.found[same] = (claim, offset, data, limitations, spans)
         self.keep += spans
 
     def flush(self, html=False):
-        """Register the copy that holds the matched expressions, then emit the records in text order."""
+        """Register the copy that holds the matched expressions, then emit the records in text order. A name the copy
+        hides, for what it is or for what stands before it, is in no record."""
         self.em.budget.check_time()
-        self.em.text(self.stored, jsscan.excerpt_copy(self.text, self.keep, hide=self.hide, html=html))
+        copy = jsscan.excerpt_copy(self.text, self.keep, hide=self.hide, html=html)
+        self.em.text(self.stored, copy)
+        hidden = {s: e for s, e in self.hide}
         line, at, size = 1, 0, 3 if self.data.startswith(b"\xef\xbb\xbf") else 0
         placed = set()
-        for (kind, key, _), (claim, offset, data, limitations) in sorted(self.found.items(), key=lambda x: x[1][1]):
+        for (kind, key, _), (claim, offset, data, limitations, spans) in sorted(self.found.items(),
+                                                                                key=lambda x: x[1][1]):
             self.em.budget.check_time()
+            if not all(self.shown(copy, s, e, hidden) for s, e in spans[1:]):
+                self.leave("secret")
+                continue
             if self.code is not None and UNSURE not in limitations and self.code.unsure(offset):
                 limitations = (*limitations, UNSURE)
             line += self.text.count("\n", at, offset)
@@ -459,6 +478,19 @@ class _File:
                 where = size
             placed.add((kind, key, line))
             self.emit(kind, key, claim, data, limitations, line=line, col=offset, offset=where)
+
+    def shown(self, copy, s, e, hidden):
+        """True when copy shows [s, e) of the text whole, but for the code of a ${...} that name() hid."""
+        if copy[s:e] == self.text[s:e]:
+            return True
+        while s < e:
+            if s in hidden:
+                s = hidden[s]
+            elif copy[s] != self.text[s]:
+                return False
+            else:
+                s += 1
+        return True
 
     def emit(self, kind, key, claim, data, limitations=(), **place):
         partial = self.replaced or CUT_OBJECT in limitations or UNSURE in limitations
@@ -553,8 +585,9 @@ class _File:
         return None
 
     def process(self, role, stored, there, claim, offset, spans):
-        if not there and (jsscan.hide_emails(stored) != stored or stored != safety.one_line(stored)):
-            self.leave("built")
+        why = "built" if not there and stored != safety.one_line(stored) else _unfit(stored)
+        if why:
+            self.leave(why)
             return
         self.add("desktop.process", f"{role}:{stored}", claim.format(stored), offset, {}, spans,
                  () if there else (NOT_IN_APP,))
@@ -702,7 +735,14 @@ class _File:
         absolute when they begin with '/'."""
         if any(self.secret(s, e) for _, s, e in values):
             return "secret"
-        if any(self.local(v) for v, _, _ in values) or any(v.startswith("/") for v, _, _ in values[:free]):
+        if any(self.local(v) for v, _, _ in values):
+            return "local"
+        if any(_url(v) for v, _, _ in values):
+            return "url"
+        why = next(filter(None, (_unfit(v.replace("${__dirname}", "")) for v, _, _ in values)), None)
+        if why:
+            return why
+        if any(v.startswith("/") for v, _, _ in values[:free]):
             return "local"
         if any("${" in v for v, _, _ in values):
             return "built"
@@ -770,6 +810,36 @@ class _File:
             else:
                 i += 1
         return stop, False
+
+
+def _url(value):
+    return "://" in value
+
+
+def _unfit(value):
+    """Why value, a name as it stands in quotes in a text, may not be stored, or None: "built" for one with an e-mail
+    address or a character nobody sees (U+202E), "secret" for one that may hold a credential: what jsscan hides in an
+    excerpt, "text:text@", an '=' behind a '?', "name=value". It is looked at with its %XX decoded too."""
+    if not value.isascii() and any(unicodedata.category(c) == "Cf" for c in value):
+        return "built"
+    if _SIGNS.isdisjoint(value):
+        return None
+    if jsscan.hide_emails(value) != value:
+        return "built"
+    for _ in range(4):
+        quoted = f'"{value}"'
+        colon, at = value.find(":", 1), value.rfind("@")
+        if jsscan.excerpt_copy(quoted, [(0, len(quoted))]) != quoted or (colon > 0 and at > colon + 1) \
+                or "=" in value.partition("?")[2]:
+            return "secret"
+        for i, c in enumerate(value):
+            if c == "=" and i and not value[i - 1].isspace() and value[i - 1] not in "=!<>" \
+                    and value[i + 1:i + 2].strip("=>"):
+                return "secret"
+        value, before = _decoded(value), value
+        if value == before:
+            break
+    return None
 
 
 def _dotted(expression):
@@ -1094,15 +1164,23 @@ def _package(f, preloads):
         raise ValueError("package.json is not an object")
     held = [t[s:e] for t in (f.text, decoded) for s, e, _ in safety.Prepared(t).secret_spans()]
 
+    def address(value):
+        """True, and counted, for a main that is a web address."""
+        if _url(value) and not f.local(value):
+            f.leave("url")
+            return True
+        return False
+
     def clean(value, most=NAME_MAX):
         """value when it may be stored as a name; else None, counted."""
         if safety.scrub(value)[1] or any(json.dumps(value, ensure_ascii=False) in t for t in held):
             f.leave("secret")
         elif len(value) <= 4096 and (f.local(value) or value.startswith("/")):
             f.leave("local")
-        elif not value.strip() or len(value) > most or value != safety.one_line(value) \
-                or jsscan.hide_emails(value) != value:
+        elif not value.strip() or len(value) > most or value != safety.one_line(value):
             f.leave("built")
+        elif _unfit(value):
+            f.leave(_unfit(value))
         else:
             return value
         return None
@@ -1111,7 +1189,7 @@ def _package(f, preloads):
         return clean(safety.clean_text(value)) if isinstance(value, str) and value else None
 
     raw = doc.get("main") if isinstance(doc.get("main"), str) else ""
-    name, version, main = text(doc.get("name")), text(doc.get("version")), text(raw.replace("\\", "/"))
+    name, version, main = text(doc.get("name")), text(doc.get("version")), None if address(raw) else text(raw.replace("\\", "/"))
     listed = doc.get("dependencies")
     names, size, over = [], 0, 0
     for i, dependency in enumerate(sorted(listed) if isinstance(listed, dict) else ()):
@@ -1125,6 +1203,12 @@ def _package(f, preloads):
         if dependency is not None:
             names.append(dependency)
     limits = () if version else (NO_VERSION,)
+    if name and version and _unfit(f"{name}@{version}") == "secret":  # the two halves of one
+        f.leave("secret")
+        name = None
+    if name and version and len(name) + 1 + len(version) > NAME_MAX:
+        f.leave("long")
+        version, limits = None, (LONG_VERSION,)
     if over:
         f.leave("names", over)
         limits += (f"{over} more dependency names not kept",)
@@ -1142,6 +1226,10 @@ def _package(f, preloads):
             f.leave("built")
         elif safety.scrub(place[0])[1]:
             f.leave("secret")
+        elif _unfit(place[0]):
+            f.leave(_unfit(place[0]))
+        elif len("main:") + len(place[0]) > NAME_MAX:
+            f.leave("long")
         else:
             f.emit("desktop.process", f"main:{place[0]}", f"The main process runs {place[0]}.", {},
                    () if place[1] else (NOT_IN_APP,), excerpt=safety.clean_text(raw))
@@ -1256,8 +1344,9 @@ def _facts(f, text, parts, preloads):
                 a, b = start + s + a, start + s + b
                 _scheme(f, f.name(value, a, b, quote), start + s, [(g, start), (start + s, a), (a, b)], limits)
     for g, m in f.calls(_UPDATER):
+        end = g + m.group(0).index("electron-updater") + len("electron-updater")  # not the path behind it
         f.add("desktop.updater", "electron-updater", "The app updates itself with electron-updater.", g, {},
-              [(g, g + len(m.group(0)))])
+              [(g, end + (text[end] in "\"'`"))])
     for g, m in f.calls(_FEED):
         f.add("desktop.updater", "autoUpdater", "The app sets the address autoUpdater asks for updates.", g, {},
               [(g, g + len(m.group(0)))])
@@ -1292,6 +1381,10 @@ def _page(f, preloads):
     f.secrets()
     if safety.scrub(f.stored)[1]:
         f.leave("secret")
+    elif _unfit(f.stored):
+        f.leave(_unfit(f.stored))
+    elif len("renderer:") + len(f.stored) > NAME_MAX:
+        f.leave("long")
     else:
         f.emit("desktop.process", f"renderer:{f.stored}", f"The app has the page {f.stored}.", {})
     jsscan.framework_markers(f.text, f.stored, f.digest, f.em, source="html", replaced=f.replaced)
@@ -1345,10 +1438,16 @@ def _loads(f, tag, offset):
     if f.secret(s, e):
         f.leave("secret")
         return
-    if not path or path.startswith("//") or (":" in path and not f.local(path)):
-        return  # another place, not a file of the app
+    if not path:
+        return
     if f.local(path):
         f.leave("local")
+        return
+    if path.startswith("//") or ":" in path.partition("/")[0]:
+        f.leave("url")
+        return
+    if _unfit(path):
+        f.leave(_unfit(path))
         return
     here, name = f.stored_folder(), _decoded(path)
     place = f.resolve(("", here) if path.startswith("/") else (here,), name, exact=True)
