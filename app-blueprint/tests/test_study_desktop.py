@@ -1214,7 +1214,7 @@ class PageTest(Project):
     def test_the_base_address_of_a_page(self):
         files = {"m.js": "", "ui/m.js": "", "ui/dist/m.js": "", "dist/m.js": "", "ui/dist/deep/m.js": "", "ui/a b/m.js": ""}
         for base, src, path in (("dist/", "m.js", "ui/dist/m.js"), ("./dist/", "./m.js", "ui/dist/m.js"),
-                                ("dist/index.html?a#b", "m.js", "ui/dist/m.js"), ("dist", "m.js", "ui/m.js"),
+                                ("dist/index.html?a#b", "m.js", "ui/dist/m.js"), ("dist", "m.js", "ui/m.js"), ("http", "m.js", "ui/m.js"),
                                 ("", "m.js", "ui/m.js"), ("?x/y", "m.js", "ui/m.js"), ("./", "m.js", "ui/m.js"), (".", "m.js", "ui/m.js"),
                                 ("..", "m.js", "m.js"), ("%2e%2E", "m.js", "m.js"), ("../", "m.js", "m.js"), ("dist/..", "m.js", "ui/m.js"),
                                 ("../dist/", "m.js", "dist/m.js"), ("/dist/", "m.js", "dist/m.js"), ("/", "dist/m.js", "dist/m.js"),
@@ -1242,6 +1242,15 @@ class PageTest(Project):
                 self.assertEqual(r["coverage"], "partial" if r["limitations"] else "complete")
                 if not why:
                     self.assertEqual(one(records, "desktop.process", "renderer:" + path)["limitations"], [])
+        # on Windows the engine knows a folder by its drive, and a base with a drive is refused before (see above)
+        there = [] if Path("/ho").absolute().drive else [desktop.STRAY_SCRIPT]
+        for home, limits in (("/ho/jordan7", there), ("/ho/another", [])):
+            for src in ("jordan7/m.js", "jordan7%2Fm.js"):  # the home folder shows only when both are joined
+                with mock.patch("os.path.expanduser", return_value=str(Path(home).absolute())), self.subTest(home=home, src=src):
+                    cov, records = self.page(f"<base href='/ho/'><script src='{src}'></script>", **{"ho/jordan7/m.js": ""})
+                    self.assertEqual(one(records, "desktop.process", "renderer:ui/p.html")["limitations"], limits)
+                    self.assertEqual(cov["notes"], [desktop.LEFT["local"].format(1)] if limits else [])
+                    self.assertEqual(len(keys(records, "desktop.process")), 1 if limits else 2)
         load = "<script src=m.js></script>"
         for page, path in ((load + "<base href=dist/>", "ui/m.js"), ("<template><base href=dist/></template>" + load, "ui/m.js"),
                            ("<!-- <base href=dist/> -->" + load, "ui/m.js"), ("<BASE HREF=dist/>" + load, "ui/dist/m.js"),

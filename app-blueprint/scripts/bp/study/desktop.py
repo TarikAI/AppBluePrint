@@ -1039,8 +1039,8 @@ class _Code:
     parts: the (start, end) of each script in text; each is read by itself. A '/' divides or begins a regular
     expression. What stands before it tells which, but not for certain behind the ')' of an if, a while or a for, a '}',
     '++', '--' or an operator word, or in a later line than the word or string before it; then, when the line has a '/'
-    that could end the expression, everything behind that place is unsure. So is what follows a string without an end. modules: the numbers of the parts that are modules,
-    where '<!--' and '-->' begin no comment."""
+    that could end the expression, everything behind that place is unsure. So is what follows a string without an end.
+    modules: the numbers of the parts that are modules, where '<!--' and '-->' begin no comment."""
 
     def __init__(self, text, parts, tick, modules=()):
         self.text, self.tick, self.mask, self.modules = text, tick, bytearray(len(text)), modules
