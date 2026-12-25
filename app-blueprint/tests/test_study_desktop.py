@@ -1182,7 +1182,7 @@ class PageTest(Project):
                      f"<!-- a > {dead} -->", f"<!--!>{dead}-->", f"<!---!>{dead}-->", "<!----!>", f"<p title='<!--'>", "<p title=\"<textarea>\">", "<p title='<script>'>",
                      "<p it's>", "<p a=b'c>", "<p a='>' b=\"it's\">", "<!doctype html>", "<?xml version='1.0'?>", "</p a='<!--'>",
                      "<!-->", "<!--->", "<!---->", "a < b <3 </>", "<br/>", "<title/></title>", "<svg><title/><style/></svg>",
-                     "<svg><title>a</title></svg>", "</template>", "</svg>", "<svg/>"):
+                     "<svg><title>a</title></svg>", "<svg><svg></svg><title/></svg>", f"<p a='> {dead}'>", f'<p a="> {dead}">', "</template>", "</svg>", "<svg/>"):
             with self.subTest(page=page):
                 cov, records = self.page(page + run)
                 self.assertEqual(facts(records), [("ipc", "live"), ("process", "renderer:ui/p.html")])
@@ -1210,6 +1210,21 @@ class PageTest(Project):
                 self.assertEqual("renderer:ui/a.js" in keys(records, "desktop.process"), there is True)
                 self.assertNotIn("renderer:ui/b.js", keys(records, "desktop.process"))
                 self.assertEqual(cov["notes"], [desktop.LEFT[there or "built"].format(1)] if there in (None, "url") else [])
+
+    def test_what_the_record_of_a_page_says_of_its_scripts(self):
+        page = "<script src='/gone.js'></script><script src=a.js></script><script src=x/a:b.js></script><script src=./1:/c.js></script>"
+        _, records = self.page(page, **{"ui/a.js": ""})
+        self.assertEqual(keys(records, "desktop.process"), ["renderer:ui/1:/c.js", "renderer:ui/a.js", "renderer:ui/p.html",
+                                                            "renderer:ui/x/a:b.js"])
+        r = one(records, "desktop.process", "renderer:ui/p.html")
+        self.assertEqual((r["coverage"], r["limitations"]), ("partial", [desktop.STRAY_SCRIPT]))
+        for most, limits, notes in ((4, [], []), (3, [desktop.MORE], [desktop.LEFT["more"].format(1)]),
+                                    (2, [desktop.MORE], [desktop.LEFT["more"].format(2)])):
+            with mock.patch.object(desktop, "FACTS_MAX", most):
+                cov, records = self.page("".join(f"<script src={n}.js></script>" for n in "abcd"))
+            r = one(records, "desktop.process", "renderer:ui/p.html")
+            self.assertEqual((r["limitations"], cov["notes"], cov["truncated"]), (limits, notes, bool(notes)))
+            self.assertEqual(len(keys(records, "desktop.process")), most + 1)
 
     def test_a_page_that_can_not_be_followed(self):
         run = f"<script>{self.RUN}; fetch('/api/x')</script>"
