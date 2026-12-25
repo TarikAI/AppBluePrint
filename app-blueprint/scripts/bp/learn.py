@@ -68,10 +68,43 @@ _RX_URL = re.compile(r"\bhttps?://([^/\s'\"<>]+)[^\s'\"<>]*")
 _RX_TOKEN = re.compile(r"\b(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{24,}\b")
 
 
+# where the host of a URL ends at the latest, a whole URL, and a run of text
+_URL_HOST_END = re.compile(r"[^\s'\"<>/?#]*")
+_URL_END = re.compile(r"[^\s'\"<>]*")
+_NOT_SPACE = re.compile(r"\S*")
+
+
+def _drop_userinfo(text):
+    """scheme://user:password@host becomes scheme://host, for every scheme; a user without a password goes too.
+
+    The user part ends at the last "@" before the path. A password can hold a raw "/", "?", "#", a quote or "<", which
+    ends that part too early: what is left then is a name, ":" and something that is no port. In that case the last "@"
+    before the next white space counts. A port counts as one only when no "@" follows, or after localhost: with
+    http://name:80/x@y nobody can tell, so only y is kept. Linear: a text without "@" is not searched twice."""
+    out, pos, none_before = [], 0, 0
+    while True:
+        start = text.find("://", pos)
+        if start < 0:
+            return "".join(out) + text[pos:]
+        start += 3
+        out.append(text[pos:start])
+        pos = start
+        end = _URL_HOST_END.match(text, start).end()
+        at = text.rfind("@", start, end)
+        host, colon, port = text[start:end].partition(":")
+        if at < 0 and colon and host not in ("localhost", "[") and end >= none_before:
+            stop = (_URL_END if port.isdecimal() else _NOT_SPACE).match(text, end).end()
+            at = text.rfind("@", end, stop)
+            none_before = stop if at < 0 else 0
+        if at >= 0:
+            pos = at + 1
+
+
 def redact(text, root=None):
     s = str(text)
     if root:
         s = s.replace(str(Path(root).resolve()), "<project>")
+    s = _drop_userinfo(s)
     s = _RX_URL.sub(lambda m: "<url:" + m.group(1) + ">", s)
     s = _RX_WINPATH.sub("<path>", s)
     s = _RX_UNIXPATH.sub("<path>", s)

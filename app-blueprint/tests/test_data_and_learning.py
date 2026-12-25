@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -251,6 +252,73 @@ class LearningTest(Base):
             finally:
                 shutil.rmtree(repo, ignore_errors=True)
         self.assertEqual(ids[0], ids[1])
+
+    # (text, the same with user and password gone, before the other rules of redact)
+    WITH_USER = [
+        ("https://KESTREL:S3CR-T@h/x", "<url:h>"), ("https://KESTREL@h/x", "<url:h>"), ("HTTPS://KESTREL:S3CR-T@h", "HTTPS://h"),
+        ("https://KESTREL:S3CR-T@h:8080/x", "<url:h:8080>"), ("https://KESTREL:@h/x", "<url:h>"), ("https://:S3CR-T@h/x", "<url:h>"),
+        ("https://KESTREL:S3CR@T@h/x", "<url:h>"), ("https://KESTREL:S3CR:T@h/x", "<url:h>"),
+        ("https://KESTREL:S3CR/T@h/x", "<url:h>"), ("https://KESTREL:S3CR?T@h/x", "<url:h>"),
+        ("https://KESTREL:S3CR#T@h/x", "<url:h>"), ("https://KESTREL:12/S3CR@h/x", "<url:h>"),
+        ("https://KESTREL:S3CR'T@h/x", "<url:h>"), ('https://KESTREL:S3CR"T@h/x', "<url:h>"),
+        ("https://KESTREL:S3CR<T@h/x", "<url:h>"), ("https://KESTREL:S3CR\\T@h/x", "<url:h>"),
+        ("https://KESTREL:S3CR%40T@h/x", "<url:h>"), ("https://KESTREL:S3CR\u00e9T@h/x", "<url:h>"),
+        ("https://KESTREL:S3CR-T@[::1]:80/x", "<url:[::1]:80>"),
+        ("postgres://KESTREL:S3CR-T@h:5432/db", "postgres://h:5432/db"), ("postgres://KESTREL:12/S3CR@h/db", "postgres://h/db"),
+        ("ssh://KESTREL@h/x", "ssh://h/x"), ("git+ssh://KESTREL:S3CR-T@h/x", "git+ssh://h/x"),
+        ("jdbc:mysql://KESTREL:S3CR-T@h/x", "jdbc:mysql://h/x"), ("mongodb+srv://KESTREL:S3CR-T@h,i/x", "mongodb+srv://h,i/x"),
+        ("my_own.scheme://KESTREL:S3CR-T@h", "my_own.scheme://h"), ("aa://KESTREL:S3CR-T@h;bb://KESTREL:S3CR-T@i", "aa://h;bb://i"),
+        ("aa://KESTREL:S3CR-T@h/ bb://KESTREL:S3CR-T@i/", "aa://h/ bb://i/"), ("'redis://KESTREL:S3CR-T@h/0'", "'redis://h/0'")]
+
+    def test_redact_removes_user_and_password_of_a_url(self):
+        for text, want in self.WITH_USER:
+            with self.subTest(text=text):
+                self.assertEqual(bp.redact("at " + text + " end"), "at " + want + " end")
+                self.assertEqual(bp.redact(want), want, "redacting twice changes nothing")
+
+    def test_redact_leaves_an_at_sign_that_is_not_a_user(self):
+        for text, want in {"http://localhost:3000/@fs/x": "<url:localhost:3000>", "https://h/@KESTREL/x": "<url:h>",
+                           "http://[::1]:3000/@x": "<url:[::1]:3000>", "postgres://h/db?x=@y": "postgres://h/db?x=@y",
+                           "http://h:80 'x@y'": "<url:h:80> 'x@y'", '"http://h","x@y"': '"<url:h>","x@y"',
+                           "aa://b": "aa://b", "://": "://", "xx://@": "xx://"}.items():
+            with self.subTest(text=text):
+                self.assertEqual(bp.redact(text), want)
+
+    def test_the_search_for_a_user_takes_time_in_step_with_the_text(self):
+        from bp import learn
+        for part in ("a://b:c/", "://", "a://b:", "a.a.", "a://b:c'", "a://b:c@"):
+            with self.subTest(part=part):
+                text = part * (400_000 // len(part))
+                start = time.perf_counter()
+                learn._drop_userinfo(text)
+                self.assertLess(time.perf_counter() - start, 5)
+
+    def test_no_password_of_a_url_is_stored(self):
+        """Every command that stores free text, then a plain search in every file of the store and in the output."""
+        out = []
+        for text, _want in self.WITH_USER:
+            r = self.run_bp("feedback", "--kind", "bug", "--note", f"seen {text} there")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out.append(r.stdout + r.stderr)
+        code = ("import argparse, importlib.util, sys\n"
+                f"spec = importlib.util.spec_from_file_location('b', {str(SCRIPT)!r}); b = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(b)\n"
+                f"for text in {[t for t, _ in self.WITH_USER]!r}:\n"
+                "    try:\n        raise RuntimeError('no answer from ' + text)\n"
+                "    except RuntimeError as e:\n        b.record_incident(argparse.Namespace(root=None, cmd='x'), e)\n")
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", APP_BLUEPRINT_HOME=str(self.store))
+        env.pop("APP_BLUEPRINT_NO_CAPTURE", None)
+        r = subprocess.run([PY, "-c", code], cwd=self.dir, capture_output=True, text=True, encoding="utf-8", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r2 = self.run_bp("report")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        files = [p for p in self.store.rglob("*") if p.is_file()]
+        text = "".join(p.read_text(encoding="utf-8") for p in files)
+        self.assertEqual(text.count("no answer from"), len(self.WITH_USER))
+        self.assertEqual(text.count("seen "), len(self.WITH_USER))
+        for word in ("KESTREL", "S3CR"):
+            self.assertNotIn(word, text)
+            self.assertNotIn(word, "".join(out) + r.stdout + r.stderr + r2.stdout + r2.stderr)
 
     def test_redact(self):
         s = bp.redact(r"failed at C:\Users\someone\proj\x.py and /home/someone/x for a@b.com via https://example.com/a?b=1 token abcdef1234567890abcdef1234")  # scan-private: allow
