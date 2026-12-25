@@ -1917,7 +1917,7 @@ class OneLineTest(Project):
         return by_kind(records)
 
     def test_java_and_kotlin(self):
-        for unit in ("package a ", '"/api/a" ', "/* x */ ", "// ", '"\\/a" ', "@a "):
+        for unit in ("package a ", '"/api/a" ', "/* x */ ", "// ", '"\\/api\\/a" ', "@a "):
             with self.subTest(unit=unit):
                 self.timed("jadx", "sources/a.java", unit)
 

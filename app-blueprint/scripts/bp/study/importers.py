@@ -824,6 +824,7 @@ class _Android(_Lane):
         """mobile.endpoint of the quoted literals of a source file, the first of each in the file (the first outside a
         comment when there is one). wanted: a smali file, where only those literals count."""
         comments, escaped = [], []  # spans of comments; (start, end, decoded) of literals written with an escape
+        read = {}  # such a literal -> what _escaped_literal gave: a file may hold one many thousand times
         if "\\" in text or wanted is None and ("//" in text or "/*" in text):
             for i, m in enumerate((_TOKEN if wanted is None else _STRING).finditer(text)):
                 if not i % 4096:
@@ -833,17 +834,28 @@ class _Android(_Lane):
                     comments.append(m.span())
                 elif token[0] == '"' and "\\" in token and len(token) <= 4096 \
                         and (wanted is None or wanted(text, m.start())):
-                    literal = _escaped_literal(token[1:-1], state)
+                    if token not in read:
+                        counted = state["literals"], state["escaped"]
+                        literal = _escaped_literal(token[1:-1], state)
+                        read[token] = literal, state["literals"] - counted[0], state["escaped"] - counted[1]
+                    else:
+                        literal, held, unread = read[token]
+                        state["literals"] += held
+                        state["escaped"] += unread
                     if literal is not None:
                         escaped.append((m.start(), m.end(), literal))
         starts = [s for s, _ in comments]
         spans = None
         found, judged, keyed = {}, {}, {}  # literal -> its first place; -> whether it may be stored; -> its key
-        literals = heapq.merge(((s, e, v, False) for s, e, v in jsscan.endpoint_literals(text)),
-                               ((s, e, v, True) for s, e, v in escaped), key=lambda x: x[0])
+        literals = ((s, e, v, False) for s, e, v in jsscan.endpoint_literals(text))
+        if escaped:
+            literals = heapq.merge(literals, ((s, e, v, True) for s, e, v in escaped), key=lambda x: x[0])
         for i, (start, end, value, decoded) in enumerate(literals):
             if not i % 256:
                 em.budget.check_time()
+            done = keyed.get(value)
+            if done is not None and not found[done][2]:  # already found outside a comment: nothing more to learn
+                continue
             if text[start] != '"' or (wanted is not None and not wanted(text, start)):
                 continue
             if spans is None:
@@ -861,12 +873,13 @@ class _Android(_Lane):
                 continue
             raw, value = value, keyed.get(value)
             if value is None:
-                value = keyed[raw] = _literal(raw)
+                value = _literal(raw)
             k = bisect.bisect_right(starts, start) - 1
             commented = k >= 0 and start < comments[k][1]
             if value not in found or found[value][2] and not commented:
                 appended = wanted is None and _APPEND.match(text, end) is not None
                 found[value] = (start, end, commented, appended, decoded)
+            keyed[raw] = value
         if not found:
             return
         hide = []
