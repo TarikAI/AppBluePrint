@@ -26,6 +26,7 @@ DOCTYPE = "DOCTYPE or ENTITY refused"
 BY_TOOL = {"jadx": "decompiled by JADX", "apktool": "decoded by apktool"}
 SDK_PREFIXES = ("com/google/firebase", "com/facebook", "io/sentry", "com/stripe", "okhttp3", "retrofit2",
                 "com/onesignal", "io/branch")
+YML_PARTLY = "some values of apktool.yml were not read"
 STOPPED = "the reading stopped early; what was not yet read is missing from this study"
 REPLACED = "some values of the result were not stored: a credential, or text that is not a name, a number or a URL"
 
@@ -59,7 +60,12 @@ _HOST = re.compile(r"[\w.*-]{1,255}|\[[0-9A-Fa-f:.]{2,45}\]")
 _REFERENCE = re.compile(r"@[\w./-]{1,255}|\$\{[\w.]{1,255}\}")  # a resource or a build placeholder
 _PARTS = {"name": _IDENTIFIER, "package": _IDENTIFIER, "scheme": _SCHEME, "host": _HOST}
 _LINK = ("scheme", "host", "path", "pathPrefix", "pathPattern")
-_YML = re.compile(r"(minSdkVersion|targetSdkVersion|versionCode|versionName):([^\r\n]{0,200})")
+_YML = re.compile(r"(minSdkVersion|targetSdkVersion|versionCode|versionName):")
+_YML_BLOCK = {"minSdkVersion": "sdkInfo", "targetSdkVersion": "sdkInfo", "versionCode": "versionInfo",
+              "versionName": "versionInfo"}  # where apktool writes each of them
+# what may stand before the package declaration of a Java or Kotlin file: space, comments, file annotations
+_HEAD = re.compile(r"[\ufeff\s]+|//[^\n]*|/\*[^*]*(?:\*(?!/)[^*]*)*(?:\*/|\Z)|@[^\n]*")
+_ANDROID = "{http://schemas.android.com/apk/res/android}"
 
 
 # ------------------------------------------------------------------------------------------------ text rules
@@ -809,7 +815,7 @@ class _Android(_Lane):
                     line=_line_of(lines, start), col=start, data={"from": "source"}, limitations=lims,
                     coverage="partial" if replaced else "complete")
 
-    def manifest(self, target, em, rel, state, fill=None):
+    def manifest(self, target, em, rel, state, fill=None, partly=False):
         found = self.read(target, em, rel, state)
         if found is None:
             return
@@ -830,7 +836,7 @@ class _Android(_Lane):
             em.skip(rel, "malformed", "an AndroidManifest.xml that does not parse")
             return
         lims = [BY_TOOL[self.LANE]] + ([safety.UTF8_NOTE] if replaced else [])
-        _facts(em, root, rel, digest, self.BY, lims, replaced, fill or {})
+        _facts(em, root, rel, digest, self.BY, lims, replaced, fill or {}, partly)
 
 
 def _line_index(text):
@@ -872,13 +878,17 @@ def _local(name):
 
 
 class _Marked:
-    """The emitter as manifest_facts sees it when the text was damaged or values were left out: partial records."""
+    """The emitter as manifest_facts sees it when the text was damaged or values were left out: partial records, and
+    one more limitation on the records of the kinds named."""
 
-    def __init__(self, em, coverage):
-        self.em, self.coverage = em, coverage
+    def __init__(self, em, coverage, extra):
+        self.em, self.coverage, self.extra = em, coverage, extra
 
-    def emit(self, *args, **kwargs):
-        return self.em.emit(*args, coverage=self.coverage, **kwargs)
+    def emit(self, kind, *args, **kwargs):
+        coverage = self.coverage
+        if kind in self.extra:
+            coverage, kwargs["limitations"] = "partial", list(kwargs["limitations"]) + [self.extra[kind]]
+        return self.em.emit(kind, *args, coverage=coverage, **kwargs)
 
 
 def _value(name, value, left):
@@ -916,7 +926,11 @@ def _node(element, em, left):
     name = _local(element.tag)
     attrs = {}
     for key, value in element.attrib.items():
-        key = _local(key)
+        # only the Android namespace says anything about the app (tools: and the like do not); package has none
+        if key.startswith(_ANDROID):
+            key = key[len(_ANDROID):]
+        elif not (key == "package" and name == "manifest"):
+            continue
         if key in _ATTRS:
             value = _value(key, value, left)
             if value is not None:
@@ -965,7 +979,7 @@ def _flatten(node, depth, out):
         _flatten(child, depth + 1, out)
 
 
-def _facts(em, root, rel, digest, by, lims, replaced, fill):
+def _facts(em, root, rel, digest, by, lims, replaced, fill, partly):
     """engine.manifest_facts over a parsed manifest, in pieces so the time limit is looked at between them."""
     if _local(root.tag) != "manifest":
         em.skip(rel, "unsupported", "an XML file that is not an Android manifest")
@@ -995,7 +1009,7 @@ def _facts(em, root, rel, digest, by, lims, replaced, fill):
         lims.append("some values of the manifest were not read")
         em.note("some values of a manifest were not read: too long, holding a credential-like string, not the name or "
                 "link part they stand for, or too many link combinations", force=True)
-    out = _Marked(em, "partial" if replaced or cut else "complete")
+    out = _Marked(em, "partial" if replaced or cut else "complete", {"mobile.package": YML_PARTLY} if partly else {})
     for chunk in chunks or [[]]:
         em.budget.check_time()
         elements = []
@@ -1051,13 +1065,25 @@ class _Jadx(_Android):
             return
         text, digest, replaced = found
         state["partial"] = state["partial"] or replaced
-        for i, (at, m) in enumerate(safety.finditer(_PACKAGE, text)):
-            if not i % 256:
-                em.budget.check_time()
-            if not text[text.rfind("\n", 0, at) + 1:at].strip("\ufeff \t"):  # a declaration, not a mention
-                self.count_package(state, m.group(1).replace(".", "/"))
-                break
+        package = _package(em, text)
+        if package:
+            self.count_package(state, package.replace(".", "/"))
         self.endpoints(em, rel, text, digest, replaced, state)
+
+
+def _package(em, text):
+    """The package a Java or Kotlin file declares: the first thing in it after comments and annotations, else None.
+    A mention in a comment or a string is not a declaration."""
+    pos, seen = 0, 0
+    while True:
+        m = _HEAD.match(text, pos)
+        if m is None:
+            break
+        pos, seen = m.end(), seen + 1
+        if not seen % 256:
+            em.budget.check_time()
+    found = _PACKAGE.match(text, pos)
+    return found and found.group(1)
 
 
 def _const_string(text, start):
@@ -1074,22 +1100,44 @@ class _Apktool(_Android):
         return path.is_dir() and _file(_listing(path).get("apktool.yml"))
 
     def yml(self, target, em, state):
-        """The four values apktool keeps in apktool.yml, by line (no YAML parser)."""
+        """(the four values apktool keeps in apktool.yml, True when one of them may be missing). By line (no YAML
+        parser), each at its own place: a key of its block, at the depth of the block's first key. The first one
+        counts, and one that is left out is not filled from anywhere else."""
         found = self.read(target, em, "apktool.yml", state)
-        values = {}
+        values, seen = {}, set()
         if found is None:
-            return values
+            return values, True
+        partly, block, depth = found[2], None, None
         for i, line in enumerate(found[0].split("\n")):
             if not i % 1024:
                 em.budget.check_time()
-            m = _YML.match(line.strip(" \t\r"))
-            if m:
-                value = m.group(2).strip().strip("'\"").strip()
-                if value and value != "null":
-                    value = _value(m.group(1), value, {"long": 0, "secret": 0, "url": 0})
-                    if value is not None:
-                        values.setdefault(m.group(1), value)
-        return values
+            body = line.strip(" \t\r")
+            if not body or body.startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip(" \t"))
+            if not indent:
+                block, depth = body[:-1] if body.endswith(":") else None, None
+                continue
+            depth = indent if depth is None else depth
+            m = _YML.match(body)
+            if m is None or indent != depth or _YML_BLOCK[m.group(1)] != block or m.group(1) in seen:
+                continue
+            seen.add(m.group(1))
+            value = body[m.end():].strip()
+            if value[:1] in ("'", '"'):
+                whole = len(value) > 1 and value.endswith(value[0])
+                value = value[1:-1].strip() if whole else None
+            elif value.startswith(("|", ">", "&", "*", "!", "[", "{")):
+                value = None
+            if value in ("", "null"):
+                continue
+            if value is not None:
+                value = _value(m.group(1), value, {"long": 0, "secret": 0, "url": 0})
+            if value is None:
+                partly = True
+            else:
+                values[m.group(1)] = value
+        return values, partly
 
     def scan(self, target, em, state):
         top = _listing(target.path)
@@ -1102,10 +1150,10 @@ class _Apktool(_Android):
             em.missing("smali/")
         if not _file(strings):
             em.missing("res/values/strings.xml")
-        fill = self.yml(target, em, state)
+        fill, partly = self.yml(target, em, state)
         for rel in target.files():
             if rel == "AndroidManifest.xml":
-                self.manifest(target, em, rel, state, fill)
+                self.manifest(target, em, rel, state, fill, partly)
             elif rel == "res/values/strings.xml":
                 found = self.read(target, em, rel, state)
                 if found is not None:

@@ -215,7 +215,7 @@ class CaptureFixtureTest(Project):
                                    step(6, "wait", target="again")])
         got = by_kind(records)["flow.step"]
         self.assertEqual({k: r["data"]["next"] for k, r in got.items()},
-                         {"1 observe": 6, "6 wait": 6, "6 wait again": None})
+                         {"1 observe": 6, "6 wait": None, "6#2 wait again": None})
         self.assertEqual(study["coverage"]["skipped"], {"malformed": 8})
         self.assertIn("8 steps were not understood and were skipped", study["coverage"]["notes"])
         self.assertIn("1 steps repeat the number of an earlier step", study["coverage"]["notes"])
@@ -860,9 +860,8 @@ class AndroidBehaviourTest(Project):
                          (250, 130, 1))
 
     def test_yml_fills_only_what_the_manifest_lacks(self):
-        yml = "  minSdkVersion: '21'\n  targetSdkVersion: 30\n  versionCode: '7'\n  versionName: " + HIDDEN["aws-key"] \
-              + "\n  versionName: '2.0'\n"
-        files = {"apktool.yml": yml,
+        text = yml(targetSdkVersion="30") + "other:\n  x: " + HIDDEN["aws-key"] + "\n"
+        files = {"apktool.yml": text,
                  "AndroidManifest.xml": manifest('<uses-sdk android:targetSdkVersion="34"/>')}
         _, records = self.tree("apktool", files)
         self.assertEqual(by_kind(records)["mobile.package"]["com.x"]["data"],
@@ -1702,6 +1701,110 @@ class RepeatedRecordTest(Project):
         self.assertEqual(got["list_strings:2"]["limitations"], [NOTE, "link ev-3 not in this bundle; dropped"])
 
 
+def yml(**values):
+    """An apktool.yml with the four values at their places."""
+    v = dict({"minSdkVersion": "'21'", "targetSdkVersion": "'30'", "versionCode": "'7'", "versionName": "2.0"}, **values)
+    return ("sdkInfo:\n  minSdkVersion: %(minSdkVersion)s\n  targetSdkVersion: %(targetSdkVersion)s\n"
+            "versionInfo:\n  versionCode: %(versionCode)s\n  versionName: %(versionName)s\n" % v)
+
+
+class WrongFactTest(Project):
+    """Nothing is stored that the input does not say (PR #33, M5)."""
+
+    def test_declared_types_are_kept(self):
+        declared = {"n": "number", "b": "boolean", "z": "null", "s": "string", "d": "date", "l": ["number"],
+                    "o": {"x": "boolean"}, "real": 4}
+        _, records = self.cap([step(1, requests=[request("https://a.test/x", requestShape=declared,
+                                                         responseShape=[{"n": "number"}])])])
+        got = by_kind(records)["web.payload-shape"]
+        first = got["GET a.test/x request"]
+        self.assertEqual(first["data"]["shape"], {"n": "number", "b": "boolean", "z": "null", "s": "string",
+                                                  "d": "string", "l": ["number"], "o": {"x": "boolean"},
+                                                  "real": "number"})
+        self.assertEqual((first["coverage"], first["limitations"]), ("partial", [capture.ODD_TYPE]))
+        second = got["GET a.test/x response"]
+        self.assertEqual((second["data"]["shape"], second["coverage"]), ([{"n": "number"}], "complete"))
+
+    def test_a_long_number_is_never_replaced_by_another(self):
+        big = "9" * 31
+        doc = '{"evidence_format": 2, "records": [%s]}' % json.dumps(rec(1, "@@")).replace(
+            '"@@"', '{"modulus": %s, "f": %s.5, "neg": -%s}' % (big, "1" * 120, big))
+        _, got = self.study("rea", self.put("b.json", doc))
+        self.assertEqual(got[0]["data"]["result"], {"modulus": "<number:31 digits>", "f": "<number:121 digits>",
+                                                    "neg": "<number:31 digits>"})
+        self.assertNotIn("0.0", got[0]["claim"])
+        raw = ('{"format": "app-blueprint-capture/1", "steps": [{"n": 1, "action": "type", "value": %s},'
+               '{"n": 2, "action": "click", "target": "row %s"}]}' % (big, big))
+        _, records = self.study(None, self.put("c.json", raw))
+        flows = by_kind(records)["flow.step"]
+        self.assertEqual(flows["1 type"]["claim"], "Step 1 of the recorded flow types <typed:31 chars>.")
+        self.assertIn("2 click row <typed:31 chars>", flows)
+
+    def test_only_android_attributes_count(self):
+        body = ('<application android:debuggable="false" tools:debuggable="true" debuggable="true">'
+                '<activity android:name="com.x.A" tools:name="com.x.Tool" name="com.x.Bare"/>'
+                '<service tools:name="com.x.Ghost"/></application>')
+        xml = manifest(body, 'xmlns:tools="http://schemas.android.com/tools" tools:package="com.other" '
+                             'package="com.x" android:versionName="1" tools:versionName="2"')
+        _, records = self.tree("jadx", {"resources/AndroidManifest.xml": xml})
+        got = by_kind(records)
+        self.assertEqual(got["mobile.setting"]["debuggable"]["data"], {"value": "false"})
+        self.assertEqual(list(got["mobile.screen"]), ["com.x.A"])
+        self.assertNotIn("mobile.service", got)
+        self.assertEqual(list(got["mobile.package"]), ["com.x"])
+        self.assertEqual(got["mobile.package"]["com.x"]["data"]["versionName"], "1")
+
+    def test_a_package_in_a_comment_is_not_the_package(self):
+        files = {"sources/a.java": "\ufeff// head\n/*\n package com.stripe.fake;\n** / **/\npackage io.sentry.real;\n",
+                 "sources/b.kt": '@file:JvmName("x")\n\npackage retrofit2\n',
+                 "sources/c.java": "/* never closed\npackage okhttp3;\n",
+                 "sources/d.java": 'class A { String s = "\npackage com.facebook;"; }\n'}
+        _, records = self.tree("jadx", files)
+        self.assertEqual(sorted(by_kind(records)["mobile.sdk"]), ["io/sentry", "retrofit2"])
+
+    def apk(self, text, manifest_attrs='package="com.x"'):
+        _, records = self.tree("apktool", {"apktool.yml": text, "AndroidManifest.xml": manifest("", manifest_attrs)})
+        return by_kind(records)["mobile.package"]["com.x"]
+
+    def test_yml_keys_count_at_their_place_only(self):
+        text = yml() + "unknownFiles:\n  versionName: x\n"
+        text = "versionCode: 99\n" + text + "other:\n  minSdkVersion: 1\nsdkInfo:\n  nested:\n    targetSdkVersion: 1\n"
+        r = self.apk(text)
+        self.assertEqual((r["data"], r["coverage"]),
+                         ({"versionName": "2.0", "versionCode": 7, "minSdk": 21, "targetSdk": 30}, "complete"))
+        r = self.apk("versionInfo:\n  nested:\n    versionName: 3\n  minSdkVersion: 5\n")
+        self.assertEqual((r["data"]["versionName"], r["data"]["minSdk"]), (None, None))
+
+    def test_a_value_left_out_is_not_filled_from_elsewhere_and_is_said(self):
+        for text in (yml(versionName="password=" + PASSWORD) + "  versionName: x\n", yml(versionName="v" * 513),
+                     yml(versionName="'cut"), yml(versionName="|")):
+            with self.subTest(text=text[-30:]):
+                r = self.apk(text)
+                self.assertEqual((r["data"]["versionName"], r["data"]["versionCode"]), (None, 7))
+                self.assertEqual((r["coverage"], r["limitations"][-1]), ("partial", importers.YML_PARTLY))
+        self.assertEqual(self.apk(yml(versionName="v" * 260))["data"]["versionName"], "v" * 260)
+
+    def test_a_damaged_or_unread_yml_marks_the_package(self):
+        for text in (yml().encode() + b"# \xff\n", b" " * (safety.LIMITS["textBytes"] + 1), b"\x00"):
+            with self.subTest(text=text[:12]):
+                r = self.apk(text)
+                self.assertEqual((r["coverage"], r["limitations"][-1]), ("partial", importers.YML_PARTLY))
+        r = self.apk(yml(versionName="'null'"))
+        self.assertEqual(r["coverage"], "complete")
+
+    def test_a_repeated_step_number_keeps_both_steps(self):
+        study, records = self.cap([step(1, target="OK", screen="A"), step(1, target="OK", screen="B"),
+                                   step(1, target="OK"), step(2, "wait")])
+        flows = by_kind(records)["flow.step"]
+        self.assertEqual({k: (r["data"]["screen"], r["data"]["next"]) for k, r in flows.items()},
+                         {"1 click OK": ("A", 2), "1#2 click OK": ("B", 2), "1#3 click OK": (None, 2),
+                          "2 wait": (None, None)})
+        for key, r in flows.items():
+            expected = [] if key == "2 wait" else [capture.REPEATED]
+            self.assertEqual((r["limitations"], r["coverage"]), (expected, "partial" if expected else "complete"), key)
+        self.assertIn("2 steps repeat the number of an earlier step", study["coverage"]["notes"])
+
+
 def _texts(value):
     if isinstance(value, str):
         yield value
@@ -1763,7 +1866,7 @@ PLACES = {"capture._har": 1, "capture._secrets": 1, "capture._step_requests": 1,
           "capture.query_names": 1, "capture.typed_segments": 1,
           "importers._facts": 1, "importers._found": 1, "importers._modules": 1, "importers._node": 1,
           "importers._record": 2, "importers._records": 1, "importers._strings": 1, "importers._unknowns": 1,
-          "importers.endpoints": 2, "importers.read": 1, "importers.smali": 1, "importers.source": 1,
+          "importers.endpoints": 2, "importers.read": 1, "importers.smali": 1, 
           "importers.name": 1, "importers.object": 1, "importers.walk": 1, "importers.yml": 1}
 
 
@@ -1899,6 +2002,7 @@ REGEX_CASES = {  # pattern -> (prefix, filler, terminator)
     importers._CONST.pattern: [("const-string ", " ", "v"), ("const-string v", "1", "!")],
     importers._STRING_TAG.pattern: [("<string", "<string", " ")],
     importers._YML.pattern: [("minSdkVersion:", "a", "\n"), ("versionName", "n", ":")],
+    importers._HEAD.pattern: [("/*", "*", "!"), ("/*", "a*", "!"), ("/", "/", "\n"), ("@", "@", "!"), (" ", " ", "!"), ("/**", "/", "!")],
 }
 INLINE = {r"[A-Za-z]:"}  # one character and a colon
 

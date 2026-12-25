@@ -51,6 +51,9 @@ NO_LABEL = "a label of this step was not stored"
 REPLACED_LABEL = "part of a label of this step held a credential or a path and was replaced"
 NO_QUERY = "some query names were not recorded"
 NO_KEYS = "some keys were not recorded"
+ODD_TYPE = "a declared type was not one of string, number, boolean, null; it is stored as string"
+REPEATED = "the capture has more than one step with this number"
+_TYPES = ("string", "number", "boolean", "null")
 SOME_LEFT = "some requests or steps were not read; counts and shapes may be incomplete"
 MANY_KEYS = "more than 50 keys in an object; the rest not read"
 STOPPED = "the reading stopped early; what was not yet read is missing from this study"
@@ -586,12 +589,13 @@ class _Flow:
                 out.add(name)
         return out
 
-    def shape(self, value):
+    def shape(self, value, declared=False):
         """(shape, limitations) of a parsed body or a declared shape: json_shape, then the key names as the web lane
-        keeps them: an id-like key is {id}; a key holding a secret is left out."""
+        keeps them: an id-like key is {id}; a key holding a secret is left out. In a declared shape the four type
+        words say the type."""
         shape, cut = keys.json_shape_info(value)
         lims = [safety.deeper_note(4)] if cut else []
-        many, lost = [False], [False]
+        many, lost, odd = [False], [False], [False]
 
         def clean(raw, out):
             self.em.budget.check_time()
@@ -615,10 +619,15 @@ class _Flow:
                 return done
             if isinstance(out, list) and out:
                 return [clean(raw[0], out[0])]
+            if declared and isinstance(raw, str) and out != "...":
+                if raw in _TYPES:
+                    return raw
+                odd[0] = True
             return out
 
         shape = clean(value, shape)
-        return shape, lims + ([MANY_KEYS] if many[0] else []) + ([NO_KEYS] if lost[0] else [])
+        return shape, lims + ([MANY_KEYS] if many[0] else []) + ([NO_KEYS] if lost[0] else []) \
+            + ([ODD_TYPE] if odd[0] else [])
 
     def note(self):
         for name, text in _COUNTED.items():
@@ -768,16 +777,23 @@ def _steps(em, flow, steps, requests, digest, replaced):
         else:
             flow.counts["steps"] += 1
             em.skip(f"steps[{i}]", "malformed")
-    numbers = set()
+    times, after = {}, [None] * len(good)  # after: the number of the next step that has another one
+    for i in good:
+        n = steps[i]["n"]
+        times[n] = times.get(n, 0) + 1
+    for at in range(len(good) - 2, -1, -1):
+        n, later = steps[good[at]]["n"], steps[good[at + 1]]["n"]
+        after[at] = later if later != n else after[at + 1]
+    numbers = {}
     base = [safety.UTF8_NOTE] if replaced else []
     for at, i in enumerate(good):
         em.budget.check_time()
         step = steps[i]
         n, action = step["n"], step["action"]
-        if n in numbers:
+        numbers[n] = numbers.get(n, 0) + 1
+        if numbers[n] > 1:
             flow.counts["repeat"] += 1
-        numbers.add(n)
-        lims = list(base) + ([MANY_VALUES] if flow.many else [])
+        lims = list(base) + ([MANY_VALUES] if flow.many else []) + ([REPEATED] if times[n] > 1 else [])
         lims += _step_requests(em, flow, step.get("requests"), requests)
         unlabelled, hidden = flow.unlabelled, flow.replaced
         screen = flow.label(step.get("screen"))
@@ -796,7 +812,8 @@ def _steps(em, flow, steps, requests, digest, replaced):
             lims.append(NO_LABEL)
         if flow.replaced > hidden:
             lims.append(REPLACED_LABEL)
-        key = f"{n} {action} {what}".rstrip()
+        number = f"{n}#{numbers[n]}" if numbers[n] > 1 else str(n)  # two steps never become one record
+        key = f"{number} {action} {what}".rstrip()
         if action == "type":
             claim = f"types {value or '<typed>'}" + (f" into {what}" if what else "")
         elif action == "select":
@@ -805,9 +822,8 @@ def _steps(em, flow, steps, requests, digest, replaced):
             claim = f"{_VERBS[action]} {what}" if what else action + "s"
             if value:
                 claim += f" with {value}"
-        following = steps[good[at + 1]]["n"] if at + 1 < len(good) else None
         em.emit("flow.step", key, f"Step {n} of the recorded flow {claim}.", path=".", digest=digest,
-                data={"screen": screen, "next": following}, limitations=lims,
+                data={"screen": screen, "next": after[at]}, limitations=lims,
                 coverage="partial" if lims else "complete")
         if screen:
             em.emit("flow.screen", screen, f"The flow reaches the screen {screen}.", path=".", digest=digest,
@@ -845,7 +861,7 @@ def _step_requests(em, flow, items, requests):
                 flow.counts["shapes"] += 1
                 lims[NOT_SHAPE] = None
                 continue
-            shape, cut = flow.shape(value)
+            shape, cut = flow.shape(value, declared=True)
             requests.shaped(key, side, shape, cut, status)
     return list(lims)
 
