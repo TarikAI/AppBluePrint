@@ -367,32 +367,27 @@ class _Keys:
 
 def _windows(docs, corpus, budget):
     """For each text of docs, the starts of its 40-character windows that occur in a text of corpus. Any such window
-    holds a whole block of 20 characters that starts at a multiple of 20 in the corpus text, so only windows around a
-    known block are compared: one walk over docs, one over corpus, one over docs."""
-    half, blocks = WINDOW // 2, set()
-    for text in corpus:
-        budget.check_time()
-        blocks.update(text[i:i + half] for i in range(0, len(text) - half + 1, half))
-    near, wanted = [], set()
+    holds a whole block of 20 characters that starts at a multiple of 20 in the text of docs, so of the corpus only
+    the windows around a known block are kept: one walk over docs by blocks, one over corpus, one over docs."""
+    half, blocks, known = WINDOW // 2, set(), set()
     for text in docs:
         budget.check_time()
-        spans, last = [], len(text) - WINDOW
+        blocks.update(text[i:i + half] for i in range(0, len(text) - half + 1, half))
+    for text in corpus:
+        budget.check_time()
+        spans = []  # [first, last] block starts with no gap a window could not reach over
         for i in [i for i in range(len(text) - half + 1) if text[i:i + half] in blocks]:
-            low, high = max(0, i - half), min(i, last)
-            if spans and low <= spans[-1][1]:
-                spans[-1][1] = max(high, spans[-1][1])
-            elif low <= high:
-                spans.append([low, high])
-        near.append(spans)
-        for low, high in spans:
-            wanted.update(text[s:s + WINDOW] for s in range(low, high + 1))
-    found = set()
-    if wanted:
-        for text in corpus:
-            budget.check_time()
-            found.update(w for w in (text[s:s + WINDOW] for s in range(len(text) - WINDOW + 1)) if w in wanted)
-    return [[s for low, high in spans for s in range(low, high + 1) if text[s:s + WINDOW] in found]
-            for text, spans in zip(docs, near)]
+            if spans and i - half <= spans[-1][1]:
+                spans[-1][1] = i
+            else:
+                spans.append([i, i])
+        for first, end in spans:
+            known.update(text[s:s + WINDOW] for s in range(max(0, first - half), min(end, len(text) - WINDOW) + 1))
+    out = []
+    for text in docs:
+        budget.check_time()
+        out.append([s for s in range(len(text) - WINDOW + 1) if text[s:s + WINDOW] in known] if known else [])
+    return out
 
 
 COMPARED = ("title", "given", "when", "then", "mustNot", "area", "id", "triggerKey", "uncertaintyNote")

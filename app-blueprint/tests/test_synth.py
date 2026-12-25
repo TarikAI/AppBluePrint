@@ -323,7 +323,7 @@ class SynthTest(Base):
             key = "GET /" + "x" * (size - 5)
             self.assertEqual(synth.candidates(self.root, "S-app", [rec("source.route", key, 1)])[1], left)
         for key, left in ((f"GET {self.root.as_posix()}/x", 1), ("GET /users/me", 0), ("POST /etc/hosts", 0),
-                          ("GET amqp://bob:hunter2secret@mq.example.test/x", 1)):
+                          ("GET amqp://bob:hunter2secret" + "@mq.example.test/x", 1)):
             self.assertEqual(synth.candidates(self.root, "S-app", [rec("source.route", key, 1)])[1], left, key)
         cuts = []
         with mock.patch.object(evidence, "machine_path", lambda root, text, cut: cuts.append(cut)):
@@ -783,7 +783,7 @@ class CopiedTextTest(Base):
 
             def check_time(self):
                 self.n += 1
-        for fn, want in ((lambda b: synth._windows(["x" * 50] * 2, ["x" * 50] * 3, b), 3 + 2 + 3),
+        for fn, want in ((lambda b: synth._windows(["x" * 50] * 2, ["x" * 50] * 3, b), 2 + 3 + 2),
                          (lambda b: synth._Keys({"ab"}).delete("a" * 10000, b), 1 + 3)):
             count = Count()
             fn(count)
@@ -1109,7 +1109,7 @@ class AdoptTest(Base):
         key = FT.SECRETS["aws-key"]
         for field in ("area", "title", "given", "when", "then", "mustNot"):
             for text, why in (("Use " + key, "credential"),
-                              ("Opens postgres://bob:hunter2secret@db.example.test/snags", "credential"),
+                              ("Opens postgres://bob:hunter2secret" + "@db.example.test/snags", "credential"),
                               ("Open " + chr(92) * 2 + "files" + chr(92) + "plans", "path of this machine"), (FT.SECRETS["private-key"], "credential"),
                               (f"Open {self.root / 'x.txt'} now", "path of this machine"),
                               ("See C:" + chr(92) + "Users" + chr(92) + "x", "path of this machine"),
