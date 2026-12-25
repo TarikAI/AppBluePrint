@@ -321,6 +321,18 @@ def _url(text):
     return f"{scheme.lower()}://{host}" + hide_paths(_template(path))
 
 
+def _route(text):
+    """A string that is one route as source code writes it (/api/..., /v1/...), as its template; else None."""
+    if not text.startswith("/") or any(c.isspace() for c in text):
+        return None
+    text = text.split("#", 1)[0].split("?", 1)[0]  # never stored; the values in it would hide the route
+    quoted = f'"{text}"'
+    found = list(jsscan.endpoint_literals(quoted))
+    if len(found) != 1 or found[0][:2] != (0, len(quoted)) or jsscan.mask(text) != text or hide_assigned(text) != text:
+        return None
+    return hide_paths(_template(_no_files(found[0][2])))
+
+
 def clean(value):
     """A foreign string as stored. Secrets are found on the whole string before anything is changed or cut."""
     if len(value) > STRING_MAX:
@@ -410,6 +422,8 @@ class _Result:
                 out = hide_assigned(url)
             elif _looks_encoded(scrubbed):
                 out = "<encoded text not stored>"
+            elif _route(scrubbed) is not None:
+                out = _route(scrubbed)
             elif _NAME.fullmatch(scrubbed) and hide_assigned(scrubbed) == scrubbed:
                 out = scrubbed
             else:

@@ -2710,5 +2710,23 @@ class SeparatorTest(Project):
         self.assertEqual(sorted(r["key"] for r in records if r["key"].startswith("2 ")), ["2 click ab cd and abcd"])
 
 
+class RouteInResultTest(Project):
+    """A route of a rea result is what the import is for (S1)."""
+
+    def test_a_route_is_kept_as_its_template(self):
+        result = {"method": "GET", "path": "/api/orders", "other": "/api/orders/17?x=1#y",
+                  "v": "/v1/getUserNotificationSettings", "disk": "/opt/thing/file", "spaced": "/api/a b"}
+        _, records = self.rea([rec(1, result)])
+        self.assertEqual(records[0]["data"]["result"], {
+            "method": "GET", "path": "/api/orders", "other": "/api/orders/{id}",
+            "v": "/v1/getUserNotificationSettings", "disk": "<text:%d chars>" % len(result["disk"]),
+            "spaced": "<text:8 chars>"})
+
+    def test_a_route_that_holds_a_folder_or_a_secret_is_not_kept(self):
+        with mock.patch.object(evidence, "known_folders", lambda *a: tuple(evidence.path_forms("/api/12345/app"))):
+            _, records = self.rea([rec(1, ["/api/12345/app/x", "/api/password=abc"])])
+        self.assertEqual(records[0]["data"]["result"], ["<path>", "<text:17 chars>"])
+
+
 if __name__ == "__main__":
     unittest.main()
