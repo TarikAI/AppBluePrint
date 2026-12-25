@@ -47,7 +47,6 @@ JS_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")   # also the order exten
 UNCLOSED = "input ends inside an unclosed block"          # reading rule 2
 VCS = frozenset(safety.VCS_FOLDERS)
 LITERAL_MAX = 2048                                        # reading rule 7
-EXCERPT_FROM = 1024    # characters of a line an excerpt is made from
 LOCAL_MAX = 10_000     # texts whose check for a folder of this machine is remembered
 CALL_MAX = 4096        # how far into a call its methods= argument is looked for
 ALIAS_MAX = 1000       # tsconfig path aliases read per file
@@ -484,24 +483,100 @@ def _masked(text):
     return text, back
 
 
+_REGISTRIES = ("npm", "jsr", "node")       # what may stand before a ":" in the name of a package
+_TAGS = ("latest", "next", "beta", "alpha", "canary", "rc", "dev", "stable", "experimental")
+_MEDIA = ("application", "audio", "font", "image", "message", "model", "multipart", "text", "video")
+
+
+def _data_url(name):
+    """The offset of a data: URL in name, or -1: at its start or behind a loader's "!" or a ":". Anywhere else the
+    word is one only when a comma follows it."""
+    low, pos, comma = name.lower(), 0, name.rfind(",")
+    while True:
+        pos = low.find("data:", pos)
+        if pos < 0 or not pos or low[pos - 1] in "!:" or not low[pos - 1].isalnum() and comma > pos:
+            return pos
+        pos += 5
+
+
+def _media_type(rest):
+    """"type/subtype" at the start of what follows "data:", "" when it is not plainly one."""
+    kind = rest.partition(",")[0].partition(";")[0]
+    top, _, sub = kind.partition("/")
+    return kind if "," in rest and top.lower() in _MEDIA and sub and all(c.isalnum() or c in ".+-" for c in sub) else ""
+
+
+def _certain_host(host):
+    """True for what can be nothing but a host: localhost, host:port, or an IPv4 address."""
+    url = jsscan._split_url("x://" + host)
+    numbers = host.split(".")
+    return url is not None and (host.lower() == "localhost" or ":" in host or len(numbers) == 4 and all(
+        n.isascii() and n.isdigit() and len(n) < 4 and int(n) < 256 for n in numbers))
+
+
+def _is_version(text):
+    """True for what follows the "@" of a package: a version, a range or one of the usual tags."""
+    return text.lstrip("^~<>=vV")[:1].isdigit() or text.lower() in _TAGS
+
+
+def _holds_user(segment):
+    """True when a segment of a path can hold a user part with a password: x:y@z, where x is no registry of packages."""
+    user, colon, password = segment.replace("%40", "@").rpartition("@")[0].partition(":")
+    return bool(user and colon and password) and user not in _REGISTRIES
+
+
+def _without_user(name):
+    """A name without "://", without the user part before its host. None when it cannot be told whether it has one, or
+    where that ends: pkg@next.js is a package or a host behind a name."""
+    first, slash, rest = name.partition("/")
+    if first in ("", ".", "..") or first[0] == "@":
+        return name
+    user, at, host = first.rpartition("@")
+    if at and _certain_host(host):
+        return None if "@" in rest else host + slash + rest
+    prefix, colon, _ = first.partition(":")
+    if colon and prefix not in _REGISTRIES and "@" in rest:       # the "/" can be one of the password
+        return None
+    return None if at and user and not user.endswith(":") and not _is_version(host) else name
+
+
 def _clean(name):
-    """An import specifier or a route path as it may be stored: a URL in it without its user part, no query, no
-    fragment, no ';name=value' parameter, and a segment that holds an e-mail address as {id} (jsscan.path_of).
-    None when it cannot be told where a user part ends. Of a data: URL only the media type stays."""
-    if name[:5].lower() == "data:":
-        return name.partition(",")[0].partition(";")[0]
-    first, *rest = ("x:" + name if name.startswith("//") else name).split("://")
+    """An import specifier or a route path as it may be stored: no user part before a host, no query, no fragment, no
+    ';name=value' or '&name=value', and a segment that holds an e-mail address as {id} (jsscan.path_of). Of a data:
+    URL only the media type stays. None, for a text to be left out, when it cannot be told where a user part ends, when
+    a name=value stays in it, and when a package would get another name."""
+    pos = _data_url(name.partition("?")[0])
+    if pos >= 0:
+        head = _clean(name[:pos]) if pos else ""
+        return None if head is None or pos and name[pos - 1] not in "!:" \
+            else head + name[pos:pos + 5] + _media_type(name[pos + 5:])
+    k = 0
+    while name.find("!", k) >= 0 and not any(c in ":?#=" for c in name[k:name.find("!", k)]):    # a loader before it
+        k = name.find("!", k) + 1
+    first, *rest = ("x:" + name[k:] if name.startswith("//", k) else name[k:]).split("://")
+    bare = not rest
+    if bare:
+        first = _without_user(first)
+        if first is None:
+            return None
     parts = [first]
     for part in rest:
-        if "@" in part:
+        authority = part[:min(i for i in (*(part.find(c) for c in "/?#"), len(part)) if i >= 0)]
+        drive = parts[-1].lower() == "file" and len(authority) == 2 and authority[0].isalpha()       # file://C:/x
+        if "@" in authority or ":" in authority and not drive:
             url = jsscan._split_url("x://" + part)
             if url is None:
                 return None
             part = url[1] + url[2]
         parts.append(part)
     out = "://".join(parts).partition("?")[0]
-    out = out[2:] if name.startswith("//") else out
-    return jsscan.path_of(out[:1] + out[1:].partition("#")[0])      # "#name" is a package's own import
+    out = out[2:] if name.startswith("//", k) else out
+    out = out[:1] + out[1:].partition("#")[0]               # "#name" is a package's own import
+    head, _, more = out.partition("&")
+    out = jsscan.path_of(name[:k] + (head if "=" in more else out))
+    if "=" in out or any(_holds_user(x) for x in out.split("/")):
+        return None
+    return None if bare and "{id}" in out and "{id}" not in name and name[k:k + 1] not in ("/", ".") else out
 
 
 def _py_literal(code, pos):
@@ -720,15 +795,18 @@ _RECEIVERS = ("app", "server", "fastify")
 
 
 def _receiver(code, dot):
-    """The name before the '.' at dot (over white space: a chain written on several lines)."""
+    """(the name before the '.' at dot, over white space: a chain written on several lines; its offset)."""
     k = dot
     while k and dot - k < 256 and code[k - 1].isspace():
         k -= 1
     end = k
     while k and end - k < 64 and _word(code[k - 1]):
         k -= 1
-    return code[k:end]
+    return code[k:end], k
 
+
+# A route reader gives (offset, method, path, start, head's end, end of the path's literal, tail). What the excerpt
+# shows is the text from start to the head's end, the path, and the tail: () or the span of what names the method.
 
 def js_routes(src):
     """Express and Fastify: app.get("/x", ...), router.post(...). The receiver is app, server, fastify or a name that
@@ -746,36 +824,37 @@ def js_routes(src):
         if got is None or not (got[0] in ("", "*") or got[0].startswith("/")) \
                 or not code.startswith(",", _skip_space(code, got[1])):
             continue
-        name = _receiver(code, at)
+        name, start = _receiver(code, at)
         if (name in _RECEIVERS or name.lower().endswith("router")) and not src.in_string(at):
-            out.append((at, m.group(1), got[0]))
+            head = at + len(m.group()) - 1 if m.group().endswith("<") else got[1] - len(got[0]) - 2
+            out.append((at, m.group(1), got[0], start, head, got[1], ()))
     return out
 
 
 def _flask_methods(src, start, close):
-    """The methods= argument of a call: the names, [] when there is none, None when it is not a short list of literals
-    or the call is too long to say."""
+    """The methods= argument of a call as (names, its span): [] when there is none, None when it is not a short list of
+    literals or the call is too long to say."""
     code, pos = src.code, start
     limit = min(close, start + CALL_MAX)
     while True:
         pos = code.find("methods", pos, limit)
         if pos < 0:
-            return [] if limit == close else None
+            return [] if limit == close else None, ()
         m = None if src.in_string(pos) or _word(code[pos - 1]) else _METHODS.match(code, pos)
         if m is None:
             pos += 7
             continue
-        pos, names = m.end(), []
+        first, pos, names = pos, m.end(), []
         if code[pos:pos + 1] not in ("[", "(", "{"):
-            return None
+            return None, ()
         pos += 1
         while True:
             pos = _skip_space(code, pos)
             if code[pos:pos + 1] in ("]", ")", "}"):
-                return names or None
+                return names or None, (first, pos + 1)
             got = _py_literal(code, pos)
             if got is None or not got[0].isalpha() or len(got[0]) > METHOD_LEN or len(names) >= METHODS_MAX:
-                return None
+                return None, ()
             names.append(got[0])
             pos = _skip_space(code, got[1])
             pos += code.startswith(",", pos)
@@ -796,18 +875,19 @@ def py_routes(src, rel):
         if got is None or not (got[0] == "" or got[0].startswith("/")) or _before(code, at) not in ("", "\n") \
                 or src.in_string(at):
             continue
+        shown = (got[0], at, got[1] - len(got[0]) - 2, got[1])
         if m.group(1) != "route":
-            out.append((at, m.group(1), got[0]))
+            out.append((at, m.group(1), *shown, ()))
             continue
         close = src.close_of(at + len(m.group()) - 1)
-        names = _flask_methods(src, got[1], close) if close is not None else None
-        out += [(at, name, got[0]) for name in (["GET"] if names == [] else names or ["ANY"])]
+        names, tail = _flask_methods(src, got[1], close) if close is not None else (None, ())
+        out += [(at, name, *shown, tail) for name in (["GET"] if names == [] else names or ["ANY"])]
     if "django" in code or rel.rpartition("/")[2] == "urls.py":
         for at, m in src.matches(_DJANGO_PATH):
             got = path_at(at + len(m.group()))
             if got and code.startswith(",", _skip_space(code, got[1])) and code[at - 1:at] != "." \
                     and not src.in_string(at):
-                out.append((at, "ANY", got[0]))
+                out.append((at, "ANY", got[0], at, got[1] - len(got[0]) - 2, got[1], ()))
     return out
 
 
@@ -822,10 +902,11 @@ def rust_routes(src):
         if not code.startswith(",", pos):
             continue
         call = _AXUM_METHOD.match(code, _skip_space(code, pos + 1))
+        shown = (got[0], at, got[1] - len(got[0]) - 2, got[1])
         if call is None:
-            out.append((at, "ANY", got[0]))
+            out.append((at, "ANY", *shown, ()))
         while call is not None:
-            out.append((at, call.group(1), got[0]))
+            out.append((at, call.group(1), *shown, call.span()))
             close = src.close_of(call.end() - 1)
             call = _AXUM_CHAIN.match(code, close + 1) if close is not None else None
     return out
@@ -841,12 +922,13 @@ def ruby_routes(src, rel):
         pos = _skip_space(code, pos + 1) if code.startswith("(", pos) else pos
         got = _literal(code, pos, "\"'")
         if got and "#{" not in got[0] and _before(code, at) in ("", "\n", ";") and not src.in_string(at):
-            out.append((at, m.group(1), got[0]))
+            out.append((at, m.group(1), got[0], at, got[1] - len(got[0]) - 2, got[1], ()))
     return out
 
 
 def next_exports(src):
-    return [(at, m.group(1)) for at, m in src.matches(_NEXT_EXPORT) if not src.in_string(at)]
+    """(offset, method, end) of each exported handler."""
+    return [(at, m.group(1), at + len(m.group())) for at, m in src.matches(_NEXT_EXPORT) if not src.in_string(at)]
 
 
 # ------------------------------------------------------------------------------------------------ manifests
@@ -976,33 +1058,35 @@ _PRISMA_HEAD = re.compile(r"(?:model|view)\s+\w+\s*\{")
 
 def prisma_tables(src):
     """data.parse_prisma_tables, one model at a time and without blank lines, so it stays linear:
-    ({table: (info, line)}, True when the last model never closes). info["written"] is the name before it was
-    lower-cased."""
-    found, block, first = {}, [], 0
+    ({table: (info, what an excerpt shows: its head and its @@map)}, True when the last model never closes).
+    info["written"] is the name before it was lower-cased."""
+    found, block, first, head = {}, [], 0, 0
     code, back = _masked(src.code)
-    for number, line in enumerate(src.ticks(code.split("\n")), 1):
-        line = line.strip()
+    pos = 0
+    for raw in src.ticks(code.split("\n")):
+        line, start, pos = raw.strip(), pos, pos + len(raw) + 1
         if not block:
-            if _PRISMA_HEAD.match(line):
-                block, first = [line], number
+            m = _PRISMA_HEAD.match(line)
+            if m:
+                block, first = [line], start + len(raw) - len(raw.lstrip())
+                head = first + m.end()
         elif line:
             block.append(line)
         if block and line.startswith("}"):
-            body = "\n".join(block)
-            for name, info in data_scan.parse_prisma_tables(body, "").items():
-                named = data_scan._PRISMA_MAP.search(body)
+            for name, info in data_scan.parse_prisma_tables("\n".join(block), "").items():
+                named = data_scan._PRISMA_MAP.search(code, first, start)
                 model = back(info["model"])
-                found[back(name)] = (dict(info, model=model, written=back(named.group(1)) if named else model), first)
+                found[back(name)] = (dict(info, model=model, written=back(named.group(1)) if named else model),
+                                     [(first, head)] + ([named.span()] if named else []))
             block = []
     return found, bool(block)
 
 
 def sql_tables(src):
-    """data.parse_sql_tables with the line of each table's last CREATE: {table: (info, line)}."""
+    """data.parse_sql_tables with the place of each table's last CREATE: {table: (info, what an excerpt shows)}."""
     code, back = _masked(src.code)
-    lines = {data_scan.bare_name(m.group(2)): src.line_start(m.start())[0]
-             for m in src.ticks(data_scan._SQL_CREATE.finditer(code))}
-    return {back(name): (info, lines.get(name)) for name, info in data_scan.parse_sql_tables(code, "").items() if name}
+    at = {data_scan.bare_name(m.group(2)): [m.span()] for m in src.ticks(data_scan._SQL_CREATE.finditer(code))}
+    return {back(name): (info, at.get(name)) for name, info in data_scan.parse_sql_tables(code, "").items() if name}
 
 
 # ------------------------------------------------------------------------------------------------ the lane
@@ -1056,6 +1140,7 @@ class _Study:
         self.tables = {}                    # table -> its Prisma models
         self.imports, self.unresolved, self.routes, self.tests = {}, {}, {}, []
         self.secret_specs = 0               # import specifiers left out because they touch a secret
+        self.bare = set()                   # ids of records without an excerpt because their line holds a secret
         self.unclean = {}                   # what -> how many texts held an address that cannot be taken out
         self.room = em.budget.limits["laneFileBytes"]   # what is left of the cap of graph.json
         self.left_out = {}                  # what -> how many texts named a path on this machine
@@ -1245,6 +1330,10 @@ class _Study:
         for what in sorted(self.unclean):
             em.note(f"{self.unclean[what]} {what} hold an address that could not be taken out and were left out",
                     force=True)
+        n = len(self.bare & em.records.keys())
+        if n:
+            em.note(f"{n} excerpt{'s were' if n != 1 else ' was'} left out: the line holds a credential-like string",
+                    force=True)
         if self.target.pruned:
             em.note(f"{self.target.pruned} folders that the plan's ignore rules drop (node_modules and the like) were "
                     "not listed", force=True)
@@ -1271,6 +1360,12 @@ class _Study:
             "routes": {k: sorted(v) for k, v in sorted(self.routes.items()) if v}, "tests": sorted(self.tests)})
 
 
+def _touches(spans, start, end):
+    """True when text[start:end] touches one of spans (sorted, not overlapping)."""
+    k = bisect_left(spans, (end,)) - 1
+    return k >= 0 and spans[k][1] > start
+
+
 class _File:
     """The facts of one file."""
 
@@ -1279,7 +1374,7 @@ class _File:
         self.text, self.digest, self.suffix = text, digest, _suffix(rel)
         self.shown = self.em.shown_path(rel)   # as the records name it: a key that holds a path uses source.path (6.3)
         self.limits = [safety.UTF8_NOTE] if replaced else []
-        family = "js" if self.suffix in JS_EXT else "c" if name.startswith("build.gradle") \
+        self.family = family = "js" if self.suffix in JS_EXT else "c" if name.startswith("build.gradle") \
             else _FAMILY_OF.get(self.suffix)
         self.src = _scan(text, family, study.em.budget.check_time)
         if self.src.unclosed:
@@ -1287,26 +1382,28 @@ class _File:
         self.is_code = self.suffix in data_scan.SCAN_EXT
         self.seen = set()
         self.secrets = self.keys = None     # secret_spans() of the whole text, and those that are more than a password
+        self.verdicts = {}                  # offset of a line -> (offset of the next, why its records get no excerpt)
 
     def cut_short(self):
         self.limits.append(UNCLOSED)
         self.em.note(f"{self.rel}: {UNCLOSED}; what stands in that block was not read")
 
-    def emit(self, kind, key, claim, data=None, at=None, line=None, limits=(), names=None):
-        """One record of this file, once per kind and key. at is an offset: the record then has a line and an excerpt,
-        in which a literal shows what names(its text) gives."""
+    def emit(self, kind, key, claim, data=None, at=None, shows=(), limits=()):
+        """One record of this file, once per kind and key. at is an offset, for the line of the record; shows is what
+        its excerpt is made of (see excerpt)."""
         if (kind, key) in self.seen:
             return
         self.seen.add((kind, key))
         self.em.budget.check_time()
-        extra = {}
-        if line is not None:
-            at = self.line_offset(line)
-        if at is not None:
-            extra = {"line": self.src.line_start(at)[0], "excerpt": self.excerpt(at, names or (lambda text: None))}
+        text, why = self.excerpt(shows) if shows else (None, None)
+        extra = {} if at is None else {"line": self.src.line_start(at)[0], "excerpt": text}
         limits = [*self.limits, *limits]
-        self.em.emit(kind, key, claim, path=self.rel, digest=self.digest, data=data, limitations=limits,
-                     coverage="partial" if limits else "complete", **extra)
+        rid = self.em.emit(kind, key, claim, path=self.rel, digest=self.digest, data=data, limitations=limits,
+                           coverage="partial" if limits else "complete", **extra)
+        if rid is not None and why == "folder":
+            self.em._bare.add(rid)              # counted and said by the engine, as an excerpt it left out itself
+        elif rid is not None and why == "secret":
+            self.study.bare.add(rid)
 
     def spans(self):
         if self.secrets is None:
@@ -1318,54 +1415,42 @@ class _File:
         """True when text[start:end] touches a secret of the whole text. The password of a URL is none here: _clean
         takes the user part off."""
         self.spans()
-        k = bisect_left(self.keys, (end,)) - 1
-        return k >= 0 and self.keys[k][1] > start
+        return _touches(self.keys, start, end)
 
-    def excerpt(self, at, names):
-        """The line that holds at, from its start or from at when that is far in, as evidence of the fact and of nothing
-        else: a default password, an address or a token beside it is not stored. Comments are gone, a string literal
-        shows what names(its text) gives, or its text when it is an HTTP method, else '*'; a secret of the whole text is
-        its placeholder, and jsscan.mask takes what looks like a credential in the code that is left."""
-        src, spans = self.src, self.spans()
-        number, start = src.line_start(at)
-        pos = start if at - start < 100 else at
-        end = src._lines[number] - 1 if number < len(src._lines) else len(self.text)
-        room, parts = EXCERPT_FROM, []
-        s, k = max(0, bisect_right(src.starts, pos) - 1), max(0, bisect_left(spans, (pos + 1,)) - 1)
-        while pos < end and room > 0:
-            room -= 8                               # a piece that shows nothing costs too
-            while s < len(src.starts) and src.ends[s] <= pos:
-                s += 1
-            while k < len(spans) and spans[k][1] <= pos:
-                k += 1
-            first, last = (src.starts[s], src.ends[s]) if s < len(src.starts) else (end, end)
-            if first <= pos < last:
-                text = self.text[first + 1:last - 1] if first == pos else None
-                shown = text if text is None or text.upper() in keys.METHODS else names(text)
-                if shown is not None:
-                    parts.append(self.text[pos] + shown + self.text[pos])
-                    pos = last
-                    continue
-            if k < len(spans) and spans[k][0] <= pos:
-                if not src.code[pos].isspace():     # else it stands in a comment
-                    parts.append(f"<secret:{spans[k][2]}>")
-                pos = spans[k][1]                   # however long it is: what stands behind it is judged as well
-                continue
-            stop = min(end, pos + max(room, 1), spans[k][0] if k < len(spans) else end)
-            if first <= pos < last:
-                stop = min(stop, last)
-                inner = range(max(pos, first + 1), min(stop, last - 1))
-                parts += [self.text[pos:inner.start], "*" * len(inner), self.text[max(inner.stop, inner.start):stop]]
-            else:
-                stop = min(stop, first)
-                parts.append(src.code[pos:stop])
-            room -= stop - pos
-            pos = stop
-        return jsscan.mask("".join(parts))
+    def verdict(self, start, end):
+        """Why the lines that hold text[start:end] give no excerpt: "folder" (one names a folder of this machine),
+        "secret" (one holds a credential-like string or a part of one), or None. Each whole line is judged as it
+        stands in the file, comments and literals with it, once however many records it gives."""
+        found, pos = set(), self.src.line_start(start)[1]
+        while pos <= end:
+            if pos not in self.verdicts:
+                self.em.budget.check_time()
+                stop = self.text.find("\n", pos)
+                stop = stop if stop >= 0 else len(self.text)
+                named = evidence.names_folder(self.text[pos:stop], self.study.forms)
+                why = "folder" if named else "secret" if _touches(self.spans(), pos, stop) else None
+                self.verdicts[pos] = stop + 1, why
+            pos, why = self.verdicts[pos]
+            found.add(why)
+        return "folder" if "folder" in found else "secret" if "secret" in found else None
 
-    def line_offset(self, number):
-        self.src.line_start(0)
-        return self.src._lines[number - 1]
+    def excerpt(self, shows):
+        """(the excerpt of a record, None), or (None, why there is none): only the expression the record is about, and
+        nothing that stands beside it. shows is a list of (start, end), or (start, end, text) for a part that is stored
+        in another form (a route path is cleaned). " ... " stands for what is left out between two parts. A file
+        whose language has no scanner here gives none: its comments and literals are not known."""
+        if self.family is None:
+            return None, None
+        why = next((w for w in ("folder", "secret") if any(self.verdict(p[0], p[1]) == w for p in shows)), None)
+        if why:
+            return None, why
+        code, parts, last = self.src.code, [], None
+        for start, end, *text in shows:
+            gap = "" if last is None else code[last:start].strip()
+            parts += [gap and (", " if gap == "," else " ... "), text[0] if text else code[start:end]]
+            last = end
+        return "".join(parts), None
+
 
     def facts(self):
         rel, study = self.rel, self.study
@@ -1493,7 +1578,7 @@ class _File:
         if unclosed and not self.limits:
             self.cut_short()
         for name in sorted(tables):
-            info, line = tables[name]
+            info, shows = tables[name]
             self.em.budget.check_time()
             if max(len(name), len(info.get("model") or "")) > LITERAL_MAX:  # reading rule 7; every use is a regex
                 self.em.note(f"{self.rel}: table names longer than {LITERAL_MAX} characters were left out")
@@ -1507,7 +1592,7 @@ class _File:
             if info.get("model") and info["model"] not in models:
                 models.append(info["model"])
             self.emit("source.table", name, f"{self.shown} defines the {info['kind']} {name}.", {"access": None},
-                      line=line, names=lambda text, name=name: name if text.lower() == name else None)
+                      at=shows[0][0] if shows else None, shows=shows or ())
 
     def imports(self):
         """Resolve this file's imports into the graph; the source.test record. Returns the spans of the module names."""
@@ -1540,7 +1625,8 @@ class _File:
             self.emit("source.test", self.shown, f"{self.shown} is a test file.", {"imports": shown}, limits=less)
         return [(start, end) for _, _, start, end in found]
 
-    def route(self, method, path, at=None):
+    def route(self, method, path, at=None, shows=(), literal=None):
+        """literal is the span of the path in the text: shown there as it is stored."""
         masked, back = _masked(path)
         masked = self.study.clean(masked, "route paths")
         if masked is None:
@@ -1550,15 +1636,17 @@ class _File:
         if self.study.local(path, "route paths") or self.study.local(key.partition(" ")[2], "route paths"):
             return
         self.study.keep(self.study.routes, self.rel, (key,))
-        self.emit("source.route", key, f"{self.shown} declares the route {key}.", {}, at=at,
-                  names={path: back(masked)}.get)
+        self.emit("source.route", key, f"{self.shown} declares the route {key}.", {}, at=at, shows=[
+            (*part, self.src.code[part[0]] + back(masked) + self.src.code[part[0]]) if part == literal else part
+            for part in shows])
 
     def route_facts(self):
         src, rel = self.src, self.rel
         found = js_routes(src) if self.suffix in JS_EXT else py_routes(src, rel) if self.suffix == ".py" \
             else rust_routes(src) if self.suffix == ".rs" else ruby_routes(src, rel) if self.suffix == ".rb" else []
-        for at, method, path in sorted(found):
-            self.route(method, path, at)
+        for at, method, path, start, head, end, tail in sorted(found):
+            literal = (end - len(path) - 2, end)
+            self.route(method, path, at, [(start, head), literal, *([tail] if tail else [])], literal)
         if self.suffix in JS_EXT:
             self.file_route()
 
@@ -1582,8 +1670,8 @@ class _File:
             path = "/" + "/".join(folders)
             if whole == "page":
                 self.route("GET", path)
-            for at, method in next_exports(self.src) if whole == "route" else ():
-                self.route(method, path, at)
+            for at, method, end in next_exports(self.src) if whole == "route" else ():
+                self.route(method, path, at, [(at, end)])
         elif not is_test(self.rel) and not (not folders and stem in ("_app", "_document", "_error")):
             path = "/" + "/".join(folders + ([] if whole == "index" else [whole]))
             self.route("ANY" if parts[0] in ("api", "api" + self.suffix) else "GET", path)
@@ -1594,19 +1682,21 @@ class _File:
                          ".go": (_GO_MAIN, "go-main", "has the Go function main")}.get(self.suffix, (None, None, None))
         if rx is None:
             return
-        at = next((at for at, _ in self.src.matches(rx) if not self.src.in_string(at)), None)
-        if at is not None:
+        found = next(((at, m) for at, m in self.src.matches(rx) if not self.src.in_string(at)), None)
+        if found is not None:
+            at, m = found
             self.emit("source.entry", self.shown, f"{self.shown} {text}.", {"via": via}, at=at,
-                      names={"__main__": "__main__"}.get)
+                      shows=[(at, at + len(m.group()))])
 
     def env(self):
         code = self.src.code
         if "env" not in code and "ENV" not in code:
             return
-        found = sorted((at, m.group(1)) for rx in data_scan._ENV_USE for at, m in self.src.matches(rx))
-        for at, name in found:
+        found = sorted((at, m.group(1), at + len(m.group())) for rx in data_scan._ENV_USE
+                       for at, m in self.src.matches(rx))
+        for at, name, end in found:
             self.emit("source.env", name, f"{self.shown} reads the environment variable {name}.", {}, at=at,
-                      names={name: name}.get)
+                      shows=[(at, end)])
 
     def table_use(self, spans):
         """data.code_refs for every table a schema file defines. The module names of imports are blanked first: `from

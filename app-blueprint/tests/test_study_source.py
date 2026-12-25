@@ -122,12 +122,12 @@ class FixtureTest(Base):
         FT.make_repo(self.repo)
         self.lane()
         for kind, key, line, excerpt in (
-                ("source.route", "GET /health", 10, 'app.get("/health", (req, res) => res.json({ ok: true }));'),
+                ("source.route", "GET /health", 10, 'app.get("/health"'),
                 ("source.route", "DELETE /flask/items/{item_id}", 13,
-                 '@app.route("/flask/items/<int:item_id>", methods=["DELETE"])'),
+                 '@app.route("/flask/items/<int:item_id>", methods=["DELETE"]'),
                 ("source.env", "STRICT_VALIDATION", 2, None),
-                ("source.entry", "services/rust/src/main.rs", 6, "fn main() {"),
-                ("source.table", "notes", 1, "model Note {")):
+                ("source.entry", "services/rust/src/main.rs", 6, "fn main("),
+                ("source.table", "notes", 1, 'model Note { ... @@map("notes")')):
             src = self.one(kind, key)["source"]
             self.assertEqual(src["line"], line, key)
             if excerpt:
@@ -341,7 +341,7 @@ class RoutesTest(Base):
             "usersRouter.put(`/c`, h); server.delete('/d', h); fastify.get<{ P: A }>('/e', h); app\n .patch('/f', h);"
             "axios.get('/no', h); client.get('/no', h); // app.get('/no', h)\n x = \"app.get('/no', h)\";"
             "app.all('*', h); app.get(`/no${1}`, h); app.use('', h); app.get('no', h); app.head('/g',h)"))
-        self.assertEqual([x[1:] for x in found], [
+        self.assertEqual([x[1:3] for x in found], [
             ("get", "/a"), ("post", "/b"), ("put", "/c"), ("delete", "/d"), ("get", "/e"), ("patch", "/f"), ("all", "*"),
             ("use", ""), ("head", "/g")])
 
@@ -689,7 +689,7 @@ class LimitsTest(Base):
         for names, want in ((["m" * i for i in range(1, 17)], 16), (["m" * i for i in range(1, 18)], 1), (["m" * 20], 1), (["m" * 21], 1)):
             got = source.py_routes(scan(f"@a.route('{path}', methods={names})", "python"), "a.py")
             self.assertEqual(len(got), want)
-            self.assertEqual({m for _, m, _ in got}, {"ANY"} if len(names) == 17 or len(names[0]) == 21 else set(names))
+            self.assertEqual({x[1] for x in got}, {"ANY"} if len(names) == 17 or len(names[0]) == 21 else set(names))
 
     def test_a_graph_larger_than_its_file_is_dropped_while_it_grows(self):
         go = {"go.mod": "module m.test/a", **{f"p/f{i:02}.go": "" for i in range(40)}, **{f"q/g{i:02}.go": 'import "m.test/a/p"' for i in range(40)}}
@@ -795,12 +795,12 @@ class LimitsTest(Base):
         for fn, text in ((js, "import '%s'"), (js, "import('%s')"), (py, "import %s"), (py, "from %s import b"), (go, 'import "%s"')):
             self.assertEqual([len(x) for x in fn(text % ("a" * 2048))], [2048], text)
             self.assertEqual(fn(text % ("a" * 2049)), [], text)
-        routes = lambda fn, text, family, *a: [x[1:] for x in fn(scan(text, family), *a)]  # noqa: E731
+        routes = lambda fn, text, family, *a: [x[1:3] for x in fn(scan(text, family), *a)]  # noqa: E731
         for pad, want in ((512, 1), (513, 0)):  # the type arguments of app.get<...>(
             self.assertEqual(len(routes(source.js_routes, f"app.get<{'T' * (pad - 2)}>('/x', h)", "js")), want, pad)
         for blanks, want in ((255, 1), (256, 1), (257, 0)):
             self.assertEqual(len(routes(source.js_routes, f"app{' ' * blanks}.get('/x', h)", "js")), want, blanks)
-        self.assertEqual(source._receiver("a" * 100 + ".", 100), "a" * 64)
+        self.assertEqual(source._receiver("a" * 100 + ".", 100), ("a" * 64, 36))
         for size, want in ((200, 1), (201, 0)):
             self.assertEqual(len(routes(source.py_routes, f"@{'a' * size}.get('/x')", "python", "a.py")), want, size)
         for size, want in ((100, "a" * 100), (101, None)):
@@ -1015,7 +1015,7 @@ class LeakTest(Base):
     def test_machine_paths_in_the_target_are_left_out(self):
         here = self.repo.as_posix()
         self.lane({"a.js": f"import '{here}/b.js'; import '{here}/c.js'; import '/src/main.js'; import '/opt/other-machine/x.js'\n"
-                           f"app.get('/r={here}/b.js', h)\napp.get('/ok', h) // {here}\n",
+                           f"app.get('/r:{here}/b.js', h)\napp.get('/ok', h)\n",
                    "b.js": "", "AndroidManifest.xml":
                    '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application>'
                    '<activity android:name="'
@@ -1028,7 +1028,7 @@ class LeakTest(Base):
         self.note("1 table names name a path on this machine and were left out")
         self.note("AndroidManifest.xml: 1 launcher activities without a class name were left out")
         self.assertEqual((self.keys("source.table"), self.keys("source.entry")), ([], []))
-        self.assertEqual(self.one("source.route", "GET /ok")["source"]["excerpt"], "app.get('/ok', h)")
+        self.assertEqual(self.one("source.route", "GET /ok")["source"]["excerpt"], "app.get('/ok'")
         stored = "".join(TC.project_text(self.root).values())
         machine = TC.machine_strings(self.tmp)
         self.assertFalse([m for m in machine if m in stored])
@@ -1082,31 +1082,28 @@ class LeakTest(Base):
 
     def test_a_long_secret_does_not_hide_a_path_behind_it(self):
         jwt = "eyJ" + "a" * 1200 + ".eyJ" + "b" * 40 + "." + "c" * 40
-        for secret, name in ((jwt, "jwt"), ("Bearer " + "t" * 1500, "bearer")):
+        for secret in (jwt, "Bearer " + "t" * 1500):
             for path in (self.person("work/private.txt"), self.root.as_posix() + "/private.txt"):
                 self.lane({"a.py": f"os.environ['A'] {secret} {path}", "b.py": f"os.environ['B'] {secret} docs/a.txt"})
                 self.assertIsNone(self.one("source.env", "A")["source"]["excerpt"])
-                self.assertEqual(self.one("source.env", "B")["source"]["excerpt"], f"os.environ['B'] <secret:{name}> docs/a.txt")
+                self.assertIsNone(self.one("source.env", "B")["source"]["excerpt"])
                 self.assertNotIn(path, self.stored())
                 self.note("1 excerpt named a folder of this machine and was left out")
+                self.note("1 excerpt was left out: the line holds a credential-like string")
 
-    def test_a_path_cut_by_the_end_of_an_excerpt(self):
+    def test_a_path_anywhere_on_the_line(self):
         path = self.person("work/private.txt")
-        name = path.index(self.LOGIN)
         self.lane({f"a{n}.py": f"os.environ['K{n}'] {'a' * n} {path}" for n in range(105, 145)})
-        for n in range(105, 145):
-            shown = 160 - len(f"os.environ['K{n}'] {'a' * n} ")  # of the path
-            self.assertIs(self.one("source.env", f"K{n}")["source"]["excerpt"] is None, shown > name, n)
-        self.assertNotIn(path[:name + 1], self.stored())
+        self.assertEqual([r["source"]["excerpt"] for r in self.recs if r["kind"] == "source.env"], [None] * 40)
+        self.assertNotIn(path[:path.index(self.LOGIN) + 1], self.stored())
 
-    def test_which_part_of_a_line_counts(self):
+    def test_the_whole_line_counts_and_no_other(self):
         path = self.person("work/private.txt")
         far = "x" * 120
         self.lane({"a.py": f"{path} {far} os.environ['BEFORE']\n{far} os.environ['AFTER'] {path}\n{path} os.environ['NEAR']\n"
                            f"os.environ['NEXT']\n{path}\nos.environ['COMMENT'] # {path}\nos.environ['TEXT'], '{path}'"})
         got = {r["key"]: r["source"]["excerpt"] for r in self.recs if r["kind"] == "source.env"}
-        self.assertEqual(got, {"BEFORE": "os.environ['BEFORE']", "AFTER": None, "NEAR": None, "NEXT": "os.environ['NEXT']",
-                               "COMMENT": "os.environ['COMMENT']", "TEXT": f"os.environ['TEXT'], '{'*' * len(path)}'"})
+        self.assertEqual(got, {"BEFORE": None, "AFTER": None, "NEAR": None, "NEXT": "os.environ['NEXT'", "COMMENT": None, "TEXT": None})
         self.assertNotIn(path, self.stored())
 
     def test_a_route_that_names_a_path_once_it_is_a_key(self):
@@ -1176,7 +1173,7 @@ class LeakTest(Base):
         key = "url-password" + "@" + "a.js"
         self.assertEqual(self.keys("secret.embedded", "a.js"), [key])
         self.assertEqual(self.one("secret.embedded", key)["data"], {"count": 2})
-        self.assertFalse([n for n in self.cov["notes"] if "left out" in n])
+        self.assertEqual([n for n in self.cov["notes"] if "left out" in n], ["3 excerpts were left out: the line holds a credential-like string"])
 
     def test_what_an_address_is_stored_as(self):
         at, mail = "@", "bob.smith" + "@" + "corp.test"
@@ -1188,9 +1185,30 @@ class LeakTest(Base):
                 ("https://a.test/https://tok" + at + "b.test/x", "https://a.test/https://b.test/x"),
                 ("https://h.test/x.js?token=abc#t=1", "https://h.test/x.js"), ("https://h.test/#t=1", "https://h.test/"),
                 ("./a.svg?token=abc", "./a.svg"), ("./a.svg#t=1", "./a.svg"), ("./a;sid=1/b", "./a/b"),
-                (f"./{mail}/x", "./{id}/x"), (f"https://h.test/{mail}", "https://h.test/{id}"), ("file:///srv/x.js", "file:///srv/x.js"),
-                ("data:text/javascript;base64,QUJD", "data:text/javascript"), ("DATA:,x", "DATA:"), ("virtual://a b/c", "virtual://a b/c"),
-                ("https://u:p/w" + at + "h.test/x", None), ("https://u:1?p" + at + "h.test/x", None), ("//u:p/w" + at + "h.test/x", None), ("", "")):
+                (f"./{mail}/x", "./{id}/x"), (f"https://h.test/{mail}", "https://h.test/{id}"), ("file:///srv/x.js", "file:///srv/x.js"), ("file://C:/a/@b/c", "file://C:/a/@b/c"), ("ftp://C:/w@h/c", None),
+                ("/go/bob:w@h.test/x", "/go/{id}/x"), ("https://h.test/x:80", "https://h.test/x:80"),
+                ("virtual://a b/c", "virtual://a b/c"), ("https://u:p/w" + at + "h.test/x", None), ("https://u:1?p" + at + "h.test/x", None),
+                ("//u:p/w" + at + "h.test/x", None), ("", ""),
+                # names that hold an at sign and no address
+                *((x, x) for x in ("npm:chalk@5.0.0", "https://esm.sh/react@18.2.0", "https://deno.land/std@0.200.0/x.ts", "jsr:@std/path", "jsr:@std/path@1/x",
+                                   "@/x", "npm:@s/p@1", "https://esm.sh/npm:a@1/x", "chalk@5.0.0", "chalk@^5", "chalk@v5/x", "chalk@latest/x", "chalk@Next", "@s/p@canary",
+                                   "raw:@s/p", "virtual:a/b", "webpack://(app)/@foo/x", "file:///x/@y", "/:a@:b", "./a@b/c", "/@fs/x", "a!b!./c", "!!raw!./c", "-!./c")),
+                # a user part without a scheme goes when the host is certain, else the text is left out
+                ("bob:w@localhost/x", "localhost/x"), ("bob@localhost/x", "localhost/x"), ("bob:w@h.test:81/x", "h.test:81/x"), ("bob:w@10.0.0.1/x", "10.0.0.1/x"),
+                ("w@LOCALHOST", "LOCALHOST"), ("raw!bob:w@localhost/x", "raw!localhost/x"), ("npm:w@localhost/x", "localhost/x"), ("b:w!z@localhost/x", "localhost/x"),
+                *((x, None) for x in ("bob:w@h.test/x", "bob:p/w@localhost/x", "bob:p/@h.test/x", "bob:p/w@h.test:81/x", "w@intranet/x", "w@h.test/x", "bob:w%40localhost/x",
+                                      "bob:w@300.0.0.1/x", "bob:w@1.0.0.1.1/x", "w@localhost/a@b.test", "/go/bob:w@local/x", "https://h.test/bob:w@local/x", "https://bob:w/x", "https://bob:w/x@h.test", "https://bob:w%40h.test/x",
+                                      "raw:@s/p@w/x", "git@h.test:org/x", "x:y:w@h.test/x",
+                                      # left out rather than given another name
+                                      "pkg@next.js/x", "std@v1.co/x", "npm:pkg@next.js/x", "@s/pkg@next.js/x")),
+                # name=value
+                ("https://h.test/x&token=w", "https://h.test/x"), ("https://h.test/x&dev", "https://h.test/x&dev"), ("/a&b=c&d", "/a"),
+                ("https://h.test/token=w/x", None), ("x!token=w!./c", None),
+                # data:
+                ("data:text/javascript;base64,QUJD", "data:text/javascript"), ("DATA:,x", "DATA:"), ("data:w", "data:"), ("data:text/w", "data:"), ("data:w/x,y", "data:"),
+                ("x!data:text/plain,w", "x!data:text/plain"), ("raw:data:,w", "raw:data:"), ("raw:DATA:image/svg+xml;utf8,w", "raw:DATA:image/svg+xml"),
+                ("data:text/home/w;base64,x", "data:"), ("data:text/,x", "data:"), ("data:text/a b,x", "data:"), ("data:text,x", "data:"), ("data:Text/HTML,x", "data:Text/HTML"),
+                ("https://h.test/data:text/plain,w", None), ("/data:id", "/data:id"), ("metadata:w", "metadata:w"), ("b:w@data:,x", None), ("./x?u=data:,w", "./x")):
             self.assertEqual(source._clean(name), want, name)
 
     def test_no_address_token_or_mail_of_the_target_is_stored(self):
@@ -1204,32 +1222,83 @@ class LeakTest(Base):
         self.assertEqual(self.graph["unresolved"], {"a.js": ["./{id}/c", "https://h.test/a.js", "https://h.test/b.js"]})
         self.assertEqual(self.graph["routes"], {"a.js": ["GET /cb/{id}"]})
         self.assertEqual(self.keys("source.table"), ["b"])
-        self.assertEqual("const db = process.env.DB_PASSWORD || '*********';", self.one("source.env", "DB_PASSWORD")["source"]["excerpt"])
+        self.assertEqual("process.env.DB_PASSWORD", self.one("source.env", "DB_PASSWORD")["source"]["excerpt"])
         for what in ("import specifiers", "route paths", "table names"):
             self.note(f"1 {what} hold an address that could not be taken out and were left out")
         self.assertEqual([x for x in never if x in self.stored()], [])
         self.assertTrue(all(x in (self.repo / "a.js").read_text("utf-8") for x in never))  # positive control
 
     def test_what_an_excerpt_shows(self):
-        key, word, at = FT.SECRETS["aws-key"], "Fixture-Pass" + "Word", "@"
-        for text, want in (
-                ("a('x', process.env.A, `y${b}z`) // c", "a('*', process.env.A, `**{b}*`)"),
-                ("x = os.getenv('A', 'hunter2')", "x = os.getenv('A', '*******')"),
-                (f"f('{key}', os.getenv('A'), {key})", "f('<secret:aws-key>', os.getenv('A'), <secret:aws-key>)"),
-                (f"os.getenv('A'); /* {key} */ b", "os.getenv('A'); b"),
-                (f"os.getenv('A'); u = q://u:{word}{at}h.test", "os.getenv('A'); u = q:"),
-                (f"os.getenv('A'); u = '{'z' * 2000}'; v", "os.getenv('A'); u = '" + "*" * 139),
-                ("password=hunter2; os.getenv('A')", "password=*******; os.getenv('A')"),
-                ("x = `\nhunter2 ${os.getenv('A')}`", "*********" + "{os.getenv('A')}`"),
-                ("z" * 200 + "; os.getenv('A')", "getenv('A')"), ("os.getenv('A', \"get\", 'getx', '')", "os.getenv('A', \"get\", '****', '')")):
-            self.lane({"a.js": text})
-            got = self.one("source.env", "A")["source"]["excerpt"]
-            self.assertEqual(got, want)
-        self.lane({"s.sql": "create table \"MyNotes\" (a text default 'hunter2'); -- x\n", "p.prisma": 'model A {\n  @@map("Odd")\n}'})
-        self.assertEqual(self.one("source.table", "mynotes")["source"]["excerpt"], "create table \"mynotes\" (a text default '*******');")
-        self.lane({"a.js": "app.get('/x;s=tok/y?z', auth('tok'), h)", "b.py": f"\n{at}app.route('/z', methods=['PUT'])"})
-        self.assertEqual(self.one("source.route", "GET /x/y")["source"]["excerpt"], "app.get('/x/y', auth('***'), h)")
-        self.assertEqual(self.one("source.route", "PUT /z")["source"]["excerpt"], "@app.route('/z', methods=['PUT'])")
+        """Only the matched expression: what stands beside it is never stored, whatever the language makes of it."""
+        at, word = "@", "hunter2pw"
+        env = {
+            "a.js": ("a('x', process.env.A || 'W', `y${b}z`) // W", "process.env.A"),
+            "b.tsx": ("<p>don't {process.env['A'] || 'W'}</p>; if (x) /W/.source", "process.env['A'"),
+            "c.ts": ("const password = import.meta.env.A || 'W", "import.meta.env.A"),
+            "a.py": ("x = f\"{os.environ['A']}\" + 'W'", "os.environ['A'"), "b.py": ("x = os.getenv('A', 'W')", "getenv('A'"),
+            "a.rs": ('let x = env::var("A").unwrap_or("W");', 'env::var("A"'), "a.go": ('x := os.Getenv("A") + `W`; getenv("A")', 'getenv("A"'),
+            "a.rb": ("x = ENV['A'] || %q(W) || `W` || /W/", "ENV['A'"), "a.php": ("$x = getenv('A') ?: `W`;", "getenv('A'"),
+            "a.java": ('x = System.getenv("A") + "W";', 'getenv("A"'), "a.cs": ('x = @"C:\\" + getenv("A") + "W";', 'getenv("A"'),
+            "a.kt": ('val x = System.getenv("A") ?: "W"', 'getenv("A"'), "a.swift": ('let x = #"a"b"# + getenv("A") + "W"', 'getenv("A"'),
+            "a.dart": ("x = r'\\' + getenv('A') + 'W';", "getenv('A'"), "a.scala": ('val x = getenv("A") + "W"', 'getenv("A"'),
+            "a.ex": ('x = getenv("A") <> ~s(W)', 'getenv("A"'), "a.exs": ('x = getenv("A") <> ~s(W)', 'getenv("A"'),
+            "a.vue": ("const key = import.meta.env.A || 'W' // was: W", None), "a.svelte": ("const key = import.meta.env.A || 'W'", None)}
+        self.assertEqual({Path(n).suffix for n in env} | {".jsx", ".mjs", ".cjs", ".sql", ".prisma"}, data_scan.SCAN_EXT)
+        self.lane({name: text.replace("W", word) for name, (text, _) in env.items()})
+        got = {r["source"]["path"]: r["source"]["excerpt"] for r in self.recs if r["kind"] == "source.env"}
+        self.assertEqual(got, {name: want for name, (_, want) in env.items()})
+        self.assertNotIn(word, self.stored())
+        self.assertFalse([n for n in self.cov["notes"] if "excerpt" in n])
+        self.lane({"s.sql": f"create /* {word} */ table if not exists s.\"MyNotes\" (a text default $${word}$$, b text default E'it\\'s {word}');\n",
+                   "p.prisma": f'model A {{ // {word}\n  id Int @default("{word}")\n  @@map("Odd")\n}}\nview B {{\n}}'})
+        self.assertEqual({r["key"]: r["source"]["excerpt"] for r in self.recs if r["kind"] == "source.table"},
+                         {"mynotes": 'create table if not exists s."MyNotes"', "odd": 'model A { ... @@map("Odd")', "b": "view B {"})
+        self.assertNotIn(word, self.stored())
+        routes = {
+            "a.js": (f"this.app\n  .get(\n  '/x;s={word}/y?{word}', auth('{word}'), h)", "GET /x/y", "app .get( '/x/y'"),
+            "b.js": (f"fastify.post<{{ P: '{word}' }}>(`/t`, h)", "POST /t", "fastify.post ... `/t`"),
+            "a.py": (f"{at}app.route('/z', x='{word}', methods=['PUT'])", "PUT /z", "@app.route('/z' ... methods=['PUT']"),
+            "b.py": (f"{at}app.route(rule=r'/w', methods=('POST', \"PUT\"))", "PUT /w", "@app.route(rule=r'/w', methods=('POST', \"PUT\")"),
+            "c.py": (f"{at}api.get(\"/v\", tags=['{word}'])", "GET /v", '@api.get("/v"'),
+            "urls.py": (f"u = [path('d/<int:a>', v, '{word}')]", "ANY /d/{a}", "path('d/<int:a>'"),
+            "a.rs": (f'r.route("/r", get(f("{word}")).post(g))', "POST /r", '.route("/r" ... .post('), "b.rs": ('.route("/q", put(h))', "PUT /q", '.route("/q", put('),
+            "c.rs": ('.route("/s", svc)', "ANY /s", '.route("/s"'),
+            "config/routes.rb": (f"get('/b', to: '{word}')", "GET /b", "get('/b'"),
+            "web/app/n/route.ts": (f"export async function PUT() {{ '{word}' }}", "PUT /n", "export async function PUT")}
+        self.lane({"web/package.json": '{"dependencies": {"next": "1"}}', **{name: text for name, (text, _, _) in routes.items()}})
+        for name, (_, key, want) in routes.items():
+            self.assertEqual(self.one("source.route", key)["source"]["excerpt"], want, name)
+        self.assertNotIn(word, self.stored())
+        self.lane({"a.py": f"if __name__ == '__main__': f('{word}')", "a.go": f'package main\nfunc main() {{ "{word}" }}', "a.rs": f'fn main() {{ "{word}" }}'})
+        self.assertEqual({r["key"]: r["source"]["excerpt"] for r in self.recs if r["kind"] == "source.entry"},
+                         {"a.py": "if __name__ == '__main__'", "a.go": "func main(", "a.rs": "fn main("})
+
+    def test_a_line_that_names_a_folder_or_holds_a_secret_gives_no_excerpt(self):
+        """The line as it is in the file is judged, before anything is taken out of it or cut."""
+        home, key, at = self.person("app/logs"), FT.SECRETS["aws-key"], "@"
+        url = "post" + "gres://bob:" + "Fixture-Pass" + "Word" + at + "h.test/x"
+        bad = {"a.tsx": f"export const Help = () => <p>{{process.env.A}} logs: {home}</p>", "b.ts": f"type X = {{ a: {home}/x }}; process.env.A",
+               "c.js": f"f({home}/, process.env.A)", "d.js": f"process.env.A // {self.root.as_posix()}/x", "e.py": f"'{home}'; getenv('A')",
+               "f.js": f"process.env.A;{' ' * 5000}{home}", "g.js": f"app\n .get('/ok',\nh); // {home}\nprocess.env.B",
+               "h.js": f"app // {home}\n .get('/no', h)", "i.sql": f"create table t (a int); -- {home}", "j.prisma": f'model M {{\n  @@map("m2") // {home}\n}}',
+               "k.py": f"@app.route('/p', x=1,\n methods=['PUT']) # {home}"}
+        self.lane(bad)
+        rows = {(r["source"]["path"], r["key"]): r["source"]["excerpt"] for r in self.recs if r["source"]["line"]}
+        self.assertEqual({k: v for k, v in rows.items() if v}, {("g.js", "GET /ok"): "app .get('/ok'", ("g.js", "B"): "process.env.B"})
+        self.assertEqual(len(rows), 12)
+        self.note("10 excerpts named a folder of this machine and were left out")
+        self.assertNotIn(self.LOGIN, self.stored())
+        shutil.rmtree(self.repo)
+        secret = {"a.js": f"process.env.A; f('{key}')", "b.js": f"process.env.A // {url}", "c.vue": f"process.env.A; '{key}'",
+                  "d.js": "k = `" + FT.SECRETS["private-key"] + "`; process.env.A", "e.js": f"'{key}'\nprocess.env.A\n'{key}'"}
+        self.lane(secret)
+        self.assertEqual({r["source"]["path"]: r["source"]["excerpt"] for r in self.recs if r["kind"] == "source.env"},
+                         {"a.js": None, "b.js": None, "c.vue": None, "d.js": None, "e.js": "process.env.A"})
+        self.note("3 excerpts were left out: the line holds a credential-like string")
+        shutil.rmtree(self.repo)
+        self.lane({"a.js": f"process.env.A; f('{key}') // {home}"})
+        self.note("1 excerpt named a folder of this machine and was left out")
+        self.assertFalse([n for n in self.cov["notes"] if "credential-like" in n])
 
     def test_an_import_with_a_query_names_its_file(self):
         self.lane({"a.js": "import './b.svg?raw'; import './c?x=1'; import './no?x'", "b.svg": "", "c.js": ""})
@@ -1283,7 +1352,7 @@ class LeakTest(Base):
         """Only the project and the studied folder count as known here, so a path in the temp folder can come and go."""
         there = self.tmp / "else where" / "x.js"
         files = {"a.js": f"import '{there.as_posix()}'; import '/etc/hosts'\napp.get('/etc/hosts', h)\napp.get('/users/public', h)\n"
-                         f"app.get('/dev/null', h) // {there.as_posix()}\napp.get('/usr/bin/env', h)"}
+                         f"app.get('/dev/null', h)\napp.get('/usr/bin/env', h)"}
         with mock.patch.object(evidence, "known_folders", lambda root, folders=(): evidence.folder_forms([root, *folders])), \
                 mock.patch.object(evidence, "_USER_FOLDER", re.compile("(?!)")):  # the temp folder is in the user's home
             stored = []
@@ -1688,7 +1757,8 @@ class TraceTest(Base):
         first = "run study source on its target first"
         for notes, want in ((["graph.json is larger than 32 MiB and was not stored"], "it was larger than 32 MiB and was not stored"),
                             (["x", 5, None, {}], first), ([], first), ("graph.json named a folder of this machine in it was not stored", first), (5, first),
-                            (["graph.json x was not stored"], first), (None, first)):
+                            (["graph.json x was not stored"], first), (None, first),
+                            (["graph.json named a folder of this machine in 2 strings"], first), (["graph.json is larger than 32 MiB"], first)):
             study["coverage"]["notes"] = notes
             with mock.patch.object(evidence, "load_study", lambda root, sid: study):
                 self.assertIn(want, self.fails("target-unsupported", self.trace, "a.js").message, notes)
@@ -2103,6 +2173,11 @@ class LinearTest(Base):
         self.lane({"a.js": "x", "s.prisma": f'model A {{\n  @@map("{name}")\n}}', "b.js": name}, time_limit=1)
         self.assertLess(time.monotonic() - started, self.BOUND)
 
+    def test_cleaning_is_linear(self):
+        for part in ("data:", "/data:", "!", "a!", "a/", "a@", "a:b@", "/a:b@", "/x@", "://", "a://b/", "a:b@c://", "&", "&a=", ";a=b", "?", "#", "a.b@c.de/"):
+            for end in ("", ",", "@localhost", "=x"):
+                self.timed(part + end, lambda: source._clean(part * (self.SHORT // len(part)) + end))  # noqa: B023
+
     def test_excerpts_of_one_long_line_are_linear(self):
         key = FT.SECRETS["aws-key"]
         for name, text in (("strings", "process.env.K%d;'a';"), ("code", "process.env.K%d;bbbbbbb;"), ("comments", f"process.env.K%d;/* {key} */"),
@@ -2110,18 +2185,26 @@ class LinearTest(Base):
             whole = "".join(text % i for i in range(6000)) + "'" + "c" * 99 + "';" + f"/*{key}*/" * 2000 + "'" + "c" * self.SHORT + "'"
             em = engine.Emitter(SID, ".", safety.Budget(), "tool:source@0")
             f = source._File(source._Study(types.SimpleNamespace(path=self.repo, folders=()), em, {"projectRoot": self.root}), "a.js", "a.js", whole, 0, None)
-            f.spans()
-            looks = []
+            looks, real = [], evidence.names_folder
 
-            class Spans(list):
+            class Text(str):
+                def find(self, *a):
+                    looks.append(a)
+                    return str.find(self, *a)
+
                 def __getitem__(self, k):
                     looks.append(k)
-                    return list.__getitem__(self, k)
-            f.secrets, f.src.ends = Spans(f.secrets), Spans(f.src.ends)
-            f.excerpt(whole.index("K5999"), lambda text: None)      # a run of comments shows nothing, and ends as well
-            self.assertLess(len(looks), 1024)
+                    return str.__getitem__(self, k)
+            f.src.line_start(0)
+            f.spans()
+            f.text = Text(whole)
+            with mock.patch.object(evidence, "names_folder", lambda text, forms: looks.append(len(text)) or real(text, forms)):
+                for n in range(9):
+                    f.excerpt([(whole.index(f"K599{n}"), whole.index(f"K599{n}") + 5)])
+            self.assertEqual(len(looks), 3, name)      # the line is found, taken and judged once
+            f.text, f.verdicts = whole, {}
             self.timed(name, f.env)
-            self.assertEqual(em.coverage["notes"], [])
+            self.assertEqual((em.coverage["notes"], len(f.seen)), ([], 6000))
 
     def test_hostile_manifests(self):
         for text in ("," * 5000000, "{" + ",\n" * 2000000, "/*" * 2000000, '"' * 5000000):
