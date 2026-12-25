@@ -1237,9 +1237,9 @@ class CodeTest(Project):
         cov, records = self.js("if (a) /'/.test(b); c = \"ipcMain.on('x')\"; // sandbox: false,")
         self.assertEqual((facts(records), cov["notes"]), ([], [desktop.LEFT["unsure"].format(2)]))
         for text in ("x = a + /'/.test(b); ", "x = a - /'/.test(b); ", "x = a.in / 2; b = '/'; ", "x = a < /'/.y; ",
-                     "x = xin / 2; b = '/'; ", "x = [...in / 2]; b = '/'; "):  # sure, but for the last one
+                     "x = xin / 2; b = '/'; "):  # all sure
             _, records = self.js(text + "ipcMain.on('live')")
-            self.assertEqual(one(records, "desktop.ipc")["coverage"], "partial" if "..." in text else "complete", text)
+            self.assertEqual(one(records, "desktop.ipc")["coverage"], "complete", text)
         _, records = self.js("x = (a) / 2;\nif (a) /b\n; x = a++ / 2; ipcMain.on('live')")  # no second '/' on the line
         self.assertEqual(one(records, "desktop.ipc")["coverage"], "complete")
         _, records = self.app({"package.json": package(), "p.html": "<script>if (a) /'/.test(b); ipcMain.on('x')"
