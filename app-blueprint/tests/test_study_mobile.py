@@ -395,10 +395,8 @@ class AxmlTest(unittest.TestCase):
             [axml.NAME_MAX, axml.NAME_MAX + 3], long[1:], []))
         with self.assertRaises(ValueError):
             axml.read(document(strings, element(2), element(), END, END))
-        proto = [(0, "manifest", {long: "x", "android:" + long: "x", "android:name": "y"}), (1, long, {}), (2, "a", {}),
-                 (1, "a", {})]
-        self.assertEqual(aabproto.read(A.make_proto_manifest(proto)), (
-            [(0, "manifest", {"android:name": "y"}), (1, "a", {})], [axml.LONG_NOTE.format(3)]))
+        got = axml.read(document(strings, element(), element(2), element(2), END, element(1), END, END, END))
+        self.assertEqual(got, ([(0, "manifest", {})], [axml.LONG_NOTE.format(1)]))
 
     def test_only_the_names_asked_for(self):
         elements = [(0, "manifest", {"package": "a", "other": "b", "android:name": "c", "tools:name": "d"})]
@@ -471,6 +469,21 @@ class ProtoTest(unittest.TestCase):
         self.assertEqual(aabproto.parse_xml(node(b"a", inner, attrs)),
                          [(0, "a", {"@0x01010003": "1", "x": "1", "{urn:y}x": ""}), (1, "b", {}), (2, "c", {}),
                           (1, "d", {})])
+
+    def test_long_names_are_left_out(self):
+        long = "n" * (aabproto.NAME_MAX + 1)
+        proto = [(0, "manifest", {long: "x", "android:" + long: "x", "android:name": "y"}), (1, long, {}), (2, "a", {}),
+                 (1, "a", {})]
+        self.assertEqual(aabproto.read(A.make_proto_manifest(proto)), (
+            [(0, "manifest", {"android:name": "y"}), (1, "a", {})], [aabproto.LONG_NOTE.format(3)]))
+        for n, uri in ((0, b"u"), (1, long.encode())):
+            attribute = field(4, field(1, uri) + field(2, b"n") + field(3, b"v"))
+            got, limitations = aabproto.read(field(1, field(3, b"a") + attribute))
+            self.assertEqual((len(got[0][2]), limitations), (1 - n, [aabproto.LONG_NOTE.format(1)] * n))
+        just = long[1:]
+        self.assertEqual(aabproto.read(A.make_proto_manifest([(0, just, {just: "x"})])), ([(0, just, {just: "x"})], []))
+        got = aabproto.read(field(1, field(3, b"a") + field(4, field(1, just.encode()) + field(2, b"n"))))
+        self.assertEqual((len(got[0][0][2]), got[1]), (1, []))
 
     def test_fields_of_another_type_are_passed_over(self):
         def number(n, value=2):
@@ -875,6 +888,15 @@ class FactsTest(Project):
                                  ({"classes": 1}, "partial", [mobile.SDK_PARTIAL]))
         records, _, _ = run_lane(self.tmp / "in" / "link")
         self.assertEqual(by_key(records, "mobile.sdk")["okhttp3"]["coverage"], "partial")
+        for rel, coverage in (("b.APK", "partial"), ("b.txt", "complete")):  # the walk itself skips it, as it does a link
+            def files(target):
+                target.on_skip(rel, "symlink", None)
+                target.on_skip("c.txt", "error", None)
+                yield "a.apk"
+            with mock.patch.object(engine.Target, "files", files):
+                records, study, _ = run_lane(self.tmp / "in" / "link")
+            self.assertEqual(by_key(records, "mobile.sdk")["okhttp3"]["coverage"], coverage)
+            self.assertEqual(study["skipped"], {"symlink": 1, "error": 1})
         records, _ = self.lane(A.zip_bytes([manifest, one, A.ZipEntry("assets/x.apk", b"", method=0, flags=1,
                                                                       compressed=b"x", usize=1, crc=1)]))
         self.assertEqual(by_key(records, "mobile.sdk")["okhttp3"]["coverage"], "complete")  # never read, as item 7 says
@@ -910,6 +932,17 @@ class FactsTest(Project):
         want = {"aws-key"} | {"url-password"} & set(safety.SECRET_PATTERNS)
         self.assertEqual({k.split("@")[0] for k in facts(records)["secret.embedded"]}, want)
 
+    def test_what_is_kept_of_a_url_is_looked_at_again(self):
+        aws = SECRETS["aws-key"]
+        url = f"https://h.test/{aws}/x"
+        with mock.patch.object(mobile, "_secret_url", return_value=False):
+            records, coverage = self.lane(apk(HEAD + filters({"scheme": "https"}, {"host": aws + ".h.test"}), [url], [],
+                                              {BUNDLE: f'x="{url}";y="/api/ok"'}))
+        self.assertEqual(facts(records)["mobile.endpoint"], {"/api/ok": {"from": "bundle"}})
+        self.assertNotIn("mobile.deeplink", facts(records))
+        self.assertIn(mobile.LEFT_OUT["secret"].format(3), coverage["notes"])
+        self.assertNotIn(aws, json.dumps([records, coverage]))
+
     WEB = 'fetch("/api/x");k="' + FT.SECRETS["aws-key"] + '"'
 
     def test_web_assets_of_android_apps(self):
@@ -943,6 +976,7 @@ class FactsTest(Project):
                 f"aws-key@{APP}public/a.js"] * bool(frameworks)
             self.assertEqual(sorted(got.get("secret.embedded", {})), want)
         no_www = {k: v for k, v in plain.items() if "/www/" not in k}
+        no_www[APP + "www"] = ""   # a file, not the folder
         records, _ = self.lane(stored_zip({**no_www, APP + "config.xml": ""}))
         self.assertNotIn("mobile.framework", facts(records))
         self.assertIn("/api/x", facts(records)["mobile.endpoint"])
@@ -1769,6 +1803,16 @@ class LimitsTest(Project):
             _, coverage, _ = run_lane(self.put("a.apk", data), memberBytes=9000)
         self.assertEqual(coverage["skipped"], {"too-large": 1})
 
+    def test_only_a_large_bundle_gets_its_note(self):
+        dexes = A.make_dex(["/api/x" + "a" * 3000], [])
+        for entry, limits, reason in ((A.ZipEntry(DEX, dexes, method=0), {"memberBytes": 2500}, "too-large"),
+                                      (A.ZipEntry(BUNDLE, b"", method=0, flags=1, compressed=b"x", usize=1, crc=1), {},
+                                       "encrypted")):
+            _, coverage = self.lane(A.zip_bytes([A.ZipEntry(AXML, A.make_axml([(0, "manifest", {"package": "a.b"})]),
+                                                            method=0), entry]), **limits)
+            self.assertEqual(coverage["skipped"], {reason: 1})
+            self.assertNotIn(mobile.JS_LOSS, " ".join(coverage["notes"]))
+
     def test_the_caps_at_their_boundary(self):
         lane = mobile._Lane(mock.Mock(), mock.Mock())
         with mock.patch.object(mobile, "HINTS_MAX", 3), mock.patch.object(mobile, "TOKENS_MAX", 100):
@@ -1828,6 +1872,13 @@ class LimitsTest(Project):
         for value in ([1], {"a": 1}):
             with self.assertRaises(safety.Stop):
                 list(lane.items(value, set()))
+        lane, one, entry = mobile._Lane(mock.Mock(), mock.Mock()), ["a"], "x" * 9
+        seen = set()
+        self.assertEqual([list(lane.items(one, seen)) for _ in range(3)], [["a"], [], []])
+        self.assertEqual(list(lane.items([entry] * 9 + ["b"], set(), 2)), [entry, "b"])
+        self.assertEqual((list(lane.items(None, seen)), lane.left["list"]), ([], 0))
+        with mock.patch.object(mobile, "LINES_MAX", 3):  # for JavaScript only
+            self.assertIn("mobile.package", facts(self.ios()[0]))
         for n, notes in ((mobile.FILTER_LINKS_MAX, []), (mobile.FILTER_LINKS_MAX + 1, [mobile.LEFT_OUT["list"].format(1)])):
             for info in ([{"CFBundleURLSchemes": [f"s{i}" for i in range(n)]}],
                          [{"CFBundleURLSchemes": [f"s{i}"]} for i in range(n)]):
