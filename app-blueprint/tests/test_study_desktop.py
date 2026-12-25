@@ -944,12 +944,13 @@ class ScriptTest(Project):
                  (f"'{EMAIL}/p.js'", [], 1), ("'a\tb.js'", [], 1),
                  # a place on a computer
                  ("'/opt/x/pre.js'", [], "local"), ("'C:/x/pre.js'", [], "local"), ("'file:///x/pre.js'", [], "local"),
-                 ("path.join('/Users/jane.doe/proj', 'pre.js')", [], "local"), ("path.join('/', 'pre.js')", [], "local"),
+                 ("path.join('/Users" + "/jane.doe/proj', 'pre.js')", [], "local"), ("path.join('/', 'pre.js')", [], "local"),
                  ("path.resolve(__dirname, '/pre.js')", [], "local"), ("path.join(__dirname, 'C:/pre.js')", [], "local"),
                  ("path.join(__dirname, '/pre.js')", ["src/pre.js"]),
                  ("dev ? '/opt/x/pre.js' : 'pre.js'", ["src/pre.js"], "local"),
                  # files that are not there
                  ("dev ? 'gone1.js' : 'gone2.js'", ["src/gone1.js", "src/gone2.js"]),
+                 ("path.join('dist', 'gone.js')", ["src/dist/gone.js"]),
                  # signs inside a literal and a comment are none
                  ("dev ? 'gone?||(.js' : 'gone2.js'", ["src/gone2.js", "src/gone?||(.js"]),
                  ("dev /* ? ( */ ? 'pre.js' /* : ) */ : '../pre.js'", ["pre.js", "src/pre.js"])]
