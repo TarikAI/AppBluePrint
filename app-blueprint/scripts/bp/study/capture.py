@@ -60,6 +60,7 @@ _TYPES = ("string", "number", "boolean", "null")
 SOME_LEFT = "some requests or steps were not read; counts and shapes may be incomplete"
 MANY_KEYS = "more than 50 keys in an object; the rest not read"
 STOPPED = "the reading stopped early; what was not yet read is missing from this study"
+TYPED_PART = "a part of this held a value typed in the flow and was replaced; different things may read alike"
 TYPED_HOST = "the host held a typed value; it is stored as {host}"
 MANY_VALUES = "over 500 distinct typed values: labels, path segments, query names and key names were not stored"
 # a key or a query name that is a path of a computer (a file listing may use them)
@@ -462,6 +463,7 @@ class _Flow:
         self.many = False
         self.unlabelled = 0  # labels not stored
         self.replaced = 0    # labels stored with part of them replaced
+        self.swapped = 0     # path segments, labels and keys in which a typed value was replaced
         self.unnamed = 0     # query names not stored
 
     def learn(self, steps):
@@ -540,6 +542,7 @@ class _Flow:
             self.counts["typed"] += 1
         if self.holds_typed(rest):
             return None
+        self.swapped += bool(parts)
         return "".join(parts) + text[pos:]
 
     def label(self, value):
@@ -621,6 +624,7 @@ class _Flow:
         for i, seg in enumerate(raw):
             if seg and i in typed:
                 self.counts["typed"] += 1
+                self.swapped += 1
                 seg = "{id}"
             plain = unquote(seg)
             if plain == "@fs" or (len(plain) == 2 and plain[1] in ":|" and plain[0].isalpha()):
@@ -705,7 +709,7 @@ class _Flow:
         words say the type."""
         shape, cut = keys.json_shape_info(value)
         lims = [safety.deeper_note(4)] if cut else []
-        many, lost, odd = [False], [False], [False]
+        many, lost, odd, swapped = [False], [False], [False], [False]
 
         def clean(raw, out):
             self.em.budget.check_time()
@@ -723,6 +727,8 @@ class _Flow:
                         name = "{id}"
                     elif self.holds_typed(name):
                         self.counts["typed"] += 1
+                        self.swapped += 1
+                        swapped[0] = True
                         name = "{id}"
                     sub = clean(raw.get(key), sub)
                     done[name] = _merge(done[name], sub) if name in done else sub
@@ -737,7 +743,7 @@ class _Flow:
 
         shape = clean(value, shape)
         return shape, lims + ([MANY_KEYS] if many[0] else []) + ([NO_KEYS] if lost[0] else []) \
-            + ([ODD_TYPE] if odd[0] else [])
+            + ([ODD_TYPE] if odd[0] else []) + ([TYPED_PART] if swapped[0] else [])
 
     def note(self):
         for name, text in _COUNTED.items():
@@ -916,8 +922,9 @@ def _steps(em, flow, steps, requests, digest, replaced):
             flow.counts["repeat"] += 1
         lims = list(base) + ([MANY_VALUES] if flow.many else []) + ([REPEATED] if times[n] > 1 else [])
         lims += _step_requests(em, flow, step.get("requests"), requests)
-        unlabelled, hidden = flow.unlabelled, flow.replaced
+        unlabelled, hidden, swapped = flow.unlabelled, flow.replaced, flow.swapped
         screen = flow.label(step.get("screen"))
+        screen_lims = base + ([TYPED_PART] if flow.swapped > swapped else [])
         value = _marker(step["value"]) if step.get("value") is not None else None
         if action == "navigate":
             where = flow.url(step.get("url"))
@@ -933,6 +940,8 @@ def _steps(em, flow, steps, requests, digest, replaced):
             lims.append(NO_LABEL)
         if flow.replaced > hidden:
             lims.append(REPLACED_LABEL)
+        if flow.swapped > swapped:
+            lims.append(TYPED_PART)
         number = f"{n}#{numbers[n]}" if numbers[n] > 1 else str(n)  # two steps never become one record
         key = f"{number} {action} {what}".rstrip()
         if action == "type":
@@ -948,7 +957,7 @@ def _steps(em, flow, steps, requests, digest, replaced):
                 coverage="partial" if lims else "complete")
         if screen:
             em.emit("flow.screen", screen, f"The flow reaches the screen {screen}.", path=".", digest=digest,
-                    data={}, limitations=base, coverage="partial" if base else "complete")
+                    data={}, limitations=screen_lims, coverage="partial" if screen_lims else "complete")
 
 
 def _step_requests(em, flow, items, requests):
@@ -965,7 +974,7 @@ def _step_requests(em, flow, items, requests):
             flow.counts["requests"] += 1
             lims[NOT_REQUEST] = None
             continue
-        unnamed = flow.unnamed
+        unnamed, swapped = flow.unnamed, flow.swapped
         target = flow.url(item["url"])
         if not target:
             flow.counts["requests"] += 1
@@ -975,6 +984,8 @@ def _step_requests(em, flow, items, requests):
         key = requests.add(item["method"], target, status, given="status" in item)
         if flow.unnamed > unnamed:
             requests.endpoints[key]["limitations"][NO_QUERY] = None
+        if flow.swapped > swapped:
+            requests.endpoints[key]["limitations"][TYPED_PART] = None
         for side, value in (("request", item.get("requestShape")), ("response", item.get("responseShape"))):
             if value is None:
                 continue
@@ -1074,7 +1085,7 @@ def _har_entry(em, flow, i, entry, requests, pieces):
         em.note("HAR entries that are not a request and a response were skipped")
         requests.left += 1
         return
-    unnamed = flow.unnamed
+    unnamed, swapped = flow.unnamed, flow.swapped
     target = flow.url(request["url"])
     if target is None:
         flow.counts["other"] += 1
@@ -1099,6 +1110,8 @@ def _har_entry(em, flow, i, entry, requests, pieces):
     key = requests.add(request["method"], (target[0], target[1], names), status)
     if flow.unnamed > unnamed:
         requests.endpoints[key]["limitations"][NO_QUERY] = None
+    if flow.swapped > swapped:
+        requests.endpoints[key]["limitations"][TYPED_PART] = None
     post, content = _obj(request.get("postData")), _obj(response.get("content"))
     for side, container, encoded in (("request", post, False),
                                      ("response", content, content.get("encoding") == "base64")):

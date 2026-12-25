@@ -248,7 +248,8 @@ class CaptureFixtureTest(Project):
         study, records = self.cap(steps)
         self.assertEqual(found_in(self.stored(), ["Zed-Quillfeather", "zed%2dquill", "904817"]), [])
         got = by_kind(records)
-        self.assertEqual(list(got["flow.screen"]), ["Hi <typed:16 chars> <typed:6 chars>"])
+        # the two values as they were typed one after the other are found without the space between them, as one
+        self.assertEqual(list(got["flow.screen"]), ["Hi <typed:23 chars>"])
         self.assertIn("3 click row <typed:16 chars>", got["flow.step"])
         self.assertEqual(list(got["web.endpoint"]), ["GET a.test/u/{id}/x/{id}"])
         self.assertEqual(got["web.endpoint"]["GET a.test/u/{id}/x/{id}"]["data"]["queryParams"], ["q"])
@@ -2813,6 +2814,32 @@ class NameFieldTest(Project):
         self.assertIn(importers.NOT_A_NAME, first["limitations"])
         self.assertNotIn(importers.NOT_A_NAME, second["limitations"])
         self.assertNotIn(PASSWORD, self.stored())
+
+
+class CommonWordTest(Project):
+    """A typed value that is a common word changes keys: the records say so (S5)."""
+
+    def test_the_records_it_touched_are_partial(self):
+        urls = ["https://a.test/api/users", "https://a.test/api/user-roles", "https://a.test/api/superusers"]
+        steps = [step(1, "type", target="search box", value="users"),
+                 step(2, "click", target="all users", screen="list of users", requests=[
+                     request(u) for u in urls] + [request("https://a.test/k", responseShape={"users": 1})]),
+                 step(3, "navigate", url=urls[0]), step(4, "click", target="other")]
+        _, records = self.cap(steps, har={"log": {"entries": [
+            {"request": {"method": "GET", "url": "https://a.test/har/users"}, "response": {"status": 200}}]}})
+        got = by_kind(records)
+        flows = {r["key"].split()[0]: r for r in got["flow.step"].values()}
+        for n in ("2", "3"):
+            self.assertEqual(flows[n]["coverage"], "partial", n)
+            self.assertIn(capture.TYPED_PART, flows[n]["limitations"])
+        self.assertNotIn(capture.TYPED_PART, flows["4"]["limitations"])
+        for key in ("GET a.test/api/{id}", "GET a.test/har/{id}"):
+            self.assertEqual(got["web.endpoint"][key]["coverage"], "partial", key)
+            self.assertIn(capture.TYPED_PART, got["web.endpoint"][key]["limitations"])
+        shape = got["web.payload-shape"]["GET a.test/k response"]
+        self.assertEqual((shape["coverage"], shape["limitations"]), ("partial", [capture.TYPED_PART]))
+        screen = got["flow.screen"]["list of <typed:5 chars>"]
+        self.assertEqual((screen["coverage"], screen["limitations"]), ("partial", [capture.TYPED_PART]))
 
 
 if __name__ == "__main__":
