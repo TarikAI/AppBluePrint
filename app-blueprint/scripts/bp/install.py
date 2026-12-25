@@ -2,11 +2,14 @@
 
 Layout of the copy: blueprint.py (the launcher), bp/**/*.py (no __pycache__), the map assets, MANIFEST (every file
 copied, written after the assets) and VERSION, written last. The package is built in bin/bp.new and swapped in, so a
-reader sees either the old or the new package. check_package() is the start-up completeness check that reads MANIFEST.
+reader sees either the old or the new package. Then everything else in bin/ is removed: Python looks for modules there,
+and the launcher refuses a copy that holds a file its MANIFEST does not list. No link is followed.
+check_package() is the start-up completeness check that reads MANIFEST.
 """
 import importlib
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import shutil
 import stat
 import sys
@@ -58,38 +61,71 @@ def _replace(src, dst, in_use, undo=None):
             time.sleep(0.2)
 
 
-def _writable(path):
-    """Clear the read-only bit of path (best effort); leaves the other mode bits alone."""
+def _is_link(path):
+    """A symbolic link, or on Windows a junction (which os.path.islink does not know)."""
     try:
-        os.chmod(path, os.stat(path).st_mode | stat.S_IWRITE)
+        os.readlink(path)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _writable(path):
+    """Clear the read-only bit of path (best effort); leaves the other mode bits alone. For a link it does nothing:
+    that would change the file it leads to."""
+    try:
+        if not _is_link(path):
+            os.chmod(path, os.stat(path).st_mode | stat.S_IWRITE)
     except OSError:
         pass
 
 
 def _copy(src, dst):
     """Copy the bytes only: a read-only skill file must not become a read-only file in .blueprint/bin."""
-    if os.path.lexists(dst):
-        _writable(dst)
-        try:
-            os.remove(dst)
-        except OSError:
-            die(f"Could not replace {dst}: it is in use. Close what holds it open, "
-                "then run: python <skill>/scripts/blueprint.py init --refresh-tool")
+    _clear(dst)
     shutil.copyfile(src, dst)
 
 
+def _clear(path):
+    """Make place for a new file: whatever is there goes, a folder or a link (not its target) too."""
+    try:
+        _rmtree(path)
+    except OSError:
+        die(f"Could not replace {path}: it is in use. Close what holds it open, "
+            "then run: python <skill>/scripts/blueprint.py init --refresh-tool")
+
+
+def _swap_in(tmp, dst):
+    """tmp takes the place of the file dst. A folder or a link of that name is removed first, never written through."""
+    if _is_link(dst) or os.path.isdir(dst):
+        _clear(dst)
+    else:
+        _writable(dst)  # Windows will not replace a read-only file
+    _replace(tmp, dst, in_use=dst)
+
+
 def _rmtree(path):
-    """Delete a folder even when files in it are read-only (Windows refuses to delete those).
+    """Delete a folder, a file or a link (never its target), read-only ones too (Windows refuses to delete those).
 
     The read-only bits are cleared by hand first, so no onerror/onexc handler is needed (their names differ across
-    Python 3.10 to 3.14). Raises OSError if the folder still cannot be deleted, for example when it is in use.
+    Python 3.10 to 3.14). Raises OSError if something still cannot be deleted, for example when it is in use.
     """
     if not os.path.lexists(path):
         return
+    if _is_link(path):
+        os.unlink(path)
+        return
     _writable(path)  # a read-only folder attribute would otherwise leave an undeletable leftover
-    for folder, dirs, files in os.walk(path):
-        for name in dirs + files:
-            _writable(os.path.join(folder, name))
+    if not os.path.isdir(path):
+        os.remove(path)
+        return
+    todo = [path]
+    while todo:  # not os.walk, which goes through a junction up to Python 3.11
+        with os.scandir(todo.pop()) as entries:
+            for e in entries:
+                _writable(e.path)
+                if e.is_dir(follow_symlinks=False) and not _is_link(e.path):
+                    todo.append(e.path)
     shutil.rmtree(path)
 
 
@@ -116,11 +152,42 @@ def write_manifest(dest, files):
     """Write dest/MANIFEST: a first line "# app-blueprint tool <TOOL_VERSION>", then every copied file (relative to
     dest, forward slashes, sorted, LF), never VERSION or MANIFEST itself. Temp file plus replace, like every step."""
     names = sorted({f for f in files if f not in ("VERSION", MANIFEST)})
-    tmp = dest / (MANIFEST + ".tmp")
-    tmp.write_bytes((_MANIFEST_HEAD + TOOL_VERSION + "\n" + "".join(n + "\n" for n in names)).encode("utf-8"))
-    if (dest / MANIFEST).exists():
-        _writable(dest / MANIFEST)  # Windows will not replace a read-only file
-    _replace(tmp, dest / MANIFEST, in_use=dest / MANIFEST)
+    _write(dest, MANIFEST, _MANIFEST_HEAD + TOOL_VERSION + "\n" + "".join(n + "\n" for n in names))
+
+
+def _write(dest, name, text):
+    """dest/name with this text, through a temp file."""
+    tmp = dest / (name + ".tmp")
+    _clear(tmp)
+    tmp.write_bytes(text.encode("utf-8"))
+    _swap_in(tmp, dest / name)
+
+
+def unlisted(home, listed):
+    """What is in the tool folder home and is neither one of the listed files, MANIFEST or VERSION nor a folder of one:
+    the topmost names, relative, sorted. A link counts always, whatever its name: the tool makes none."""
+    keep = {*listed, MANIFEST, "VERSION"}
+    folders = {p.as_posix() for name in listed for p in PurePosixPath(name).parents}
+    out, todo = [], [""]
+    while todo:
+        folder = todo.pop()
+        with os.scandir(home / folder) as entries:
+            for e in entries:
+                name = folder + e.name
+                if _is_link(e.path):
+                    out.append(name)
+                elif e.is_dir(follow_symlinks=False):
+                    (todo if name in folders else out).append(name + "/" if name in folders else name)
+                elif name not in keep:
+                    out.append(name)
+    return sorted(out)
+
+
+def own_leftover(name, listed):
+    """A name (of unlisted) that an interrupted refresh leaves behind. Python cannot import from any of them, so a copy
+    that holds one still runs; the next refresh removes it."""
+    return name in ("bp.new", "bp.old") or re.fullmatch(r"bp\.stale-[0-9a-f]+", name) is not None \
+        or name.endswith(".tmp") and "/" not in name and name[:-4] in {*listed, MANIFEST, "VERSION"}
 
 
 def read_manifest(home):
@@ -264,8 +331,12 @@ def copy_tool(root, _stop_after=None):
         print(f"This is already the project's copy (tool {TOOL_VERSION}). Run the skill's script to refresh it: "
               "python <skill>/scripts/blueprint.py init --refresh-tool")
         return []
+    for place in (dest.parent, dest):
+        if _is_link(place):  # a project can bring one, and what it leads to is not the project's copy of the tool
+            die(f"{place} is a link. The tool deletes and writes only in a real folder: remove the link, "
+                "then run: python <skill>/scripts/blueprint.py init --refresh-tool")
     dest.mkdir(parents=True, exist_ok=True)
-    written = []
+    written, before = [], (read_manifest(dest) or ("", []))[1]
     # step 2: the package, built beside the old one and swapped in
     new, old, live = dest / "bp.new", dest / "bp.old", dest / "bp"
     for stale in sorted(dest.glob("bp.stale-*")):  # leftovers that were locked last time: best effort
@@ -283,12 +354,12 @@ def copy_tool(root, _stop_after=None):
         _copy(src, new / rel)
         if _stop_after == "2-partial" and i == len(files) // 2:
             return written
-    had_live = live.exists()
+    had_live = os.path.lexists(live)
     if had_live:
         _replace(live, old, in_use=live)
 
     def put_back():  # the new package could not take its place: keep the old one working
-        if had_live and not live.exists():
+        if had_live and not os.path.lexists(live):
             try:
                 os.replace(old, live)
             except OSError:
@@ -307,19 +378,32 @@ def copy_tool(root, _stop_after=None):
         for src in sources:
             tmp = dest / (src.name + ".tmp")
             _copy(src, tmp)
-            if (dest / src.name).exists():
-                _writable(dest / src.name)  # Windows will not replace a read-only file
-            _replace(tmp, dest / src.name, in_use=dest / src.name)
+            _swap_in(tmp, dest / src.name)
             written.append(src.name)
         if _stop_after == step:
             return written
+    # step 4r: remove everything else, while MANIFEST and VERSION still are the old ones: a refresh that stops or fails
+    # here is not finished. bp.old and bp.stale-* may stay when something holds them open (contract 1.7)
+    removed = []
+    for name in unlisted(dest, written):
+        mine = own_leftover(name, [*before, *written])
+        try:
+            _rmtree(dest / name)
+        except OSError as e:
+            if not name.startswith(("bp.old", "bp.stale-")) or not mine:
+                die(f"Could not remove {dest / name} ({type(e).__name__}): it is not part of the tool, and nothing else "
+                    "may be in this folder, where Python looks for modules. Remove it, "
+                    "then run: python <skill>/scripts/blueprint.py init --refresh-tool")
+        if not mine and name not in before:
+            removed.append(ascii(name))
+    if removed:
+        print(f"Removed from .blueprint/bin, not part of the tool: {', '.join(removed[:5])}"
+              + (f", and {len(removed) - 5} more" if len(removed) > 5 else ""))
     # step 4m: MANIFEST, the list of every file copied, through a temp file (see check_package for how it is read)
     write_manifest(dest, written)
     if _stop_after == "manifest":
         return written
     # step 5: VERSION last, so doctor reports the copy current only when it is complete
-    if (dest / "VERSION").exists():
-        _writable(dest / "VERSION")
-    (dest / "VERSION").write_text(TOOL_VERSION + "\n", encoding="utf-8")
+    _write(dest, "VERSION", TOOL_VERSION + "\n")
     written.append("VERSION")
     return written

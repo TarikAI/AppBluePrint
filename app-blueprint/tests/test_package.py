@@ -896,6 +896,312 @@ class RefreshRobustnessTest(CopyTestBase):
         self.assert_complete(bp.TOOL_VERSION)
 
 
+def link(place, target):
+    """A link at `place` that leads to `target`: a symbolic link, for a folder on Windows a junction (no rights needed)."""
+    if os.name == "nt" and target.is_dir():
+        import _winapi
+        _winapi.CreateJunction(str(target), str(place))
+    else:
+        place.symlink_to(target, target_is_directory=target.is_dir())
+
+
+def can_link_files():
+    with tempfile.TemporaryDirectory(prefix="bp-link-") as tmp:
+        try:
+            Path(tmp, "a").symlink_to(Path(tmp, "b"))
+        except OSError:
+            return False
+    return True
+
+
+class ForeignFilesTest(CopyTestBase):
+    """Review of PR 37: a refresh left files in .blueprint/bin that it did not write, and Python looks there first."""
+    MODULES = ("json.py", "csv.py", "re.py", "os.py", "bp.py", "argparse/__init__.py", "bp/json.py", "bp/views/extra.py")
+    OTHERS = ("notes.txt", "json.pyc", "a b/c.txt", "__pycache__/json.cpython-399.pyc",
+              "bp/__pycache__/cli.cpython-399.pyc", "bp/views.js", "blueprint.pyw", "VERSION.txt", ".hidden", "bp.zip")
+
+    def setUp(self):
+        super().setUp()
+        self.marker = self.base / "RAN"
+        self.outside = self.base / "outside"
+        (self.outside / "sub").mkdir(parents=True)
+        for name in ("keep.txt", "sub/deep.txt"):
+            (self.outside / name).write_text("mine\n", encoding="utf-8")
+            make_read_only(self.outside / name)
+        self.before = self.look(self.outside)
+
+    def look(self, folder):
+        return {p.relative_to(folder).as_posix(): (os.lstat(p).st_mode, p.read_bytes() if p.is_file() else None)
+                for p in sorted(folder.rglob("*"))}
+
+    def plant(self, rel):
+        path = self.bin / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"open({str(self.marker)!r}, 'a').write(__name__ + chr(10))\n", encoding="utf-8")
+
+    def listed(self):
+        return (self.bin / "MANIFEST").read_text(encoding="utf-8").splitlines()[1:]
+
+    def assert_only_the_tool(self):
+        """Exactly the files of MANIFEST, MANIFEST and VERSION, and no other folder, nothing a link."""
+        files, folders = set(), set()
+        for p in self.bin.rglob("*"):
+            self.assertRaises((OSError, ValueError), os.readlink, p)
+            (folders if p.is_dir() else files).add(p.relative_to(self.bin).as_posix())
+        self.assertEqual(files, {*self.listed(), "MANIFEST", "VERSION"})
+        self.assertEqual(folders, {q.as_posix() for f in self.listed() for q in Path(f).parents} - {"."})
+        self.assertEqual(self.look(self.outside), self.before, "nothing outside .blueprint/bin may change")
+        self.assert_guards_work()
+        self.assertFalse(self.marker.exists())
+
+    def test_a_refresh_removes_what_it_did_not_write(self):
+        self.init_package_copy()
+        for rel in (*self.MODULES, *self.OTHERS):
+            self.plant(rel)
+        make_read_only(self.bin / "json.py")
+        (self.bin / "empty").mkdir()
+        r = self.refresh()
+        self.assertIn("Removed from .blueprint/bin, not part of the tool: '.hidden', 'VERSION.txt', '__pycache__', 'a b', "
+                      "'argparse', and 10 more\n", r.stdout)
+        self.assert_only_the_tool()
+        self.assertEqual(self.copy_run("sync").returncode, 0)
+        self.assertFalse(self.marker.exists())
+        self.assertNotIn("emoved", self.refresh().stdout)  # nothing to say when there was nothing
+
+    def test_a_refresh_from_an_older_tool(self):
+        """Files of the old MANIFEST that the new tool does not have go too, without a word: they were the tool's."""
+        self.init_package_copy()
+        self.age_package_copy()
+        self.plant("json.py")
+        (self.bin / "tab-gone.js").write_text("old\n", encoding="utf-8")
+        with open(self.bin / "MANIFEST", "a", encoding="utf-8", newline="\n") as f:
+            f.write("tab-gone.js\n")
+        r = self.refresh()
+        self.assertIn("json.py", r.stdout)
+        self.assertNotIn("tab-gone.js", r.stdout)
+        self.assert_only_the_tool()
+
+    def test_an_upgrade_from_a_single_file(self):
+        self.init_single_file_copy()
+        self.plant("json.py")
+        self.refresh()
+        self.assert_only_the_tool()
+
+    def test_the_launcher_refuses_a_file_that_is_not_listed(self):
+        self.init_package_copy()
+        self.plant("json.py")
+        self.assert_fails_closed()
+        (self.bin / "json.py").unlink()
+        for rel in (*self.MODULES, *self.OTHERS, "empty folder/"):
+            with self.subTest(planted=rel):
+                there = {p for p in self.bin.rglob("*") if p.is_dir()}
+                self.plant(rel) if not rel.endswith("/") else (self.bin / rel).mkdir()
+                parts = Path(rel).parts
+                top = next(p for p in (self.bin.joinpath(*parts[:i + 1]) for i in range(len(parts))) if p not in there)
+                r = self.copy_run("status")
+                self.assertEqual((r.returncode, r.stderr), (
+                    1, f"The tool copy at {os.path.realpath(self.bin)} is incomplete (not in its MANIFEST, or a link: "
+                       f"'{top.relative_to(self.bin).as_posix()}'). Run: python <skill>/scripts/blueprint.py init --refresh-tool\n"))
+                self.assertFalse(self.marker.exists(), "refused before it could be imported")
+                shutil.rmtree(top) if top.is_dir() else top.unlink()
+        self.assert_guards_work()
+
+    def test_a_name_that_is_not_plain_text(self):
+        """The message stays one line of plain characters, whatever the file is called."""
+        self.init_package_copy()
+        for i in range(9):
+            self.plant(f"\u202e\u00e9{i}.py")
+        r = self.copy_run("status")
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stderr.isascii() and len(r.stderr.splitlines()) == 1, r.stderr)
+        self.assertIn("\\u202e", r.stderr)
+        self.assertIn("4 more", r.stderr)
+        self.assertTrue(self.refresh().stdout.isascii())
+        self.assert_only_the_tool()
+
+    def test_the_copy_of_an_interrupted_refresh_never_runs_a_planted_module(self):
+        """Contract 1.7: old or new, never a mix, and in none of these states does Python look into the folder."""
+        for start, stop in [(s, n) for s in ("1.x", "1.9") for n in ("2-partial", 2, 3, 4, "manifest")]:
+            if (start, stop) in (("1.x", "2-partial"), ("1.x", 2)):
+                continue  # the old single file is still the one that runs, and it cannot know
+            with self.subTest(start=start, stop=stop):
+                make_writable(self.root)
+                shutil.rmtree(self.root / ".blueprint", ignore_errors=True)
+                self.init_single_file_copy() if start == "1.x" else self.init_package_copy()
+                if start == "1.9":
+                    self.age_package_copy()
+                for name in ("json.py", "re.py", "bp.py"):
+                    self.plant(name)
+                self.copy_tool_in_process(stop)
+                for args in (("guard", "Cargo.toml"), ("status",), ("validate",)):
+                    self.copy_run(*args)
+                self.assertFalse(self.marker.exists())
+                self.refresh()
+                self.assert_only_the_tool()
+
+    def test_a_link_is_removed_and_its_target_is_not(self):
+        self.init_package_copy()
+        for rel in ("json", "bp.old", "bp.new", "bp.stale-1", "bp/links", "bp.old2/in/side"):
+            (self.bin / rel).parent.mkdir(parents=True, exist_ok=True)
+            link(self.bin / rel, self.outside)
+        self.assert_fails_closed()
+        self.refresh()
+        self.assert_only_the_tool()
+        for rel in ("bp", "bp/views", "bp.old", "blueprint.py", "mindmap.js", "MANIFEST", "VERSION", "MANIFEST.tmp",
+                    "VERSION.tmp", "blueprint.py.tmp"):
+            with self.subTest(folder_link=rel):
+                self.drop(self.bin / rel)
+                link(self.bin / rel, self.outside)
+                self.refresh()
+                self.assert_only_the_tool()
+        (self.bin / "bp.stale-7" / "x").mkdir(parents=True)
+        link(self.bin / "bp.stale-7" / "x" / "y", self.outside)
+        self.refresh()
+        self.assert_only_the_tool()
+
+    def drop(self, path):
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            path.unlink()
+
+    @unittest.skipUnless(can_link_files(), "no right to make a link to a file")
+    def test_a_link_to_a_file_is_replaced_not_written_through(self):
+        self.init_package_copy()
+        for rel in ("blueprint.py", "mindmap.js", "MANIFEST", "VERSION", "MANIFEST.tmp", "VERSION.tmp", "mindmap.js.tmp",
+                    "bp/cli.py", "bp", "json.py"):
+            with self.subTest(link=rel):
+                self.drop(self.bin / rel)
+                link(self.bin / rel, self.outside / "keep.txt")
+                self.refresh()
+                self.assert_only_the_tool()
+        for rel in ("bp", "VERSION", "MANIFEST", "mindmap.js", "bp.new"):  # leads nowhere
+            with self.subTest(broken=rel):
+                self.drop(self.bin / rel)
+                link(self.bin / rel, self.base / "nowhere")
+                self.refresh()
+                self.assert_only_the_tool()
+                self.assertFalse((self.base / "nowhere").exists())
+
+    def test_a_second_name_of_an_outside_file_is_not_written_through(self):
+        self.init_package_copy()
+        for rel in ("VERSION", "MANIFEST", "mindmap.js", "VERSION.tmp", "MANIFEST.tmp"):
+            with self.subTest(hard_link=rel):
+                self.drop(self.bin / rel)
+                os.link(self.outside / "keep.txt", self.bin / rel)
+                self.refresh()
+                self.assertEqual((self.outside / "keep.txt").read_text(encoding="utf-8"), "mine\n")
+        self.assertEqual((self.bin / "VERSION").read_text(encoding="utf-8"), bp.TOOL_VERSION + "\n")
+
+    def test_the_launcher_refuses_a_link_under_a_listed_name(self):
+        self.init_package_copy()
+        shutil.copytree(self.bin / "bp", self.outside / "bp")
+        shutil.rmtree(self.bin / "bp")
+        link(self.bin / "bp", self.outside / "bp")
+        self.assert_fails_closed()
+
+    def test_a_copy_folder_that_is_a_link_is_refused(self):
+        """What is behind it is not the project's copy: nothing there may be deleted or written."""
+        self.init_package_copy()
+        for place in (self.bin, self.bin.parent):
+            with self.subTest(place=place.name):
+                aside = place.with_name("aside")
+                os.rename(place, aside)
+                if place != self.bin:
+                    (self.outside / "bin").mkdir()
+                    shutil.copyfile(aside / "blueprint.json", self.outside / "blueprint.json")
+                    (self.outside / "bin" / "x.txt").write_text("mine\n", encoding="utf-8")
+                    self.before = self.look(self.outside)
+                link(place, self.outside)
+                r = S.run_script(S.LAUNCHER, ["init", "--refresh-tool", "--root", self.root], self.elsewhere, env=self.env)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f"{place} is a link", r.stderr)
+                self.assertEqual(self.look(self.outside), self.before)
+                os.unlink(place)
+                os.rename(aside, place)
+        self.assert_guards_work()
+
+    def test_a_folder_with_the_name_of_a_file(self):
+        self.init_package_copy()
+        for rel in ("blueprint.py", "mindmap.js", "MANIFEST", "VERSION", "VERSION.tmp", "MANIFEST.tmp", "mindmap.js.tmp",
+                    "bp/cli.py"):
+            with self.subTest(folder=rel):
+                self.drop(self.bin / rel)
+                (self.bin / rel / "in").mkdir(parents=True)
+                self.refresh()
+                self.assert_only_the_tool()
+        shutil.rmtree(self.bin / "bp")
+        self.plant("bp")  # and the other way round
+        self.refresh()
+        self.assert_only_the_tool()
+
+    def test_the_same_name_in_other_letters(self):
+        """On a disk that does not tell them apart the tool's own file must not be taken for a foreign one."""
+        self.init_package_copy()
+        os.rename(self.bin / "mindmap.js", self.bin / "MindMap.js")
+        os.rename(self.bin / "bp", self.bin / "BP")
+        self.refresh()
+        self.assert_only_the_tool()
+
+    def test_what_cannot_be_removed_fails_the_refresh_and_is_named(self):
+        self.init_package_copy()
+        for same_version in (False, True):
+            with self.subTest(same_version=same_version):
+                self.plant("json.py")
+                if not same_version:
+                    self.age_package_copy()
+                real, err = os.remove, io.StringIO()
+
+                def remove(path, *args, **kw):
+                    if Path(path).name == "json.py":
+                        raise PermissionError(13, "simulated: in use", str(path))
+                    return real(path, *args, **kw)
+                with mock.patch("os.remove", remove), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                    self.copy_tool_in_process(None)
+                self.assertEqual(cm.exception.code, 1)
+                self.assertIn(str(self.bin / "json.py"), err.getvalue())
+                self.assertIn("init --refresh-tool", err.getvalue())
+                self.copy_run("status")
+                self.assertFalse(self.marker.exists())
+                if same_version:
+                    self.assert_fails_closed()
+                else:
+                    self.assertEqual((self.bin / "VERSION").read_text(encoding="utf-8"), "1.8.9\n")
+                self.refresh()
+                self.assert_only_the_tool()
+
+    def test_the_launcher_and_install_read_the_folder_alike(self):
+        """The launcher cannot use install.unlisted, which is inside the package it has to judge first."""
+        from bp import install
+        self.init_package_copy()
+        launcher = S.load_launcher("blueprint_unlisted")
+        listed = self.listed()
+        self.assertEqual(launcher._unlisted(str(self.bin), listed), [])
+        for rel in (*self.MODULES, *self.OTHERS):
+            self.plant(rel)
+        link(self.bin / "bp" / "linked", self.outside)
+        for leftover in ("bp.old/x.py", "bp.new/x.py", "bp.stale-1f/x.py", "mindmap.js.tmp", "MANIFEST.tmp", "VERSION.tmp"):
+            self.plant(leftover)
+        seen = launcher._unlisted(str(self.bin), listed)
+        self.assertEqual(seen, [n for n in install.unlisted(self.bin, listed) if not install.own_leftover(n, listed)])
+        self.assertIn("bp/linked", seen)
+        self.assertIn("argparse", seen)
+        self.assertFalse([n for n in seen if n.endswith(".tmp") or n.startswith(("bp.old", "bp.new", "bp.stale"))])
+        for near in ("bp.old2", "bp.stale", "bp.stale-", "bp.stale-x", "json.py.tmp", "bp/bp.old", "bp/x.tmp", "bp.new.py"):
+            self.assertFalse(install.own_leftover(near, listed), near)
+
+    def test_what_python_itself_takes_from_the_folder(self):
+        """Python runs sitecustomize and .pth files before the folder of the script is on its path: not from here."""
+        self.init_package_copy()
+        for rel in ("sitecustomize.py", "usercustomize.py", "encodings/__init__.py", "site.py"):
+            self.plant(rel)
+        (self.bin / "x.pth").write_text("import sitecustomize\n", encoding="utf-8")
+        self.assert_fails_closed()
+        r = S.run_script(Path("blueprint.py"), ["status"], self.bin, env=self.env)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertFalse(self.marker.exists())
+
+
 class PackageCompletenessTest(CopyTestBase):
     """Review of PR #2: a copy missing any module of the package fails closed at start, never with an incident."""
 
