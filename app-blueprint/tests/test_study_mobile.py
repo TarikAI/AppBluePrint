@@ -936,9 +936,10 @@ class FactsTest(Project):
         aws = SECRETS["aws-key"]
         url = f"https://h.test/{aws}/x"
         with mock.patch.object(mobile, "_secret_url", return_value=False):
-            records, coverage = self.lane(apk(HEAD + filters({"scheme": "https"}, {"host": aws + ".h.test"}), [url], [],
+            records, coverage = self.lane(apk(HEAD + filters({"scheme": "https"}, {"host": aws + ".h.test"}), [url, "/api/a"], [],
                                               {BUNDLE: f'x="{url}";y="/api/ok"'}))
-        self.assertEqual(facts(records)["mobile.endpoint"], {"/api/ok": {"from": "bundle"}})
+        self.assertEqual(facts(records)["mobile.endpoint"], {"/api/a": {"from": "dex"}, "/api/ok": {"from": "bundle"}})
+        self.assertEqual({r["coverage"] for r in records if r["kind"] == "mobile.endpoint"}, {"partial"})
         self.assertNotIn("mobile.deeplink", facts(records))
         self.assertIn(mobile.LEFT_OUT["secret"].format(3), coverage["notes"])
         self.assertNotIn(aws, json.dumps([records, coverage]))
@@ -1830,8 +1831,8 @@ class LimitsTest(Project):
     def test_only_a_large_bundle_gets_its_note(self):
         dexes = A.make_dex(["/api/x" + "a" * 3000], [])
         for entry, limits, reason in ((A.ZipEntry(DEX, dexes, method=0), {"memberBytes": 2500}, "too-large"),
-                                      (A.ZipEntry(BUNDLE, b"", method=0, flags=1, compressed=b"x", usize=1, crc=1), {},
-                                       "encrypted")):
+                                      (A.ZipEntry(BUNDLE, b"", method=0, compressed=b"x", usize=1, crc=1), {},
+                                       "malformed")):
             _, coverage = self.lane(A.zip_bytes([A.ZipEntry(AXML, A.make_axml([(0, "manifest", {"package": "a.b"})]),
                                                             method=0), entry]), **limits)
             self.assertEqual(coverage["skipped"], {reason: 1})
@@ -1902,7 +1903,9 @@ class LimitsTest(Project):
         self.assertEqual(list(lane.items([entry] * 9 + ["b"], set(), 2)), [entry, "b"])
         self.assertEqual((list(lane.items(None, seen)), lane.left["list"]), ([], 0))
         with mock.patch.object(mobile, "LINES_MAX", 3):  # for JavaScript only
-            self.assertIn("mobile.package", facts(self.ios()[0]))
+            xml = plistlib.dumps(A.IPA_INFO)
+            self.assertGreater(xml.count(b"\n"), 3)
+            self.assertIn("mobile.package", facts(self.ios(files={"Info.plist": xml})[0]))
         for n, notes in ((mobile.FILTER_LINKS_MAX, []), (mobile.FILTER_LINKS_MAX + 1, [mobile.LEFT_OUT["list"].format(1)])):
             for info in ([{"CFBundleURLSchemes": [f"s{i}" for i in range(n)]}],
                          [{"CFBundleURLSchemes": [f"s{i}"]} for i in range(n)]):
