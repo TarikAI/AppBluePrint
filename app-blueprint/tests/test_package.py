@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1363,7 +1364,8 @@ class PlantedProgramBase(unittest.TestCase):
     """A harmless program under the name of a real one, in a temp folder: it only writes a file MARKER next to itself."""
 
     def setUp(self):
-        self.base = Path(tempfile.mkdtemp(prefix="bp-planted-")).resolve()
+        # The space is meant: a temp folder can have one in its long name (C:\\Users\\Ann Lee, TEMP=C:\\Users\\ANNLEE~1).
+        self.base = Path(tempfile.mkdtemp(prefix="bp planted ")).resolve()
         self.addCleanup(self.clean, os.getcwd())
         env = mock.patch.dict(os.environ)
         env.start()
@@ -1577,6 +1579,32 @@ class PlantedProgramTest(PlantedProgramBase):
         if os.name == "nt":
             self.assertTrue({"upper", "lower", "extended", "slashes"} <= set(tried), tried)
 
+    @unittest.skipUnless(os.name == "nt", "8.3 names are a Windows matter")
+    def test_everything_given_by_its_8_3_name(self):
+        """As with TEMP=C:\\Users\\ANNLEE~1\\...: the project, the current folder and PATH, each short or long."""
+        import ctypes
+        from bp import core
+
+        def short(path):
+            buf = ctypes.create_unicode_buffer(32768)
+            ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, 32768)
+            return buf.value
+
+        if short(self.base) == str(self.base):
+            self.skipTest("this disk keeps no 8.3 names")
+        self.plant(self.root / "bin", "git.exe")
+        self.plant(self.here, "git.exe")
+        good = self.plant(self.base / "tools", "git.exe")
+        for root in (str(self.root), short(self.root)):
+            for cwd in (str(self.here), short(self.here)):
+                os.chdir(cwd)
+                for form in (str, short):
+                    with self.subTest(root=root, cwd=cwd, form=form.__name__):
+                        self.assert_refused(form(self.root / "bin"), root)
+                        self.assert_refused(form(self.here), root)
+                        os.environ["PATH"] = os.pathsep.join(map(form, (self.root / "bin", self.here, good.parent)))
+                        self.assertEqual(core.program("git", root), os.path.join(form(good.parent), "git.exe"))
+
     def test_what_cannot_be_compared_is_refused(self):
         from bp import core
         good = self.plant(self.base / "tools", "git" + self.EXE)
@@ -1713,9 +1741,12 @@ class HostileRepositoryTest(PlantedProgramBase):
         self.git("add", ".")
         self.git("-c", "user.name=t", "-c", "user.email=t", "commit", "-qm", "c")
         self.script = self.root / ".git" / "mark.sh"
-        self.script.write_text(f"#!/bin/sh\necho x >> '{(self.root / '.git' / 'MARKER').as_posix()}'\n",
+        self.script.write_text(f"#!/bin/sh\necho x >> {shlex.quote((self.root / '.git' / 'MARKER').as_posix())}\n",
                                encoding="utf-8", newline="\n")
         self.script.chmod(0o755)
+        # git gives these settings to a shell, which cuts a path at a space; ext:: has a notation of its own
+        self.quoted = shlex.quote(self.script.as_posix())
+        self.ext = "ext::sh " + self.script.as_posix().replace("%", "%%").replace(" ", "% ")
 
     def partial_clone(self, **settings):
         """The .gitignore is only in the index and its object is missing: git asks the promised remote for it as soon
@@ -1743,24 +1774,24 @@ class HostileRepositoryTest(PlantedProgramBase):
 
     def test_fsmonitor(self):
         from bp import core
-        self.git("config", "core.fsmonitor", self.script.as_posix())
+        self.git("config", "core.fsmonitor", self.quoted)
         self.check()
         self.assertEqual(core.git_ls_files(self.root), [".gitignore", "a.txt"])
         self.assertEqual(core.git_head(self.root), self.git("rev-parse", "--short", "HEAD"))
         self.assertEqual(core.GIT_OPTIONS, ("-c", "core.fsmonitor="), "git up to 2.35.1 starts a program named false")
 
     def test_a_missing_object_fetched_through_ext(self):
-        self.partial_clone(**{"remote.origin.url": f"ext::sh {self.script.as_posix()}"})
+        self.partial_clone(**{"remote.origin.url": self.ext})
         self.check()
 
     def test_a_missing_object_fetched_through_ssh(self):
         self.partial_clone(**{"remote.origin.url": "ssh://host.invalid/x",
-                              "core.sshCommand": f"sh {self.script.as_posix()}"})
+                              "core.sshCommand": f"sh {self.quoted}"})
         self.check()
 
     def test_a_missing_object_fetched_through_uploadpack(self):
         self.partial_clone(**{"remote.origin.url": (self.root / ".git").as_posix(),
-                              "remote.origin.uploadpack": f"sh {self.script.as_posix()}"})
+                              "remote.origin.uploadpack": f"sh {self.quoted}"})
         self.check()
 
     def only(self, *names):
@@ -1773,7 +1804,7 @@ class HostileRepositoryTest(PlantedProgramBase):
         return mock.patch.object(core, "git_env", env)
 
     def test_each_protection_against_the_fetch_is_enough_alone(self):
-        self.partial_clone(**{"remote.origin.url": f"ext::sh {self.script.as_posix()}"})
+        self.partial_clone(**{"remote.origin.url": self.ext})
         for name in ("GIT_ALLOW_PROTOCOL", "GIT_NO_LAZY_FETCH"):  # the first alone: a git that ignores the second
             with self.subTest(alone=name), self.only(name):
                 self.check()
