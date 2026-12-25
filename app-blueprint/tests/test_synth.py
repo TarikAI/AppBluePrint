@@ -225,13 +225,9 @@ class SynthTest(Base):
                 self.assertEqual((synth.area_of(trigger, key), synth.when_of(trigger, key)), (area, when))
                 (b,), left = synth.candidates(self.root, "S-app", [rec])
                 digest = core.sha256_bytes(f"S-app|{trigger}|{key}".encode())[len("sha256:"):]
-                title, name = key, key
-                if kind == "mobile.screen":  # a screen kind is no identifier
-                    name, area = rec["id"], "general"
-                    title, when = f"The screen of {name}", f"The user reaches the screen of {name}"
                 self.assertEqual((b, left), ({
-                    "id": "B-" + digest[:12], "area": area, "title": title, "when": when, "then": "",
-                    "trigger": {"kind": trigger, "key": name}, "basis": "inferred", "uncertainty": "high",
+                    "id": "B-" + digest[:12], "area": area, "title": key, "when": when, "then": "",
+                    "trigger": {"kind": trigger, "key": key}, "basis": "inferred", "uncertainty": "high",
                     "uncertaintyNote": "Written by synth from the trigger only; the agent must state the result.",
                     "evidence": [rec["id"]], "status": "candidate"}, 0))
 
@@ -258,8 +254,7 @@ class SynthTest(Base):
     def test_one_identifier_among_the_records_of_a_trigger_names_it(self):
         for kinds in (("mobile.screen", "flow.screen"), ("flow.screen", "mobile.screen")):
             recs = [{"id": f"ev-{n}", "kind": k, "key": "SnagList"} for n, k in enumerate(kinds)]
-            with mock.patch.object(synth, "IDENTIFIERS", {"mobile.screen"}):
-                (b,), _ = synth.candidates(self.root, "S-app", recs)
+            (b,), _ = synth.candidates(self.root, "S-app", recs)
             self.assertEqual((b["title"], b["evidence"]), ("SnagList", ["ev-0", "ev-1"]))
 
     def test_which_record_is_a_step_that_shows_the_screen(self):
@@ -509,8 +504,8 @@ class CheckTest(Base):
         with mock.patch.object(evidence, "study_ids", lambda root: ["S-b", "S-a", "S-c"]), \
                 mock.patch.object(evidence, "load_info", lambda root, sid: ([{"id": "ev-1"}], len(sid))):
             for sid, want in (("S-c", "S-c"), ("S-x", "S-a")):
-                store, bad = synth._index(self.root, sid)
-                self.assertEqual((store["ev-1"][0], bad), (want, {"S-a": 3, "S-b": 3, "S-c": 3}))
+                store, counts = synth._index(self.root, sid)
+                self.assertEqual((store["ev-1"][0], counts), (want, {s: (1, 3) for s in ("S-a", "S-b", "S-c")}))
 
     def test_what_a_finding_says(self):
         gone = ["ev-%016x" % n for n in range(7)]
@@ -721,6 +716,7 @@ class CopiedTextTest(Base):
                 "spaced out": " ".join(COPY), "punctuation": COPY.replace(" ", " - "), "hyphens": "-".join(COPY),
                 "look-alikes": COPY.translate(CYR), "full width": wide, "accents": COPY.replace("e", "é"),
                 "combining": "".join(c + "\u0301\u0323" for c in COPY), "zero width": "\u200b".join(COPY),
+                "non-joiner": "\u200c".join(COPY), "joiner": "\u200d".join(COPY),
                 "soft hyphen": "\u00ad".join(COPY), "fillers": "\u3164".join(COPY), "tags": "\U000e0041".join(COPY),
                 "digits": COPY.replace("o", "0").replace("i", "1"), "maths": "".join(
                     chr(0x1D41A + ord(c) - 97) if c.islower() else c for c in COPY)}.items():
@@ -769,7 +765,7 @@ class CopiedTextTest(Base):
 
     def test_text_of_the_screen_is_no_identifier(self):
         """M4: a key counts as a name in code only for the kinds that hold one."""
-        for kind in ("flow.screen", "flow.step", "mobile.screen", "web.i18n-key", "data.plist-key", "new.kind"):
+        for kind in ("flow.screen", "flow.step", "web.i18n-key", "data.plist-key", "new.kind"):
             self.ev = self.make([fact(kind, COPY)], replace=True)[kind, COPY]
             self.write(self.beh(title=COPY, trigger={"kind": "screen", "key": COPY}))
             message = self.check()["errors"][0]["message"]
@@ -784,10 +780,59 @@ class CopiedTextTest(Base):
         self.assertEqual(self.codes(self.beh(then=name)), [])
 
     def test_every_kind_of_the_mobile_lane_is_decided(self):
-        """Ids, hosts, links and names of settings are identifiers; a screen and the key of a translated text are not."""
+        """Ids, hosts, links, names of settings and of screens are identifiers; the key of a translated text is not."""
         from bp.study import mobile
-        self.assertEqual({k for k in mobile.KINDS if k not in synth.IDENTIFIERS},
-                         {"mobile.screen", "web.i18n-key"})
+        self.assertEqual({k for k in mobile.KINDS if k not in synth.IDENTIFIERS}, {"web.i18n-key"})
+
+    def test_a_screen_named_by_a_sentence_is_text(self):
+        """The words of a class name are counted: a name in code is short, a sentence without its spaces is not."""
+        said = "YourReportHasBeenSentToTheSiteManagerActivity"
+        for name, free in ((said, False), ("org.example." + said, False), (said + "$Page", False),
+                           ("your_report_has_been_sent_to_the_site_manager", False), ("OneTwoThreeFourFiveSix", False),
+                           ("OneTwoThreeFourFiveViewController", True), ("OneTwoThreeFourFivePageActivity", True),
+                           ("org.example.building.inspections.snagging.SnagDetailEditorActivity", True),
+                           ("HTMLListOfOpenSnagsFragment", True), ("Activity", True), ("$", True)):
+            with self.subTest(name):
+                self.assertEqual(synth._is_identifier({"kind": "mobile.screen", "key": name}), free)
+        self.assertTrue(synth._is_identifier({"kind": "mobile.screen", "key": "a" * 200}))
+        self.assertFalse(synth._is_identifier({"kind": "mobile.screen", "key": "a" * 201}))  # the tool cuts at 200
+        self.assertTrue(synth._is_identifier({"kind": "source.route", "key": "GET /one-two-three-four-five-six"}))
+        self.ev = self.make([fact("mobile.screen", said, excerpt="class " + said)], replace=True)["mobile.screen", said]
+        for field in ("title", "then"):
+            self.assert_caught(self.beh(**{field: said}))
+        self.write()
+        self.run_cmd("synth")
+        self.assertEqual([b["title"] for b in self.read()], ["The screen of " + self.ev])
+        self.assertEqual(self.check()["errors"], [])
+        name = "org.example.building.inspections.snagging.SnagDetailEditorActivity"
+        self.ev = self.make([fact("mobile.screen", name, excerpt="class " + name)], replace=True)["mobile.screen", name]
+        self.assertEqual(self.codes(self.beh(then=f"Opens {name}")), [])
+
+    def test_lines_with_one_id_are_a_warning(self):
+        """The engine keeps the first line of an id; what only the second one holds is not compared, and that is said."""
+        path = self.root / ".blueprint/studies/S-app/evidence.jsonl"
+        good = path.read_bytes()
+        lines = [json.loads(x) for x in good.decode("utf-8").splitlines()]
+        twin = json.dumps(dict(lines[0], claim="Another claim."))
+        warned = lambda data: [w for w in data["warnings"] if w["code"] == "evidence-duplicate"]  # noqa: E731
+        self.assertEqual(warned(self.check(self.beh())), [])
+        path.write_bytes(good + b"\n" + good.splitlines()[0] + b"\n")  # the same line twice hides nothing
+        self.assertEqual(warned(self.check()), [])
+        path.write_bytes(good + (twin + "\n").encode("utf-8"))
+        self.assertIn("1 line(s) of ", warned(self.check())[0]["message"])
+        path.write_bytes(good + (twin + "\n" + twin.replace("Another", "A third") + "\n").encode("utf-8"))
+        data = self.check()
+        (w,) = warned(data)
+        self.assertEqual((data["errors"], w["entry"]), ([], "study S-app"))
+        self.assertIn("2 line(s) of .blueprint/studies/S-app/evidence.jsonl", w["message"])
+        self.assertNotIn("claim", w["message"])
+        self.assertTrue(w["next"])
+        self.make([fact("note.x", "k", excerpt="z")], sid="S-mine", own=True)
+        mine = self.root / ".blueprint/studies/S-mine/evidence.jsonl"
+        one = json.loads(mine.read_text(encoding="utf-8"))
+        mine.write_text(json.dumps(one) + "\n" + json.dumps(dict(one, claim="Other.")) + "\n", encoding="utf-8")
+        self.write(self.beh(evidence=[one["id"]]), sid="S-mine")
+        self.assertEqual(warned(self.check(sid="S-mine")), [])  # one's own app is not compared
 
     def test_text_in_the_data_of_a_record(self):
         for data in ({"text": COPY}, {"a": [{"b": [COPY]}]}, {"text": COPY[4:44]}):
@@ -827,7 +872,9 @@ class CopiedTextTest(Base):
                     path.mkdir()
                 elif data:
                     path.write_bytes(data)
-                errors = [e for e in self.check(*items)["errors"] if e["code"] == "evidence-damaged"]
+                data = self.check(*items)
+                self.assertNotIn("evidence-duplicate", [w["code"] for w in data["warnings"]])
+                errors = [e for e in data["errors"] if e["code"] == "evidence-damaged"]
                 self.assertEqual([e["entry"].rsplit("/", 1)[1] for e in errors], ["B-one", "B-two"])
                 self.assertIn(want, errors[0]["message"])
                 self.assertIn("--replace", errors[0]["next"])
@@ -993,7 +1040,7 @@ class CopiedTextTest(Base):
             self.assertNotIn("ompared", text)
 
     def test_what_synth_writes_passes(self):
-        long = "org.example.snagging.TheVeryLongScreenNameOfTheSnagDetailEditorPageActivity"
+        long = "org.example.snagging.inspections.TheSnagDetailEditorPageActivity"
         self.make([fact(k, key, excerpt=f"x {key} y", data={"via": "bin"}) for k, key, *_ in TRIGGERS]
                   + [fact("mobile.screen", long, excerpt="." + long.rsplit(".", 1)[1])]
                   + [fact("web.route", f"/{w}", excerpt='"/alpha","/bravo","/charlie","/delta","/foxtrot","/golf","/hotel","/india"')
@@ -1018,6 +1065,8 @@ class CopiedTextTest(Base):
                      "another evidence key", "does not cite", "next to each other", "look-alike", "escapes"):
             self.assertIn(word, limits)
         self.assertIn("LIMITS_OF_CHECK", synth.__doc__)
+        self.assertEqual(adopt.LIMIT_OF_NAMES,
+                         "a password written as plain words after 'password:' is not recognised")
 
     def test_plain_names_of_areas_are_no_copy(self):
         nav = ("Dashboard", "Projects", "Snags", "Reports", "Settings", "Profile")
@@ -1182,7 +1231,7 @@ class TimingTest(Base):
         used = [re.findall(r"safety\.finditer\((\w+)|\bre\.(\w+)\((\w+)", p.read_text(encoding="utf-8"))
                 for p in SOURCES]
         self.assertEqual(used, [[("_ESCAPE", "", "")], [("rx", "", ""), ("", "match", "_HOLE")]])
-        self.assertIn("for rx in (_NAMED, _AUTH):", SOURCES[1].read_text(encoding="utf-8"))
+        self.assertIn("for rx, strict in ((_HEADER, True), (_AUTH, True), (_NAMED, False)):", SOURCES[1].read_text(encoding="utf-8"))
 
     def test_every_pattern_is_linear(self):
         n = FIVE_MIB
@@ -1192,7 +1241,8 @@ class TimingTest(Base):
                 self.timed(synth.decode, (bit * (n // len(bit) + 1))[:n])
         for bit in ("token", "token ", "token-" + "a" * 40 + '"' * 4 + " " * 8, "pass", "secret_", "api key ", "cookie" + " " * 8,
                     "authorization ", "authorization" + " " * 8 + "header" + " " * 8, "authorization basic ", "a", " ",
-                    "token={a} ", "token=<a> ", "%3a", "api_"):
+                    "token={a} ", "token=<a> ", "%3a", "api_", "token: a b ", "pin:" + " " * 8 + "a b\n", "token: bearer ",
+                    "cookie: ", "pass:"):
             with self.subTest(bit):
                 self.timed(adopt._credential, (bit * (n // len(bit) + 1))[:n])
 
@@ -1368,6 +1418,10 @@ class AdoptTest(Base):
         self.adopt(write=True)
         text = self.run_cmd("adopt", json=False)[1]
         self.assertIn("Nothing to adopt; nothing was written.", text)
+        self.assertNotIn(adopt.LIMIT_OF_NAMES, text)
+        self.write(self.beh())
+        self.assertIn(adopt.LIMIT_OF_NAMES, self.run_cmd("adopt", json=False)[1])
+        self.write(*[b for b, _ in rows])
         self.assertNotIn("review the draft features", text)
         after = self.snapshot()
         self.assertEqual({k: v for k, v in after.items() if "behaviours" not in k},
@@ -1557,12 +1611,20 @@ class AdoptTest(Base):
                  "Sends Authorization: Basic dXNlcjpodW50ZXIy", "Sends authorization header bearer dXNlcjpodW50ZXIy",
                  "Sets Cookie: sid=1234", "PASSWD = x1", 'It posts {"api_key": "k1"}', "api-key%3Dk1", "clientSecret: k1",
                  "access token : k1", "pin=1234", "password&#61;k1", "pass\\u0077ord: k1", "password: {k1}k2",
-                 "token=<k1", "session_id=5")
+                 "token=<k1", "session_id=5", "password: hunter2", "token: abcdef", "token: abcdef.", "Types password=hunter",
+                 "password: hunter\nthen signs in", "password: 'hunter' is typed", 'password: "hunter" is typed',
+                 "password: \u201chunter\u201d is typed", "password: hunTer is typed", "password: aB is typed",
+                 "password: hunter! is typed", "password: hunter,x is typed", "password: ab-cd is typed",
+                 "password: " + "a" * 20 + " is typed", "token: Bearer abcdef", "token: bearer a1b2 is sent",
+                 'password: "token" is typed', 'token: "Bearer abc is sent"', "password: token: abcdef",
+                 "Cookie: abc is sent", "Sends authorization bearer abcdefgh and waits", "Authorization: abc is sent",
+                 "password:: hunter2 is typed", "password: )hunter is typed", "password%3A hunter",
+                 "password&#58; h\\u0075nter", "pass\\u200cword: hunter")
         mails = ("Signs in as jane.doe" + at + "acme.example.com", "/u/jane.doe%40acme.example.com",
                  "jane.doe&#64;acme.example.com", "jane.doe\\u0040acme.example.com")
         key = FT.SECRETS["aws-key"]
-        for texts, why in ((named, "credential-like"), (mails, "e-mail address"), ((key[:4] + "\u200b" + key[4:],),
-                                                                                  "credential-like")):
+        split = [key[:4] + c + key[4:] for c in ("\u200b", "\u200c", "\\u200c", "&zwnj;")]
+        for texts, why in ((named, "credential-like"), (mails, "e-mail address"), (split, "credential-like")):
             for text in texts:
                 for field in ("title", "given", "then", "mustNot"):
                     data = self.adopt(self.beh(**{field: text}), write=True)
@@ -1571,8 +1633,76 @@ class AdoptTest(Base):
                     self.assertNotIn(text, json.dumps(data))
         for fine in ("A wrong password shows an error", "The token expires after an hour", "password: {password}",
                      "Sends Authorization: Bearer <access token>, then waits", "token=${TOKEN}", "Mentions @lead in a note",
-                     "The compass: north is up", "Cookies are kept", "The spin: fast", "Asks for the PIN"):
+                     "The compass: north is up", "Cookies are kept", "The spin: fast", "Asks for the PIN",
+                     "The password: at least 8 characters", "password: at least 8 characters", "Password: At least 8 signs",
+                     "PASSWORD: MUST BE LONG", "The password: required, then checked", "Shows password: " + "a" * 19 + " b",
+                     'password: "{password}"', "token: Bearer <access token>", "password: token",
+                     "token: \"Bearer {token}\"", "The password: ", "password: ,", "password: . x",
+                     "The password: \u0939\u093f\u0928\u094d\u0926\u0940 \u092e\u0947\u0902"):
             self.assertEqual(self.adopt(self.beh(then=fine))["skipped"], [], fine)
+
+    def test_a_name_and_its_value_in_two_fields(self):
+        data = self.adopt(self.beh(given="The user has the password:", when="hunter", then="It opens"))
+        self.assertIn("credential-like", data["skipped"][0]["reason"])
+        for fields in ({"given": "The page says password:", "when": "a user types one"},
+                       {"when": "x" * (300 - len("Confirm: WHEN  password: at")) + " password: at least 8 characters",
+                        "uncertainty": "high", "uncertaintyNote": "n"}):  # the question is cut after its first word
+            data = self.adopt(self.beh(**fields))
+            self.assertEqual(data["skipped"], [], fields)
+        self.assertTrue(data["unknowns"][0]["question"].endswith(" password: at"))
+        lead = len("Learned from study S-app: ")
+        data = self.adopt(self.beh(title="t" * (300 - lead - 13) + " password: at least 8 characters"))
+        self.assertEqual(data["skipped"], [])
+        self.assertTrue(data["features"][0]["statement"].endswith(" password: at"))
+
+    def test_joiners_inside_words_are_spelling(self):
+        """Persian and Indic words need U+200C and U+200D; between two letters of one such script they are kept."""
+        words = {"Persian": "\u0645\u06cc\u200c\u0634\u0648\u062f", "vowel sign": "\u0645\u06cc\u0650\u200c\u0634",
+                 "Arabic supplement": "\u0750\u200d\u0750", "Arabic extended": "\u08a0\u200c\u0628",
+                 "Hindi": "\u0915\u094d\u200d\u0937", "Bengali": "\u0995\u09cd\u200c\u09b7",
+                 "Sinhala": "\u0d9a\u0dca\u200d\u0dbb"}
+        for name, word in words.items():
+            with self.subTest(name):
+                fields = {k: f"{word} {word}" for k in ("title", "given", "when", "then", "mustNot")}
+                data = self.adopt(self.beh(area="snags " + word, **fields))
+                self.assertEqual(data["skipped"], [])
+                self.assertEqual(data["features"][0]["criteria"][0]["expected"], fields["then"])
+        self.assertEqual((adopt.ARABIC, adopt.INDIC),
+                         (((0x600, 0x6FF), (0x750, 0x77F), (0x870, 0x8FF)), (0x900, 0xDFF)))  # as documented
+        self.assertEqual([adopt._script(c) for c in "\u0620\u06ff\u0750\u077f\u08ff\u0900\u0dba\u0e01"],
+                         ["Arabic"] * 5 + [0x900 >> 7, 0xD80 >> 7, None])
+        self.assertTrue(adopt._hidden("\u200c\u0645"))  # the end of a text is no neighbour of its start
+        fa = words["Persian"]
+        for text in ("a\u200cb", "\u0645\u200c", "\u200c\u0645", "\u0645\u200c \u0634", "\u0645\u200c\u200c\u0634", "\u0645\u200ca",
+                     "a\u200c\u0645", "\u0645\u200c\u0915", "\u0915\u200d\u0995", "\u0661\u200c\u0662", "\u05d0\u200c\u05d1",
+                     "\u1820\u200d\u1820", "\ufe8e\u200c\ufe8e", "\U0001f468\u200d\U0001f4bb", fa + "\u200e", "\u0645\u200b\u0634",
+                     "\u0645\u2060\u0634", "\u0915\u00ad\u0915"):
+            with self.subTest(ascii(text)):
+                data = self.adopt(self.beh(then="x " + text))
+                self.assertIn("invisible format character", data["skipped"][0]["reason"])
+        self.seed_text(fa)
+
+    def seed_text(self, fa):
+        """What is cut never ends in a joiner, and a joiner makes no other area and hides no copy."""
+        at = 300 - len("Confirm: WHEN ") - 3
+        data = self.adopt(self.beh(when="x" * at + fa + " y", uncertainty="high", uncertaintyNote="n"))
+        self.assertEqual(data["skipped"], [])
+        self.assertTrue(data["unknowns"][0]["question"].endswith("x" + fa[:2]))
+        at = 300 - len("Learned from study S-app: ") - 3
+        data = self.adopt(self.beh(title="x" * at + fa + " y"))
+        self.assertEqual(data["skipped"], [])
+        self.assertTrue(data["features"][0]["statement"].endswith("x" + fa[:2]))
+        plain = fa.replace("\u200c", "")
+        data = self.adopt(self.beh(area="snags " + fa), self.beh("B-two", area="snags " + plain))
+        self.assertEqual((data["refusal"], len(data["features"])), (None, 1))
+        text = " ".join([plain] * 12)
+        self.ev = self.make([fact("note.x", "k", excerpt=text)], replace=True)["note.x", "k"]
+        for copy in (" ".join([fa] * 12), "\u200c".join(text)):
+            self.assertIn("behaviour-copied-text", self.adopt(self.beh(then=copy))["skipped"][0]["reason"])
+        with mock.patch.object(synth.CopyCheck, "_prepare", lambda c, whole=synth.CopyCheck._prepare: whole(c)[:1]):
+            self.assertEqual([e["code"] for e in self.check()["errors"]], ["behaviour-copied-text"])  # pass 1 alone
+        self.ev = self.make([fact("note.x", "k", excerpt=" ".join([fa] * 12))], replace=True)["note.x", "k"]
+        self.assertIn("behaviour-copied-text", self.adopt(self.beh(then=text))["skipped"][0]["reason"])
 
     def test_line_breaks_and_format_characters(self):
         for field in ("title", "area"):
@@ -1605,7 +1735,8 @@ class AdoptTest(Base):
         self.plan()
         long = [self.beh("B-0", title="t" * 230), parts[0], parts[1], parts[2]]
         self.assertEqual([f["id"] for f in self.adopt(*long)["features"]], ["F-other"])  # judged before the cut
-        with mock.patch.object(adopt, "_unfit", lambda root, *t: "cut" if any(len(x) == 300 - len("Learned from study S-app: ") for x in t) else None):
+        with mock.patch.object(adopt, "_unfit", lambda root, *t, made=(): "cut" if any(
+                len(x) == 300 - len("Learned from study S-app: ") for x in made) else None):
             data = self.adopt(self.beh("B-0", title="t" * 280), self.beh("B-1"))  # and after it
             self.assertEqual({s["reason"] for s in data["skipped"]}, {"cut"})
         key = FT.SECRETS["slack"]

@@ -10,8 +10,11 @@ once, atomically, with the log line in the same hold. Nothing to adopt: nothing 
 second run changes no byte.
 
 Text goes into the plan as the behaviour has it or not at all: a behaviour whose text holds a credential, an e-mail
-address, a path of this machine, a control or format character or, in its title or area, a line break is skipped, never
-rewritten. The texts made by joining (the statement, the question) are judged as well, before and after they are cut.
+address, a path of this machine, a control character, a format character that is no spelling (JOINERS) or, in its
+title or area, a line break is skipped, never rewritten. Secrets, addresses and names are looked for with every format
+character removed. Not caught (LIMIT_OF_NAMES): a password written as plain words after 'password:' is not recognised,
+because "password: at least 8 characters" is a rule and not a password. The texts made by joining (the
+statement, the question) are judged as well, before and after they are cut.
 A change that would give the plan a new validation error is refused, and so is one that would put two areas into one
 feature because their names give the same id.
 
@@ -37,14 +40,26 @@ LAST_CRITERION = 999  # C[0-9]{1,3}
 CLASH = "area-clash"  # two areas whose names give one feature id
 # a name that announces a credential, then : or = and a value. Token forms are safety.SECRET_PATTERNS, not here.
 # Patterns as text: safety.finditer runs them window by window
-_NAMED = (r"""(?i)(?:passw(?:or)?d|passphrase|passcode|(?<![a-z])(?:pwd|pass|pin|otp)(?![a-z])|secret|token"""
-          r"""|api[_ -]?key|access[_ -]?key|private[_ -]?key|credential|authorization|cookie|session[_ -]?id)"""
-          r"""[\w-]{0,40}["'`\\]{0,4}\s{0,8}(?:[:=]|%3a|%3d)\s{0,8}["'`\\]{0,4}"""
-          r"""(?:(?:basic|bearer|digest|token)(?:\s{1,8}|(?![\w-])))?["'`\\]{0,4}"""
-          r"""(?!(?:basic|bearer|digest|token)(?![\w-]))([^\s,;.)])""")
+_GAP = r"""[\w-]{0,40}["'`\\]{0,4}\s{0,8}(?:[:=]|%3a|%3d)\s{0,8}"""
+_HEADER = (r"(?i)(?:authorization|cookie)" + _GAP
+           + r"""["'`\\]{0,4}(?:(?:basic|bearer|digest|token)(?:\s{1,8}|(?![\w-])))?["'`\\]{0,4}"""
+           r"""(?!(?:basic|bearer|digest|token)(?![\w-]))([^\s,;.)])""")
 _AUTH = r"(?i)authorization\s{1,8}(?:header\s{1,8})?(?:basic|bearer|digest)\s{1,8}(\S)\S{7}"
+_NAMED = (r"""(?i)(?:passw(?:or)?d|passphrase|passcode|(?<![a-z])(?:pwd|pass|pin|otp)(?![a-z])|secret|token"""
+          r"""|api[_ -]?key|access[_ -]?key|private[_ -]?key|credential|session[_ -]?id)""" + _GAP + r"()(?=\S)")
+SCHEMES = ("basic", "bearer", "digest", "token")
+QUOTES = "\"'`\\"
+TOKEN = 20  # letters in a row that are no word
+LIMIT_OF_NAMES = "a password written as plain words after 'password:' is not recognised"
+# U+200C and U+200D are spelling between two letters or signs of one script that uses them. The standard library has no
+# joining data, so by block: the Arabic script, and the ten Indic blocks (Devanagari to Sinhala), 128 characters each
+JOINERS = "\u200c\u200d"
+ARABIC = ((0x600, 0x6FF), (0x750, 0x77F), (0x870, 0x8FF))
+INDIC = (0x900, 0xDFF)
 # what stands for a value: {token}, ${token}, {{ token }}, <your token>
 _HOLE = r"""(?:\$?\{{1,2}[\w .-]{1,40}\}{1,2}|<[\w .-]{1,40}>)(?=[\s.,;)"'`\\]|$)"""
+CREDENTIAL = ("its text holds a credential-like string (a known form, or a value after a name such as password or "
+              "token); remove it from behaviours.json")
 REVIEW = 'Next: review the draft features, plan their files, remove "draft", then run '
 
 
@@ -52,30 +67,82 @@ REVIEW = 'Next: review the draft features, plan their files, remove "draft", the
 
 def _credential(text):
     """Whether text holds a value after a name that announces a credential."""
-    for rx in (_NAMED, _AUTH):
+    for rx, strict in ((_HEADER, True), (_AUTH, True), (_NAMED, False)):
         for at, m in safety.finditer(rx, text):
             value = at + m.start(1) - m.start()
-            if not re.match(_HOLE, text[value:value + 60]):
+            if _is_value(text[value:value + 200], strict):
                 return True
     return False
 
 
-def _unfit(root, *texts):
+def _is_value(text, strict):
+    """Whether what stands after a name is a value: anything but a placeholder when strict, else a first token that is
+    no plain word (it holds a digit, a sign, a quote or mixed case, or is long), or a word with nothing after it on its
+    line. A plain word that others follow is prose ("password: at least 8 characters"). The name of a scheme is no
+    value; what follows it is judged."""
+    parts = text.splitlines()[0].split(None, 1)
+    quoted = parts[0][0] in QUOTES
+    while True:
+        if re.match(_HOLE, (parts[0].lstrip(QUOTES) + " " + "".join(parts[1:]))[:60]):
+            return False
+        if strict or parts[0].lstrip(QUOTES).rstrip(",.;)").lower() not in SCHEMES:
+            break
+        if len(parts) == 1:
+            return False
+        parts = parts[1].split(None, 1)
+    word = parts[0].rstrip(",.;)")
+    if strict or quoted or not word:
+        return bool(word)
+    rest = word[1:]  # a capital at the start is no mixed case
+    return (len(parts) == 1 or len(word) >= TOKEN or any(unicodedata.category(c)[0] not in "LM" for c in word)
+            or word != word.upper() and rest != rest.lower())
+
+
+def _script(c):
+    """The script of a letter or a sign on one, when words of that script are spelled with joiners, else None."""
+    o = ord(c)
+    if unicodedata.category(c)[0] not in "LM":
+        return None
+    if any(a <= o <= b for a, b in ARABIC):
+        return "Arabic"
+    return o >> 7 if INDIC[0] <= o <= INDIC[1] else None
+
+
+def _hidden(text):
+    """Whether text holds a format character that is no spelling."""
+    for i, c in enumerate(text):
+        if unicodedata.category(c) == "Cf":
+            script = _script(text[i - 1]) if 0 < i < len(text) - 1 and c in JOINERS else None
+            if script is None or script != _script(text[i + 1]):
+                return True
+    return False
+
+
+def _cut(text, length=TEXT_MAX):
+    return text[:length].rstrip(JOINERS)
+
+
+def _unfit(root, *texts, made=()):
     """Why texts may not go into the plan, or None: judged one by one, joined, as JSON writes them, and as a person
-    would read them (decoded, without format characters)."""
-    shown = [safety.clean_text("".join(c for c in t if unicodedata.category(c) != "Cf")) for t in texts]
+    would read them (decoded), always without format characters. made: what was put together from fields and maybe cut;
+    a name and its value are looked for in the fields, where the end of a text is known."""
+    fields = [safety.clean_text(synth.bare(t)) for t in texts]
+    shown = fields + [safety.clean_text(synth.bare(t)) for t in made]
+    named = fields + ["\n".join(fields)]  # a value may stand in the field after its name
+    named += [synth.decode(t) for t in named]
     whole = "".join(shown)  # a token may be cut in two; a name and its value are not glued to other words
-    for t in dict.fromkeys((*shown, whole, " ".join(shown), *map(synth.decode, shown))):
-        if safety.scrub(t)[1] or safety.scrub(json.dumps(t))[1] or t is not whole and _credential(t):
-            return ("its text holds a credential-like string (a known form, or a value after a name such as password "
-                    "or token); remove it from behaviours.json")
+    for t in dict.fromkeys((*shown, whole, " ".join(shown), *map(synth.decode, shown), *named)):
+        if safety.scrub(t)[1] or safety.scrub(json.dumps(t))[1]:
+            return CREDENTIAL
         if jsscan.hide_emails(t) != t:
             return "its text holds an e-mail address; remove it from behaviours.json"
-    if evidence.typed_path(root, "\n".join(texts)):  # behaviours.json is typed by a person or an agent
+    if any(map(_credential, dict.fromkeys(named))):
+        return CREDENTIAL
+    if evidence.typed_path(root, "\n".join((*texts, *made, *shown))):  # typed by a person or an agent
         return "its text holds a path of this machine; remove it from behaviours.json"
-    if any(synth.has_control(t, "\n\r\t") for t in texts):
+    if any(synth.has_control(t, "\n\r\t") for t in (*texts, *made)):
         return "its text holds a control character; remove it from behaviours.json"
-    if any(unicodedata.category(c) == "Cf" for t in texts for c in t):
+    if any(map(_hidden, (*texts, *made))):
         return "its text holds an invisible format character; remove it from behaviours.json"
     return None
 
@@ -103,10 +170,9 @@ def judged_items(root, study, behaviours, resolvers):
         elif i in j.stale:
             refused = "all its evidence is stale or missing"
         else:
-            words = (*(f[k] for k in ("area", "title", "given", "when", "then", "mustNot") if f[k]), _question(f),
-                     _question(f)[:TEXT_MAX])
+            words = (*(f[k] for k in ("area", "title", "given", "when", "then", "mustNot") if f[k]),)
             if words not in judged:
-                judged[words] = _unfit(root, *words)
+                judged[words] = _unfit(root, *words, made=(_question(f), _cut(_question(f))))
             refused = judged[words]
             if not refused and any(synth.has_control(f[k]) for k in ("area", "title")):
                 refused = "its title or area holds a line break or a tab; put it on one line in behaviours.json"
@@ -124,7 +190,7 @@ def _same_id(items):
     for item in items:
         f = item["fields"]
         if item["early"] is None and item["refused"] is None:
-            name = " ".join("".join(c if c.isalnum() else " " for c in f["area"].casefold()).split())
+            name = " ".join("".join(c if c.isalnum() else " " for c in synth.bare(f["area"]).casefold()).split())
             areas.setdefault("F-" + core.slug(f["area"]), {}).setdefault(name, safety.one_line(f["area"])[:80])
     return {fid: sorted(names.values()) for fid, names in areas.items() if len(names) > 1}
 
@@ -198,7 +264,7 @@ def change(raw, study, items, owner, milestone, bad_text):
         titles, lead = "; ".join(i["fields"]["title"] for i in used), f"Learned from study {sid}: "
         statement = lead + titles
         if not there:
-            why = bad_text(titles) or bad_text(titles[:TEXT_MAX - len(lead)])
+            why = bad_text(titles) or bad_text(_cut(titles, TEXT_MAX - len(lead)))
             if why:
                 for item in used:
                     skip(item, why)
@@ -210,7 +276,7 @@ def change(raw, study, items, owner, milestone, bad_text):
                 touched.append(feature)
         else:
             area = used[0]["fields"]["area"].strip()
-            feature = {"id": fid, "title": area[0].upper() + area[1:], "statement": statement[:TEXT_MAX],
+            feature = {"id": fid, "title": area[0].upper() + area[1:], "statement": _cut(statement),
                        "kind": "change" if own else "add", "owner": owner}
             if milestone is not None:
                 feature["milestone"] = milestone
@@ -242,7 +308,7 @@ def _unknown(sid, fid, f, taken, suffix):
         uid = f"{base}-{n}"
     suffix[base] = n
     taken.add(uid)
-    return {"id": uid, "question": _question(f)[:TEXT_MAX], "severity": "medium", "status": "open", "blocks": [fid],
+    return {"id": uid, "question": _cut(_question(f)), "severity": "medium", "status": "open", "blocks": [fid],
             "evidenceFor": list(f["evidence"]), "evidenceAgainst": [], "from": f"{sid}/{f['id']}"}
 
 
@@ -382,7 +448,7 @@ def command(sub, args, root):
 
     def bad_text(text):
         if text not in verdicts:
-            why = _unfit(root, text)
+            why = _unfit(root, made=(text,))
             try:
                 if not why and j.copies.text(text):
                     why = ("the titles of its area, read one after another, repeat text of the studied app; reword "
@@ -436,5 +502,6 @@ def _lines(root, out, changed, written, refusal, j):
     else:
         lines.append("Nothing to adopt; nothing was written.")
     if changed:
+        lines.append(f"Read the texts for passwords yourself: {LIMIT_OF_NAMES}.")
         lines.append(REVIEW + run_hint(root, "validate") + ".")
     return lines

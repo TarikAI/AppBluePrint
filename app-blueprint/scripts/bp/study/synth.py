@@ -22,8 +22,10 @@ characters in a row are an error, looked for in three passes:
 Both sides are compared as written and decoded (decode(): \\u, \\x and one-letter escapes, HTML entities, %XX, tags
 dropped), because an excerpt is a line of source and a behaviour is what a person reads. Compared like an excerpt are
 also the strings of 40 characters or more in the data of a record, and a key a tool took from the screen.
-A key counts as an identifier only for the kinds of IDENTIFIERS and with at most KEY_WORDS words: naming a route or a
-class is no copy, naming a screen by the sentence it shows is one.
+A key counts as an identifier only for the kinds of IDENTIFIERS and with at most KEY_WORDS words (in the
+name of a screen the words of its class name): naming a route or a class is no copy, naming a screen by the sentence it
+shows is one.
+Format characters (Unicode class Cf) are removed from both sides before anything is compared.
 What is caught: a run of 40 or more characters (pass 3: letters and digits) of such a text, under those disguises.
 What is NOT caught is listed in LIMITS_OF_CHECK; check prints it. A clean check is no proof that a text is the
 author's own.
@@ -54,15 +56,14 @@ WINDOW = 40        # characters in a row that make a copy (6.12)
 KEY_MAX = 200      # evidence.make_record cuts keys to this; a longer one was not written by the tool
 MAX_NAMED = 5      # ids a message names before "and N more"
 # kinds whose key is an identifier (a path, a name in code): never text of the screen. A kind that is not here has none:
-# flow.screen and flow.step (what the screen shows), mobile.screen (a screen, though named by its class or file),
-# web.i18n-key and data.plist-key (often the sentence itself), notes
+# flow.screen and flow.step (what the screen shows), web.i18n-key and data.plist-key (often the sentence itself), notes
 IDENTIFIERS = frozenset((
     "source.route", "source.entry", "source.env", "source.table", "source.test", "source.framework", "source.language",
     "web.route", "web.endpoint", "web.api-call", "web.payload-shape", "web.auth-step", "web.host", "web.page",
     "web.source-module", "web.framework", "web.flag",
     "desktop.package", "desktop.process", "desktop.ipc", "desktop.exposed-api", "desktop.setting", "desktop.protocol",
     "desktop.updater",
-    "mobile.package", "mobile.permission", "mobile.service", "mobile.deeplink", "mobile.endpoint",
+    "mobile.package", "mobile.screen", "mobile.permission", "mobile.service", "mobile.deeplink", "mobile.endpoint",
     "mobile.sdk", "mobile.framework", "mobile.setting",
     "data.table", "data.index", "data.trigger", "data.view", "data.endpoint", "data.rpc", "data.schema-type",
     "data.security", "trace.file", "secret.embedded"))
@@ -70,6 +71,7 @@ KEY_WORDS = 5       # an identifier with more words than this reads as a sentenc
 AREA_WORD = 20      # an area that is one word up to this length is a plain name ("Settings")
 NOTHING = "nothing-compared"   # the warning code of a check that had nothing to compare with
 DAMAGED = "evidence-damaged"   # the error code of evidence that cannot be read whole
+REPEATED = "evidence-duplicate"  # the warning code of lines left out because their id came before
 LIMITS_OF_CHECK = (
     "a paraphrase, a translation, or the same words in another order",
     "a copy shorter than 40 characters, or with other words between its parts",
@@ -149,12 +151,19 @@ def _version(seg):
 def screen_name(key):
     """The simple name of a component without its Activity, Fragment, ... endings (the whole name when nothing else
     is left)."""
-    simple = key.replace("/", ".").replace("$", ".").rstrip(".").rsplit(".", 1)[-1]
-    name, cut = simple, True
+    return _without_endings(_parts(key.rstrip("./$"))[-1]) or key
+
+
+def _parts(key):
+    return key.replace("/", ".").replace("$", ".").split(".")
+
+
+def _without_endings(name):
+    cut = True
     while cut:
         cut = next((e for e in SCREEN_ENDINGS if name.endswith(e) and name != e), None)
         name = name[:-len(cut)] if cut else name
-    return name or key
+    return name
 
 
 def _first_word(name):
@@ -169,6 +178,17 @@ def _first_word(name):
             break
         end += 1
     return name[start:end]
+
+
+def _wordy(name):
+    """Whether a camel-case name has more words than an identifier has, its component endings left out."""
+    name = _without_endings(name)
+    for _ in range(KEY_WORDS + 1):
+        word = _first_word(name)
+        if not word:
+            return False
+        name = name[name.index(word) + len(word):]
+    return True
 
 
 def area_of(kind, key):
@@ -220,7 +240,8 @@ def _trigger_kind(rec):
 
 def _usable_key(root, key):
     """A key that may be written into behaviours.json (emit refuses the others; a store can be edited or imported)."""
-    return bool(_text(key) and len(key) <= KEY_MAX and not has_control(key) and not safety.scrub(key)[1]
+    return bool(_text(key) and len(key) <= KEY_MAX and not has_control(key)
+                and not any(safety.scrub(k)[1] for k in (key, bare(key)))
                 and not evidence.machine_path(root, key, cut=len(key) == KEY_MAX))
 
 
@@ -234,8 +255,11 @@ def _seed_of(key):
 
 
 def _is_identifier(rec):
-    """Whether the key of a record is a name in code, by its kind, and not a text of the screen."""
-    return rec["kind"] in IDENTIFIERS and len(rec["key"].split()) <= KEY_WORDS
+    """Whether the key of a record is a name in code, by its kind, and not a text of the screen. A screen is named by
+    a class or a file, where a sentence has no spaces: there the words of each part of the name are counted."""
+    return (rec["kind"] in IDENTIFIERS and len(rec["key"].split()) <= KEY_WORDS
+            and (rec["kind"] != "mobile.screen"
+                 or len(rec["key"]) <= KEY_MAX and not any(map(_wordy, _parts(rec["key"])))))
 
 
 def _by_tool(rec):
@@ -375,7 +399,20 @@ class _Letters(dict):
         return value
 
 
-_FOLD, _LETTERS = _Fold(), _Letters()
+class _Bare(dict):
+    """A str.translate table that deletes format characters."""
+
+    def __missing__(self, o):
+        self[o] = value = None if unicodedata.category(chr(o)) == "Cf" else o
+        return value
+
+
+_FOLD, _LETTERS, _BARE = _Fold(), _Letters(), _Bare()
+
+
+def bare(text):
+    """text without format characters (class Cf: joiners, zero-width characters, direction marks, soft hyphens)."""
+    return text if text.isascii() else text.translate(_BARE)
 
 
 # as text: safety.finditer runs it window by window
@@ -402,8 +439,10 @@ def _unescaped(s):
 
 
 def decode(text, clock=lambda: None):
-    """text as a person would see it: escapes of source code, HTML entities and %XX undone, tags dropped."""
+    """text as a person would see it: escapes of source code, HTML entities and %XX undone, tags and format characters
+    dropped."""
     for _ in range(_ROUNDS):
+        text = bare(text)
         if not any(c in text for c in "\\&%<"):
             break
         out, pos, known = [], 0, {}
@@ -423,12 +462,12 @@ def decode(text, clock=lambda: None):
             break
     if any("\ud800" <= c <= "\udfff" for c in text):  # an emoji or rare letter written as two \\u escapes
         text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
-    return text
+    return bare(text)
 
 
 def plain(text):
-    """The normal form of 6.12: whitespace collapsed to one space, case folded."""
-    return " ".join(text.casefold().split())
+    """The normal form of 6.12: whitespace collapsed to one space, case folded; format characters dropped."""
+    return " ".join(bare(text).casefold().split())
 
 
 def fold(text, clock=lambda: None):
@@ -688,12 +727,12 @@ class Judgement:
     freshness was not judged}; unknown: cited records the tool cannot look at here; unread: cited studies whose
     study.json cannot be used, taken as not the user's own; copies: the CopyCheck; compared: what it had to compare
     with, {"records", "excerpts", "dataStrings"}, or None when every study in scope is the user's own; damaged: what
-    is wrong with the evidence in scope."""
+    is wrong with the evidence in scope; repeated: {study id: lines left out because their id came before}."""
 
     def __init__(self):
         self.fields, self.names, self.codes, self.stale = [], [], {}, set()
         self.errors, self.warnings, self.notChecked, self.unknown = [], [], {}, 0  # noqa: N815 (the JSON name)
-        self.copies, self.unread, self.compared, self.damaged = None, [], None, []
+        self.copies, self.unread, self.compared, self.damaged, self.repeated = None, [], None, [], {}
 
 
 def _few(names):
@@ -701,34 +740,37 @@ def _few(names):
 
 
 def _index(root, sid):
-    """({evidence id: (study id, record)} of the whole store, {study id: lines that are no record}); an id in several
-    studies belongs to sid when it holds it, else to the first."""
-    out, bad = {}, {}
+    """({evidence id: (study id, record)} of the whole store, {study id: (records, lines that are no record)}); an id in
+    several studies belongs to sid when it holds it, else to the first."""
+    out, counts = {}, {}
     for holder in sorted(evidence.study_ids(root), key=lambda s: (s != sid, s)):
-        records, bad[holder] = evidence.load_info(root, holder)
+        records, bad = evidence.load_info(root, holder)
+        counts[holder] = len(records), bad
         for r in records:
             out.setdefault(r["id"], (holder, r))
-    return out, bad
+    return out, counts
 
 
-def _damage(root, holder, store, bad):
-    """What keeps the evidence of a study from being read whole, or None."""
+def _damage(root, holder, store, counts):
+    """(what keeps the evidence of a study from being read whole, or None; how many different lines were left out
+    because their id came before)."""
     name = f".blueprint/studies/{holder}/{evidence.EVIDENCE_FILE}"
     try:
         data = evidence.read_bytes(evidence.study_dir(root, holder) / evidence.EVIDENCE_FILE)
     except ValueError as e:
-        return f"{name} {e}"
+        return f"{name} {e}", 0
     if data is None:
-        return f"{name} is missing"
-    odd = bad[holder] + sum(1 for h, r in store.values() if h == holder
-                                   and not isinstance(r["source"].get("excerpt"), (str, type(None))))
+        return f"{name} is missing", 0
+    records, bad = counts[holder]
+    odd = bad + sum(1 for h, r in store.values() if h == holder
+                    and not isinstance(r["source"].get("excerpt"), (str, type(None))))
     if odd:
-        return f"{odd} line(s) of {name} cannot be read as evidence"
+        return f"{odd} line(s) of {name} cannot be read as evidence", 0
     try:
-        data.decode("utf-8")
+        lines = {line.strip() for line in data.decode("utf-8").split("\n")} - {""}
     except UnicodeDecodeError:
-        return f"{name} is not UTF-8 text"
-    return None
+        return f"{name} is not UTF-8 text", 0
+    return None, len(lines) - records
 
 
 def _strings(data):
@@ -767,10 +809,10 @@ def _states(root, study, cited, resolvers, j):
     return states
 
 
-def _copy_check(root, study, store, bad, cited, j):
+def _copy_check(root, study, store, counts, cited, j):
     """The CopyCheck of a study: the texts of the study itself when it is not the user's own, and those of the records
     it cites unless both studies are. A study whose record cannot be read is not the user's own. Fills in j.unread,
-    j.compared and j.damaged."""
+    j.compared, j.damaged and j.repeated."""
     sid = study["id"]
     mine = {sid: study["target"].get("own") is True}
     scope = {} if mine[sid] else {e: r for e, (holder, r) in store.items() if holder == sid}
@@ -785,7 +827,11 @@ def _copy_check(root, study, store, bad, cited, j):
     if all(mine.values()):
         return CopyCheck((), (), ())
     scope = list(scope.values())
-    j.damaged = [d for d in (_damage(root, h, store, bad) for h in sorted(mine) if not mine[h]) if d]
+    for holder in sorted(h for h in mine if not mine[h]):
+        damage, repeated = _damage(root, holder, store, counts)
+        j.damaged += [damage] if damage else []
+        if repeated > 0:
+            j.repeated[holder] = repeated
     excerpts = [e for e in (r["source"].get("excerpt") for r in scope) if isinstance(e, str) and e]
     strings = [t for r in scope for t in _strings(r.get("data"))]
     shown = [r["key"] for r in scope if _by_tool(r) and not _is_identifier(r)]  # keys taken from the screen
@@ -830,9 +876,9 @@ def judge(root, study, behaviours, resolvers=None):
     sid = study["id"]
     j.fields = [read_fields(b) for b in behaviours]
     j.names = [f["id"] or f"behaviours[{i}]" for i, f in enumerate(j.fields)]
-    store, bad = _index(root, sid)
+    store, counts = _index(root, sid)
     cited = {e: store[e] for f in j.fields for e in f["evidence"] if e in store}
-    j.copies = _copy_check(root, study, store, bad, cited, j)
+    j.copies = _copy_check(root, study, store, counts, cited, j)
     states = _states(root, study, cited, resolvers, j)
     try:
         copied, unfinished = j.copies.behaviours(j.fields), False
@@ -915,6 +961,12 @@ def judge(root, study, behaviours, resolvers=None):
             E(f"{', '.join(sorted(copied[i]))} repeats {WINDOW} or more characters in a row of the studied app's "
               "text (alone, or read together with the behaviours next to it)", code="behaviour-copied-text",
               next="describe the behaviour in your own words; name a route or channel exactly as its evidence key does")
+    for holder, n in j.repeated.items():
+        name = f".blueprint/studies/{holder}/{evidence.EVIDENCE_FILE}"
+        j.warnings.append({"level": "warning", "code": REPEATED, "message": f"{n} line(s) of {name} have the id of a "
+                           "line before them and were not read; text copied from what they hold may go unseen",
+                           "entry": f"study {holder}", "next": "keep one line for each id in that file, or study the "
+                           f"app again with --replace, then {core.AGAIN}"})
     if j.compared and not j.compared["excerpts"]:
         j.warnings.append({"level": "warning", "code": NOTHING, "message": f"study {sid}: {compared_line(j)}",
                            "entry": f"study {sid}", "next": "read the texts against the app yourself before they are "
