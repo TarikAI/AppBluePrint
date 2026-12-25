@@ -2712,7 +2712,7 @@ class CompareFolderTest(CompareBase):
             self.make(sid, records)
         if behaviours:
             self.behaviours("S-b", list(behaviours))
-        out = self.compare(replace=True)
+        self.said = out = self.compare(replace=True)
         records = self.records("S-a-vs-b")
         stored = "".join(json.dumps([r["key"], r["claim"], r["data"], r["source"], r["limitations"]])
                          for r in records)
@@ -2727,6 +2727,7 @@ class CompareFolderTest(CompareBase):
         note = (f"{count} record{'s' if count > 1 else ''} that named a folder of this machine "
                 f"{'were' if count > 1 else 'was'} not stored")
         self.assertIn(note, coverage["notes"])
+        self.assertIn("Left out: " + note + ".", self.said.splitlines())
         self.assertEqual(coverage["missing"], [kind])
         self.assertTrue(compare._incomplete({"coverage": coverage})[1])
 
@@ -2762,7 +2763,8 @@ class CompareFolderTest(CompareBase):
                     forged(source={"excerpt": f"x = '{home}/y'"}), forged(source={"excerpt": "y" * 400 + " " + home}),
                     forged(key="z" * 400 + " " + home),    # past the cut of a key
                     forged(data={"v": "x" * 5000 + " " + home}),    # past what data keeps
-                    forged(data={"v": "in " + str(self.root)[:-2]}, limitations=[evidence.DATA_TRIMMED])):
+                    forged(data={"v": "in " + str(self.root)[:-2]}, limitations=[evidence.DATA_TRIMMED]),
+                    forged(source={"excerpt": "y" * 200 + " in " + str(self.root)[:-2]})):     # as long as a cut one
             records, coverage = self.compared([], kept + [bad])
             self.assertEqual(sorted((r["key"], r["coverage"]) for r in records),
                              [("data.table plain", "partial"), ("data.view v", "complete")], bad)
