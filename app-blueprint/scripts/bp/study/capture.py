@@ -477,11 +477,13 @@ class _Flow:
         self.unnamed = 0     # query names not stored
 
     def learn(self, steps):
-        """Every value of every step, and the values of consecutive type steps joined (all of them, and those into one
-        target): a value typed in parts comes back whole."""
+        """Every value of every step, and joined: the values of consecutive type steps (all of them, and those into one
+        target), those typed into one screen whatever happens between them (a code typed box by box), and each two of
+        those with a space (a first and a last name): a value typed in parts comes back whole."""
         values, forms, bare = set(), set(), set()
         runs = [[], []]  # [the consecutive type steps], [those of them into one target]
         target = None
+        screen, held = None, []  # the values typed into the screen the flow is on
 
         def add(text, count=True):
             text = text[:TYPED_LEARNED]
@@ -513,6 +515,15 @@ class _Flow:
                 self.em.budget.check_time()
                 add(text)
             typed = step.get("action") == "type" and len(texts) == 1
+            named = step.get("screen")
+            if step.get("action") in ("navigate", "submit") or isinstance(named, str) and named != screen:
+                close(held)
+                screen = named if isinstance(named, str) else None
+            if typed:
+                if held:
+                    add(held[-1] + " " + texts[0], count=False)
+                if sum(map(len, held)) < TYPED_LEARNED:
+                    held.append(texts[0])
             here = step.get("target") if typed else None
             if not typed:
                 close(runs[0])
@@ -523,7 +534,7 @@ class _Flow:
                 for run in runs:
                     if sum(map(len, run)) < TYPED_LEARNED:
                         run.append(texts[0])
-        for run in runs:
+        for run in runs + [held]:
             close(run)
         self.many = len(values) > TYPED_DISTINCT
         self.counts["many"] = int(self.many)

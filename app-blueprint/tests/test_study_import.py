@@ -2277,7 +2277,7 @@ PLACES = {"capture._har": 1, "capture._secrets": 1, "capture._step_requests": 1,
           "importers._facts": 1, "importers._found": 1, "importers._modules": 1, "importers._node": 1,
           "importers._record": 2, "importers._records": 1, "importers._strings": 1, "importers._unknowns": 1,
           "importers.endpoints": 2, "importers.read": 1, 
-          "importers.name": 1, "importers.run": 1, "importers.object": 1, "importers.walk": 1, "importers.yml": 1}
+          "importers.name": 1, "importers.run": 1, "importers.object": 2, "importers.walk": 1, "importers.yml": 1}
 
 
 # ------------------------------------------------------------------------------------------------ generated sweeps
@@ -2894,6 +2894,34 @@ class BareUrlTest(Project):
             self.assertEqual(by_kind(records).get("flow.screen"), None)
             _, records = self.rea([rec(1, limitations=["at h.test/srv/12345/app/x now"])])
         self.assertNotIn("12345", self.stored())
+
+
+class BoxByBoxTest(Project):
+    """Values typed into several fields of one screen (S9)."""
+
+    def test_a_code_typed_box_by_box(self):
+        code = "48" + "2913"
+        steps = []
+        for i, digit in enumerate(code):
+            steps += [step(10 * i, "click", target=f"box {i}", screen="Verify"),
+                      step(10 * i + 1, "type", target=f"box {i}", value=digit, screen="Verify")]
+        steps.append(step(90, "click", target="code " + code, screen="Verify"))
+        self.cap(steps)
+        self.assertNotIn(code, self.stored())
+
+    def test_two_short_names(self):
+        steps = [step(1, "type", target="first", value="Kim"), step(2, "click", target="last field"),
+                 step(3, "type", target="last", value="Lee"), step(4, "type", target="more", value="other"),
+                 step(5, "click", target="hello Kim Lee")]
+        _, records = self.cap(steps)
+        self.assertNotIn("Kim Lee", self.stored())
+        self.assertIn("5 click hello <typed:7 chars>", by_kind(records)["flow.step"])
+
+    def test_another_screen_starts_anew(self):
+        steps = [step(1, "type", target="a", value="ab", screen="One"), step(2, "click", screen="Two"),
+                 step(3, "type", target="b", value="cd", screen="Two"), step(4, "click", target="abcd", screen="Two")]
+        _, records = self.cap(steps)
+        self.assertIn("4 click abcd", by_kind(records)["flow.step"])
 
 
 if __name__ == "__main__":
