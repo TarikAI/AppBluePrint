@@ -41,7 +41,7 @@ SUFFIXES = (".apk", ".aab", ".ipa", ".xapk", ".apks")
 NAME_ONLY = "name only; content not read"
 VALUE_MAX = 2_048           # characters of one manifest, plist or dex value
 ENDPOINTS_MAX = 300         # endpoints kept per dex file (6.7)
-FILTER_LINKS_MAX = 10_000   # links (scheme x host x path) of one intent filter
+FILTER_LINKS_MAX = 10_000   # links (scheme x host x path) of one intent filter; URL types, or schemes of one, in a plist
 LINKS_MAX = 20_000          # links of one manifest
 SDK_MAX = 30                # packages in the SDK list (6.7)
 PACKAGES_MAX = 50_000       # packages counted for it
@@ -53,10 +53,13 @@ SDKS = ("com/google/firebase", "com/facebook", "io/sentry", "com/stripe", "okhtt
 STOPPED = "the reading stopped inside an archive; not all of its records are stored, and SDKs were not counted"
 ARSC = "resources.arsc is not decoded; values that are resource references are stored as references"
 SDK_PARTIAL = "not every dex file was read completely"
+LOST = "some values of this file were left out"
 LEFT_OUT = {
     "secret": "{} names that hold a credential-like string were not recorded",
     "long": "{} values longer than " + str(VALUE_MAX) + " characters were not recorded",
     "url": "{} URLs could not be read safely and were left out",
+    "type": "{} values that are not text were not recorded",
+    "list": "{} lists longer than " + str(FILTER_LINKS_MAX) + " entries were not read to their end",
     "links": "the links of {} intent filters were not recorded: too many combinations",
     "endpoints": "{} dex files hold more than " + str(ENDPOINTS_MAX) + " endpoints; the first ones were kept",
     "packages": "{} classes of further SDK packages were not counted",
@@ -70,11 +73,15 @@ _CLASS_HEADS = tuple(b"L" + p.encode("ascii") + b"/" for p in SDKS)
 _HINTS = (".eyJ", "AKIA", "AIza", "-----BEGIN ", "k_live_")
 _WORDS = re.compile(r"[\w-]+")      # runs through one text, each run once
 _REFERENCE = re.compile(r"[@?](?:0x[0-9a-f]{8}|[A-Za-z][\w.:+*-]{0,200}/[\w.$-]{1,200})")  # matched against one value
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,63}|\$?\{[\w.-]{1,64}\}")  # or a placeholder; matched against one value
+_HOST = re.compile(r"(?:\[[0-9A-Fa-f:.]{2,64}\]|[^:\[\]]+)(?::(?:([0-9]{1,5})|\$?\{[\w.-]{1,64}\}))?")     # the same
+_USER = re.compile(r"[^/]@")         # searched in one value
 _PLIST_ERRORS = safety.PARSE_ERRORS + (AttributeError, TypeError, OverflowError, AssertionError)
 _ATTRIBUTES = frozenset(("package", "versionName", "versionCode", "minSdkVersion", "targetSdkVersion", "name",
                          "exported", "autoVerify", "scheme", "host", "path", "pathPrefix", "pathPattern")
                         + engine.SETTINGS)
 _LINK_PARTS = ("scheme", "host", "path", "pathPrefix", "pathPattern")
+_WANTED = _ATTRIBUTES | {"android:" + name for name in _ATTRIBUTES}   # what the readers keep: some tools write the prefix
 
 
 def detect(path):
@@ -110,19 +117,19 @@ def _is_info_plist(name):
 
 def run(target, em, opts):
     lane = _Lane(target, em)
-    done = False
     try:
         if target.kind == "folder":
+            lane.watch_skips()
             for rel in target.files():
                 if rel.lower().endswith(SUFFIXES):
                     lane.file(rel)
         else:
             lane.archive(target.zip(), "", 0)
         lane.sdks()
-        done = True
-    finally:  # a Stop goes on to the engine; the note says what it cost
-        if not done:
-            em.note(STOPPED, force=True)
+    except safety.Stop:  # it goes on to the engine; the note says what it cost
+        em.note(STOPPED, force=True)
+        raise
+    finally:
         for reason, count in lane.left.items():
             if count:
                 em.note(LEFT_OUT[reason].format(count))
@@ -134,11 +141,15 @@ def _secret(text):
 
 class _Member:
     """The member being read: what its records share. It has the emit() engine.manifest_facts calls, and leaves out a
-    record whose key holds a credential-like string."""
+    record whose key holds a credential-like string. While dry is set, nothing is stored (_Lane.told)."""
 
     def __init__(self, lane, path, digest, limitations=(), partial=False):
         self.lane, self.path, self.digest = lane, path, digest
-        self.limitations, self.partial = tuple(limitations), partial
+        self.limitations, self.partial, self.dry = tuple(limitations), partial, False
+
+    def lack(self, limitation):
+        """Every record emitted from now on is partial and says why."""
+        self.limitations, self.partial = tuple(dict.fromkeys(self.limitations + (limitation,))), True
 
     def emit(self, kind, key, claim, *, data=None, limitations=(), excerpt=None, line=None, col=None, basis="observed",
              by=None, path=None, digest=None):
@@ -146,6 +157,8 @@ class _Member:
         em.budget.check_time()
         if _secret(key):
             self.lane.left["secret"] += 1
+            return None
+        if self.dry:
             return None
         return em.emit(kind, key, claim, path=self.path, digest=self.digest, basis=basis, data=data, excerpt=excerpt,
                        line=line, col=col, limitations=tuple(dict.fromkeys(self.limitations + tuple(limitations))),
@@ -159,7 +172,27 @@ class _Lane:
         self.packages = {}          # SDK package -> hashes of its classes, over every dex file of the study
         self.dex_partial = False
 
+    def told(self, member, emit_all):
+        """Run emit_all twice, first without storing anything: when it leaves something out, every record of the member
+        says so, the first ones too."""
+        before, member.dry = dict(self.left), True
+        emit_all()
+        if self.left != before:
+            member.lack(LOST)
+        self.left, member.dry = before, False
+        emit_all()
+
     # -------------------------------------------------------------------------------------------- archives
+
+    def watch_skips(self):
+        """An app archive the folder walk does not hand out (a link, for example) hides its dex files too."""
+        report = self.target.on_skip
+
+        def skipped(rel, reason, note=None):
+            self.dex_partial = self.dex_partial or rel.lower().endswith(SUFFIXES)
+            if report is not None:
+                report(rel, reason, note)
+        self.target.on_skip = skipped
 
     def file(self, rel):
         """One archive of a folder."""
@@ -170,6 +203,7 @@ class _Lane:
             with safety.SafeZip(self.target.read(rel, em.budget.limits["totalBytes"]), em.budget) as z:
                 self.archive(z, rel + "!/", 0)
         except safety.Skip as e:
+            self.dex_partial = True
             em.skip(rel, e.reason, e.note)
 
     def archive(self, z, prefix, depth):
@@ -179,6 +213,9 @@ class _Lane:
         layout = _layout(z)
         if layout is None:
             raise safety.Skip("unsupported", "a zip archive without the layout of an app")
+        hides = (".dex", ".apk") if layout == "bundle" else (".dex",)
+        if any(reason == "limit" or name.lower().endswith(hides) for name, reason, _ in z.skipped):
+            self.dex_partial = True
         names = sorted(name for name, _ in z.members())
         if layout == "bundle":
             for name in names:
@@ -198,6 +235,7 @@ class _Lane:
             with safety.SafeZip(data, em.budget, depth=depth + 1) as inner:
                 self.archive(inner, f"{prefix}{name}!/", depth + 1)
         except safety.Skip as e:
+            self.dex_partial = True
             em.skip(prefix + name, e.reason, e.note or f"an APK inside an archive was not read ({e.reason})")
 
     def read(self, z, name, prefix, cap="memberBytes"):
@@ -264,33 +302,44 @@ class _Lane:
         path = prefix + name
         try:
             if data.startswith(axml.MAGIC):
-                elements, limitations = axml.read(data, self.em.budget)
+                elements, limitations = axml.read(data, self.em.budget, _WANTED)
             elif data.startswith(aabproto.MAGIC):
-                elements, limitations = aabproto.read(data, self.em.budget)
+                elements, limitations = aabproto.read(data, self.em.budget, _WANTED)
             else:
                 raise ValueError("neither AXML nor proto")
-            if not any(element == "manifest" for _, element, _ in elements):
+            seen = {name: self.element(name) for name in {name for _, name, _ in elements}}
+            if "manifest" not in seen.values():
                 raise ValueError("no manifest element")
         except safety.PARSE_ERRORS as e:
             self.malformed(path, e, "an AndroidManifest.xml")
             return
         for limitation in limitations:
             self.em.note(f"an AndroidManifest.xml was not read completely: {limitation}")
-        before = self.left["long"] + self.left["links"]
-        elements, references = self.clean(elements)
-        if self.left["long"] + self.left["links"] > before:
-            limitations = limitations + ["some values of the manifest were left out"]
+        before = dict(self.left)
+        elements, references = self.clean([(depth, seen[name], attrs) for depth, name, attrs in elements])
         if references:
             self.em.note(ARSC)
         member = self.member(path, data, limitations, bool(limitations))
-        engine.manifest_facts(elements, member, path=path, digest=member.digest, by=self.em.by,
-                              limitations=limitations)
+        if self.left != before:
+            member.lack(LOST)
+        self.told(member, lambda: engine.manifest_facts(elements, member, path=path, digest=member.digest, by=self.em.by))
+
+    def element(self, name):
+        """An element name as engine.manifest_facts compares it: without its prefix or namespace, however many there are,
+        so that the engine finds nothing left to remove and both see the same element."""
+        self.em.budget.check_time()
+        while True:
+            local = engine._local(name)
+            if local == name:
+                return name
+            name = local
 
     def clean(self, elements):
         """(the elements with the attributes manifest_facts reads, their values safe to store or to compose; whether a
         value is a resource reference). An intent filter with a link part that has to be left out loses all its links:
         the rest would claim links the app does not declare."""
         out, references, total = [], False, 0
+        parts = {}                  # (attribute, value) -> its link part: many elements may share one long value
         filters = []                # of the filter being read: its depth, its data elements, whether they are sound
         for i, (depth, name, attrs) in enumerate(elements):
             if not i % 256:
@@ -303,21 +352,18 @@ class _Lane:
                 local = key[8:] if key.startswith("android:") else key
                 if local not in _ATTRIBUTES:
                     continue
-                if isinstance(value, str):
-                    if len(value) > VALUE_MAX:
-                        bad = bad or "long"
-                        if local not in _LINK_PARTS:
-                            self.left["long"] += 1
+                text = isinstance(value, str)
+                references = references or (text and len(value) <= VALUE_MAX and _REFERENCE.fullmatch(value) is not None)
+                if local in _LINK_PARTS:
+                    if (local, value) not in parts:
+                        parts[local, value] = _link_part(local, value)
+                    value, why = parts[local, value]
+                    bad = bad or why
+                    if why:
                         continue
-                    references = references or _REFERENCE.fullmatch(value) is not None
-                    if local in _LINK_PARTS and value:
-                        if _secret(value):
-                            bad = "secret"
-                            continue
-                        value = _host(value) if local == "host" else _path(value) if local != "scheme" else value
-                        if not value:
-                            bad = bad or "url"
-                            continue
+                elif text and len(value) > VALUE_MAX:
+                    self.left["long"] += 1
+                    continue
                 kept[local] = value
             if name == "data" and filters and depth == filters[0] + 1:
                 filters[1].append((depth, name, kept))
@@ -367,6 +413,7 @@ class _Lane:
                     found[literals[0]] = None
                 elif literals[0] not in found:
                     more = True
+            urls = secrets + reader.longer
             for text in reader.types(_CLASS_HEADS, VALUE_MAX):
                 if _secret(text):
                     secrets += 1
@@ -385,8 +432,10 @@ class _Lane:
         limitations = list(reader.limitations)
         for limitation in limitations:
             self.em.note(f"a dex file was not read completely: {limitation}")
-        if limitations:
+        if limitations or secrets + reader.longer > urls:
             self.dex_partial = True
+        if secrets or unsafe or reader.longer:
+            limitations.append(LOST)
         if more:
             limitations.append(f"more than {ENDPOINTS_MAX} endpoints in this dex file; the first ones were kept")
         for package, hashes in classes.items():
@@ -510,7 +559,8 @@ class _Lane:
                     known = {"Flutter": "flutter", "UnityFramework": "unity"}.get(sdk)
                     if known:
                         frameworks.setdefault(known, name)
-            screen = next((p.rsplit(".", 1)[0] for p in parts[2:] if p.endswith((".storyboardc", ".nib"))), None)
+            own = parts[2:parts.index("Frameworks", 2)] if "Frameworks" in parts[2:] else parts[2:]  # not an SDK's
+            screen = next((p.rsplit(".", 1)[0] for p in own if p.endswith((".storyboardc", ".nib"))), None)
             if screen:  # the nibs inside a compiled storyboard are parts of it
                 screens.setdefault(screen, (name, f"The app has the screen {screen}."))
             if _is_info_plist(name):
@@ -545,7 +595,14 @@ class _Lane:
         except _PLIST_ERRORS as e:
             self.malformed(path, e, "an Info.plist")
             return
-        app = self.value(doc.get("CFBundleIdentifier"))
+        self.told(member, lambda: self.info_facts(doc, member))
+
+    def info_facts(self, doc, member):
+        app = doc.get("CFBundleIdentifier")
+        if app is not None and not isinstance(app, str):
+            self.left["type"] += 1
+            app = None
+        app = self.value(app)
         if app:
             member.emit("mobile.package", app, f"The iOS app's bundle id is {app}.", excerpt=app,
                         data={"version": self.value(doc.get("CFBundleShortVersionString")),
@@ -553,29 +610,53 @@ class _Lane:
                               "minimumOS": self.value(doc.get("MinimumOSVersion"))})
         else:
             self.em.missing("CFBundleIdentifier in the Info.plist")
-        for key in doc:
+        seen = set()
+        for key in self.items(doc, set()):
             if isinstance(key, str) and key.startswith("NS") and key.endswith("UsageDescription") and self.value(key):
                 member.emit("mobile.permission", key, f"The app declares {key}.", data={})
-        for mode in _list(doc.get("UIBackgroundModes")):
+        for mode in self.items(doc.get("UIBackgroundModes"), set()):
             mode = self.value(mode)
             if mode:
                 member.emit("mobile.permission", mode, f"The app runs in the background for {mode}.", data={},
                             excerpt=mode)
-        for item in _list(doc.get("CFBundleURLTypes")):
-            for scheme in _list(_dict(item).get("CFBundleURLSchemes")):
-                scheme = self.value(scheme)
-                if scheme:
-                    self.link(member, f"{scheme}://", scheme)
+        for item in self.items(doc.get("CFBundleURLTypes"), seen, FILTER_LINKS_MAX):
+            schemes, bad = [], None
+            for scheme in self.items(_dict(item).get("CFBundleURLSchemes"), seen, FILTER_LINKS_MAX):
+                scheme, bad = _link_part("scheme", scheme)
+                if bad:
+                    self.left[bad] += 1
+                    break
+                schemes.append(scheme)
+            for scheme in () if bad else schemes:
+                self.link(member, f"{scheme}://", scheme)
         ats = _dict(doc.get("NSAppTransportSecurity"))
         loads = self.value(ats.get("NSAllowsArbitraryLoads"))
         if loads is not None:
             member.emit("mobile.setting", "NSAllowsArbitraryLoads", f"The app sets NSAllowsArbitraryLoads to {loads}.",
                         data={"value": loads}, excerpt=loads)
-        for domain in _dict(ats.get("NSExceptionDomains")):
+        for domain in self.items(ats.get("NSExceptionDomains"), set()):
             host = self.host(domain)
             if host:
                 member.emit("mobile.endpoint", host, f"The app has a transport security exception for {host}.",
                             data={"from": "ats"}, excerpt=host)
+
+    def items(self, value, seen, most=None):
+        """The entries of a plist list (the keys of a dictionary), each object once: a binary plist may refer to one
+        object any number of times. A list in seen (ids) is not read again; past `most` entries it is cut (counted)."""
+        if not isinstance(value, (list, dict)) or id(value) in seen:
+            return
+        seen.add(id(value))
+        done = set()
+        for i, item in enumerate(value):
+            if not i % 256:
+                self.em.budget.check_time()
+            if id(item) in done:
+                continue
+            if len(done) == most:
+                self.left["list"] += 1
+                return
+            done.add(id(item))
+            yield item
 
     def provision(self, z, name, prefix):
         """The entitlements in a provisioning profile: an XML plist inside a signed container."""
@@ -596,8 +677,10 @@ class _Lane:
         except _PLIST_ERRORS as e:
             self.malformed(path, e, "a provisioning profile")
             return
-        rights = _dict(_dict(doc).get("Entitlements"))
-        for domain in _list(rights.get("com.apple.developer.associated-domains")):
+        self.told(member, lambda: self.rights_facts(_dict(_dict(doc).get("Entitlements")), member))
+
+    def rights_facts(self, rights, member):
+        for domain in self.items(rights.get("com.apple.developer.associated-domains"), set()):
             if isinstance(domain, str) and domain.startswith("applinks:"):
                 host = self.host(domain, len("applinks:"))
                 if host:
@@ -663,26 +746,43 @@ def _dict(value):
     return value if isinstance(value, dict) else {}
 
 
-def _list(value):
-    return value if isinstance(value, list) else []
+def _link_part(local, value):
+    """(what is kept of one part of a link, None), or (None, why it is unsound): "url" for a scheme that is none, and for
+    a host or path that cannot be read safely or is not text."""
+    if not isinstance(value, str):
+        return None, "url"
+    if len(value) > VALUE_MAX:
+        return None, "long"
+    if _secret(value):
+        return None, "secret"
+    if _REFERENCE.fullmatch(value) or (not value and local != "scheme"):
+        return value, None
+    if local == "scheme":
+        value = value if _SCHEME.fullmatch(value) else ""
+    else:
+        value = _host(value) if local == "host" else _path(value)
+    return (value, None) if value else (None, "url")
 
 
 def _path(value):
-    """A link path without its query, fragment and ';name=value' parameters."""
-    if _REFERENCE.fullmatch(value):
-        return value
-    return jsscan.path_of(value.split("#", 1)[0].split("?", 1)[0])
+    """A link path without its query, fragment and ';name=value' parameters; "" for one that begins with a host (//) or
+    holds a user part."""
+    value = jsscan.path_of(value.split("#", 1)[0].split("?", 1)[0])
+    return "" if value.startswith("//") or _USER.search(value) else value
 
 
 def _host(value):
-    """The host of a link as written, without a user part or anything after the host; "" when there is none. A
-    wildcard (*.example.com), a placeholder and a resource reference stay."""
+    """The host of a link as written, with its port, without a user part or anything after the host; "" when there is
+    none. A wildcard (*.example.com), a placeholder and a resource reference stay."""
     if _REFERENCE.fullmatch(value):
         return value
     end = min([i for i in (value.find(c) for c in "/?#") if i >= 0], default=len(value))
     if "@" in value[end:]:
         return ""  # where the user part ends cannot be told
     host = value[:end].rsplit("@", 1)[-1]
+    m = _HOST.fullmatch(host)
+    if m is None or (m.group(1) and not 0 < int(m.group(1)) <= 65535):
+        return ""
     return host if all(c.isalnum() or c in ".-_:[]*{}$" for c in host) else ""
 
 

@@ -11,6 +11,7 @@ import shutil
 import struct
 import tempfile
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -93,6 +94,38 @@ def run_lane(path, clock=None, **limits):
     return records, coverage, stopped
 
 
+def peak(call):
+    """(the result, the most memory in MiB that Python held for it)"""
+    tracemalloc.start()
+    try:
+        return call(), tracemalloc.get_traced_memory()[1] / 2 ** 20
+    finally:
+        tracemalloc.stop()
+
+
+def bplist(objects, count=None, offsets=None, top=0, offset_size=2, ref_size=1):
+    """A binary property list of the given objects, written by hand."""
+    body, at = b"bplist00", []
+    for o in objects:
+        at.append(len(body))
+        body += o
+    at = offsets or at
+    table = len(body)
+    return body + b"".join(o.to_bytes(offset_size, "big") for o in at) + struct.pack(
+        ">6xBBQQQ", offset_size, ref_size, count if count is not None else len(at), top, table)
+
+
+def filters(*datas, name=".A", data="data", filter="intent-filter"):  # noqa: A002
+    """The elements of an activity with one browsable intent filter that holds the data elements given."""
+    return [(2, "activity", {"android:name": name}), (3, filter, {}),
+            (4, "action", {"android:name": "android.intent.action.VIEW"}),
+            (4, "category", {"android:name": "android.intent.category.BROWSABLE"})] + [
+                (4, data, {f"android:{k}": v for k, v in d.items()}) for d in datas]
+
+
+HEAD = [(0, "manifest", {"package": "a.b"}), (1, "application", {})]
+
+
 def facts(records):
     out = {}
     for r in records:
@@ -171,6 +204,18 @@ def pool(strings=("manifest", "v"), offsets=None, flags=0x100, body=None):
     at = offsets if offsets is not None else at
     head = struct.pack("<5I", len(at), 0, flags, 28 + 4 * len(at), 0)
     return chunk(1, head + struct.pack(f"<{len(at)}I", *at) + raw, 28)
+
+
+def wide_pool(strings):
+    """A UTF-16 pool: a string of any length."""
+    body, offsets = b"", []
+    for text in strings:
+        offsets.append(len(body))
+        n = len(text)
+        body += (struct.pack("<H", n) if n < 0x8000 else struct.pack("<HH", 0x8000 | n >> 16, n & 0xFFFF)) \
+            + text.encode("utf-16-le") + b"\0\0"
+    head = struct.pack("<5I", len(offsets), 0, 0, 28 + 4 * len(offsets), 0)
+    return chunk(1, head + struct.pack(f"<{len(offsets)}I", *offsets) + body + b"\0" * (-len(body) % 4), 28)
 
 
 def document(*chunks):
@@ -299,6 +344,53 @@ class AxmlTest(unittest.TestCase):
         self.assertEqual(got[0][1], "manifest")
         got = axml.parse(document(pool(("manifest", "name", "urn:x")), element(attrs=[(2, 1, 1, 8, 0, 3, 1)]), END))
         self.assertEqual(got[0][2], {"{urn:x}name": "name"})
+
+    def test_a_long_shared_name_is_never_copied(self):
+        n = axml._NONE
+        for uri, count in ((100_000, 4_000), (700_000, 12_000)):  # one namespace, on every attribute
+            names = [f"a{i:05d}" for i in range(count)]
+            data = document(wide_pool(["manifest", "u" * uri] + names),
+                            element(attrs=[(1, i + 2, 0, 8, 0, 3, 0) for i in range(count)]), END)
+            (got, limitations), mib = peak(lambda: axml.read(data))
+            self.assertEqual((got, limitations), ([(0, "manifest", {})], [axml.LONG_NOTE.format(count)]))
+            self.assertLess(mib, 20)
+        for k in (0, 1):  # one name, on many elements: as an attribute of android, as the element
+            data = document(wide_pool(["manifest", axml.ANDROID, "n" * 200_000]), element(), *[
+                element(0 if k else 2, [(1, 2, 0, 8, 0, 3, 0)] if k else []), END] * 5_000, END)
+            (got, limitations), mib = peak(lambda: axml.read(data))
+            self.assertEqual((len(got), limitations), (5001 if k else 1, [axml.LONG_NOTE.format(5000)]))
+            self.assertLess(mib, 20)
+        rows = [(1, i + 2, 0, 8, 0, 3, 0) for i in range(3000)] * 10  # short enough each, long together
+        data = document(wide_pool(["manifest", "u" * axml.NAME_MAX] + [f"a{i}" for i in range(3000)]), element(), *[
+            element(attrs=rows), END] * 10, END)
+        with mock.patch.object(axml, "KEY_TEXT_MAX", 10 ** 6):
+            (got, limitations), mib = peak(lambda: axml.read(data))
+        self.assertLess(mib, 20)
+        self.assertLess(sum(len(k) - 2 for _, _, attrs in got for k in attrs), 10 ** 6)
+        self.assertEqual(len(limitations), 1)
+
+    def test_an_element_with_a_long_name_goes_with_all_it_holds(self):
+        long = "n" * (axml.NAME_MAX + 1)
+        strings = wide_pool(("manifest", "a", long, long[1:]))
+        got = axml.read(document(strings, element(), element(2), element(1), element(1), END, END, END, element(1), END,
+                                 END))
+        self.assertEqual(got, ([(0, "manifest", {}), (1, "a", {})], [axml.LONG_NOTE.format(1)]))
+        got = axml.read(document(strings, element(attrs=[(axml._NONE, 3, 1, 8, 0, 3, 1), (3, 1, 1, 8, 0, 3, 1)]), element(3),
+                                 END, END))
+        self.assertEqual((sorted(map(len, got[0][0][2])), got[0][1][1], got[1]), (
+            [axml.NAME_MAX, axml.NAME_MAX + 3], long[1:], []))
+        with self.assertRaises(ValueError):
+            axml.read(document(strings, element(2), element(), END, END))
+        proto = [(0, "manifest", {long: "x", "android:" + long: "x", "android:name": "y"}), (1, long, {}), (2, "a", {}),
+                 (1, "a", {})]
+        self.assertEqual(aabproto.read(A.make_proto_manifest(proto)), (
+            [(0, "manifest", {"android:name": "y"}), (1, "a", {})], [axml.LONG_NOTE.format(3)]))
+
+    def test_only_the_names_asked_for(self):
+        elements = [(0, "manifest", {"package": "a", "other": "b", "android:name": "c", "tools:name": "d"})]
+        for read, make in ((axml.read, A.make_axml), (aabproto.read, A.make_proto_manifest)):
+            got, limitations = read(make(elements), None, frozenset(("package", "name")))
+            self.assertEqual((got, limitations), ([(0, "manifest", {"package": "a", "android:name": "c"})], []))
 
     def test_caps(self):
         many = document(pool(), element(), *([element(), END] * 5), END)
@@ -648,6 +740,7 @@ class FactsTest(Project):
                                "Frameworks/Sentry.framework/Info.plist", "Frameworks/libswift.dylib",
                                "Frameworks/.framework/x", "Base.lproj/Main.storyboardc/Info.plist",
                                "Base.lproj/Main.storyboardc/abc-view.nib", "Card.nib", "Old.nib/runtime.nib",
+                               "Frameworks/Sentry.framework/SentryView.nib", "Frameworks/Sentry.framework/S.storyboardc/x",
                                "Other.framework/x", "embedded.mobileprovision/x"), b"x")
         files = {**{APP + k: v for k, v in files.items()}, APP + "Info.plist": plistlib.dumps(A.IPA_INFO),
                  APP + "main.jsbundle": b"", "Other/Snag.app/No.nib": b"", "Payload/Snag/No2.nib": b"", "Payload/x": b""}
@@ -735,6 +828,34 @@ class FactsTest(Project):
             self.assertEqual((r["data"], r["coverage"], r["limitations"]),
                              ({"classes": 1}, "partial", [mobile.SDK_PARTIAL]))
 
+    def test_an_sdk_list_is_partial_when_a_dex_or_an_apk_was_skipped(self):
+        manifest = A.ZipEntry(AXML, A.make_axml(A.SNAGDESK_MANIFEST), method=0)
+        one = A.ZipEntry(DEX, A.make_dex([], ["Lokhttp3/A;"]), method=0)
+        two = A.make_dex([], ["Lokhttp3/B;", "Lcom/stripe/C;"])
+        good = A.zip_bytes([manifest, one])
+        encrypted = A.zip_bytes([manifest, one, A.ZipEntry("classes2.dex", b"", method=0, flags=1, compressed=two,
+                                                           usize=len(two), crc=1)])
+        self.put("link/a.apk", good)
+        self.put("link/b.apk", good[:-30])
+        cases = {"encrypted": (encrypted, {}), "ratio": (A.zip_bytes([manifest, one, A.ZipEntry(
+            "classes2.dex", b"", compressed=two, usize=10 ** 6, crc=1)]), {"ratioBytes": 10 ** 5}),
+                 "limit": (A.zip_bytes([manifest, one, A.ZipEntry("z", b"", method=0)]), {"archiveEntries": 2}),
+                 "malformed": (A.xapk_bytes({"base.apk": good, "split.apk": good[:-30]}), {}),
+                 "xapk encrypted": (A.zip_bytes([A.ZipEntry("base.apk", good, method=0), A.ZipEntry(
+                     "split.apk", b"", method=0, flags=1, compressed=good, usize=len(good), crc=1)]), {})}
+        for name, (data, limits) in cases.items():
+            with self.subTest(name):
+                records, coverage = self.lane(data, **limits)
+                self.assertEqual(coverage["skipped"], {name.split()[-1]: 1})
+                r = by_key(records, "mobile.sdk")["okhttp3"]
+                self.assertEqual((r["data"], r["coverage"], r["limitations"]),
+                                 ({"classes": 1}, "partial", [mobile.SDK_PARTIAL]))
+        records, _, _ = run_lane(self.tmp / "in" / "link")
+        self.assertEqual(by_key(records, "mobile.sdk")["okhttp3"]["coverage"], "partial")
+        records, _ = self.lane(A.zip_bytes([manifest, one, A.ZipEntry("assets/x.apk", b"", method=0, flags=1,
+                                                                      compressed=b"x", usize=1, crc=1)]))
+        self.assertEqual(by_key(records, "mobile.sdk")["okhttp3"]["coverage"], "complete")  # never read, as item 7 says
+
     def test_endpoints_of_a_bundle(self):
         text = ('var a="https://planted@a.test/x?key=planted";var secretish="planted-neighbour";\n\n'  # scan-private: allow
                 'b=`/api/${user.id}/z`;c=`/api/${f("planted")}/y`;d="/v1/x";e="/v1/x";g=\'/v2/q;s=planted\';\n'
@@ -768,6 +889,35 @@ class FactsTest(Project):
         records, _ = self.lane(apk(files={BUNDLE: b'x="/api/a";\xff'}))
         self.assertEqual({(r["coverage"], tuple(r["limitations"])) for r in records if r["source"]["path"] == BUNDLE},
                          {("partial", (safety.UTF8_NOTE,))})
+
+    def test_what_was_left_out_makes_the_member_partial(self):
+        def coverages(records):
+            return {(r["coverage"], tuple(r["limitations"])) for r in records if r["source"]["path"] != None}  # noqa: E711
+        long, aws, lost = "a" * (mobile.VALUE_MAX + 1), SECRETS["aws-key"], {("partial", (mobile.LOST,))}
+        for strings in (["https://h.test/" + long], ["/api/" + aws], ["https://%s/x"]):
+            records, _ = self.lane(stored_zip({AXML: A.make_axml(A.SNAGDESK_MANIFEST), DEX: A.make_dex(
+                strings + ["/api/ok"], ["Lokhttp3/A;"])}))
+            self.assertEqual(coverages(r for r in records if r["kind"] == "mobile.endpoint"), lost)
+            self.assertEqual(by_key(records, "mobile.sdk")["okhttp3"]["coverage"], "complete")
+        for bad in ("Lokhttp3/" + long + ";", f"Lokhttp3/{aws}/A;"):
+            records, _ = self.lane(apk(strings=["/api/ok"], types=["Lokhttp3/A;", bad]))
+            self.assertEqual(by_key(records, "mobile.sdk")["okhttp3"]["coverage"], "partial")
+        ok = {"scheme": "ok"}
+        for bad in (filters({"scheme": aws}), filters({"scheme": "a b"}), filters({"scheme": "a", "host": long}),
+                    [(2, "activity", {"android:name": aws})]):
+            records, _ = self.lane(apk(HEAD + filters(ok) + bad))
+            self.assertEqual((coverages(records), len(records)), (lost, 3))
+        self.assertEqual(coverages(self.lane(apk(HEAD + filters(ok)))[0]), {("complete", ())})
+        for info in ({"CFBundleVersion": long}, {"UIBackgroundModes": ["ok", aws]}, {"NSAppTransportSecurity": {
+                "NSExceptionDomains": {"a b": {}}}}, {"CFBundleURLTypes": [{"CFBundleURLSchemes": [aws]}]}):
+            for fmt in (plistlib.FMT_XML, plistlib.FMT_BINARY):
+                records, _ = self.ios(files={"Info.plist": plistlib.dumps(dict(A.IPA_INFO, **info), fmt=fmt)})
+                got = [r for r in records if r["source"]["path"] == APP + "Info.plist" and r["kind"] != "secret.embedded"]
+                self.assertEqual((coverages(got), len(got) > 4), (lost, True))
+        profile = plistlib.dumps({"Entitlements": {"aps-environment": "x", "com.apple.developer.associated-domains": [
+            "applinks:a.test", "applinks:a b"]}})
+        records, _ = self.ios(files={"embedded.mobileprovision": profile})
+        self.assertEqual(coverages(r for r in records if "provision" in r["source"]["path"]), lost)
 
     def test_long_values_and_too_many_links(self):
         long = "a" * (mobile.VALUE_MAX + 1)
@@ -816,6 +966,78 @@ class FactsTest(Project):
                 self.assertEqual(len(coverage["notes"]), 0 if want else 1)
                 self.assertNotIn("planted", json.dumps([records, coverage]))
 
+    def test_a_scheme_is_a_scheme_or_there_is_no_link(self):
+        good = ("https", "a", "x-y.z+1", "S" + "a" * 63, "@string/scheme", "${scheme}", "{scheme}")
+        bad = ("https://admin:planted@h.test/x?token=planted", "planted@example.test", "", " ", "1a", "a b", "a/b", "a:",  # scan-private: allow
+               "S" + "a" * 64, "é", "https://", "x${a}")
+        for scheme in good + bad:
+            with self.subTest(scheme):
+                records, coverage = self.lane(apk(HEAD + filters({"scheme": scheme}) + filters({"scheme": "ok"}, name=".B")
+                                                  + filters({"scheme": scheme, "host": "h.test"}, {"scheme": "other"},
+                                                            name=".C")))
+                want = {f"{scheme}://", f"{scheme}://h.test", "other://h.test"} if scheme in good else set()
+                self.assertEqual(set(facts(records)["mobile.deeplink"]), {"ok://"} | want)
+                if scheme in bad:
+                    self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["url"].format(2)])
+                    self.assertEqual({r["coverage"] for r in records}, {"partial"})
+                    self.assertNotIn("planted", json.dumps([records, coverage]))
+                info = dict(A.IPA_INFO, CFBundleURLTypes=[{"CFBundleURLSchemes": [scheme, "other"]},
+                                                          {"CFBundleURLSchemes": ["ok"]}])
+                records, coverage = self.ios(info)
+                got = set(facts(records)["mobile.deeplink"]) - {"https://snagdesk.example.test"}
+                self.assertEqual(got, {"ok://"} | ({f"{scheme}://", "other://"} if scheme in good else set()))
+                self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["url"].format(1)] if scheme in bad else [])
+        for scheme in (5, True, 1.5, ["a"], {"a": 1}, b"a"):
+            records, coverage = self.ios(dict(A.IPA_INFO, CFBundleURLTypes=[{"CFBundleURLSchemes": [scheme]}]))
+            self.assertEqual(list(facts(records)["mobile.deeplink"]), ["https://snagdesk.example.test"])
+            self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["url"].format(1)])
+
+    def test_only_a_port_follows_a_host_and_a_path_has_no_user(self):
+        hosts = {"h.test:8443": True, "[::1]": True, "[::1]:80": True, "*.h.test:1": True, "${host}:${port}": True,
+                 "admin:planted": False, "h.test:0": False, "h.test:65536": False, "h.test:65535": True, "h.test:": False,
+                 "a:b:1": False, "h.test:123456": False, "[::1]x": False}
+        paths = {"/a/@name": True, "/a": True, "a/b": True, "//admin:planted@localhost/x": False, "//h/x": False,  # scan-private: allow
+                 "/x/admin:planted@localhost": False, "planted@localhost": False}
+        for part, cases in (("host", hosts), ("path", paths)):
+            for value, sound in cases.items():
+                with self.subTest(value):
+                    data = {"scheme": "https", "host": "h.test", part: value}
+                    records, coverage = self.lane(apk(HEAD + filters(data)))
+                    links = list(facts(records).get("mobile.deeplink", {}))
+                    want = f"https://{value}" if part == "host" else "https://h.test/" + value.removeprefix("/")
+                    self.assertEqual(links, [want] if sound else [])
+                    self.assertEqual(coverage["notes"], [] if sound else [mobile.LEFT_OUT["url"].format(1)])
+                    self.assertNotIn("planted", json.dumps([records, coverage]))
+
+    def test_a_link_part_that_is_not_text(self):
+        for value in (5, True):
+            records, coverage = self.lane(apk(HEAD + filters({"scheme": "https"}, {"host": value})))
+            self.assertNotIn("mobile.deeplink", facts(records))
+            self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["url"].format(1)])
+
+    def test_prefixed_elements_are_the_elements_the_engine_sees(self):
+        aws = SECRETS["aws-key"]
+        for data, inner in (("data", "intent-filter"), ("x:data", "x:intent-filter"), ("{u}data", "{u}intent-filter"),
+                            ("a:b:data", "a:b:intent-filter")):
+            with self.subTest(data):
+                records, coverage = self.lane(apk(HEAD + filters({"scheme": "https"}, {"host": aws + ".h.test"}, data=data,
+                                                                 filter=inner)))
+                self.assertEqual((sorted(facts(records)), coverage["notes"]), (
+                    ["mobile.package", "mobile.screen"], [mobile.LEFT_OUT["secret"].format(1)]))
+                records, coverage = self.lane(apk(HEAD + filters({"scheme": "https"}, {"host": "h.test"}, data=data,
+                                                                 filter=inner)))
+                self.assertEqual(list(facts(records)["mobile.deeplink"]), ["https://h.test"])
+                wide = [{"scheme": f"s{i}", "host": f"h{i}"} for i in range(120)]  # 14,400 links
+                records, coverage = self.lane(apk(HEAD + filters(*wide, data=data, filter=inner)))
+                self.assertNotIn("mobile.deeplink", facts(records))
+                self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["links"].format(1)])
+        plain = [(0, "manifest", {"package": "a.b"}), (1, "uses-permission", {"android:name": "p"})] + HEAD[1:] + filters(
+            {"scheme": "ok"})
+        want, _ = self.lane(apk(plain))
+        got, _ = self.lane(apk([(d, "x:" + n, a) for d, n, a in plain]))
+        self.assertEqual(facts(got), facts(want))
+        self.assertEqual(len(want), 4)
+
     def test_data_elements_out_of_place(self):
         data = {"android:scheme": "no"}
         manifest = [(0, "manifest", {"package": "a.b"}), (1, "application", {}), (2, "data", data),
@@ -854,6 +1076,7 @@ class OutcomeTest(Project):
             self.assertIn("mobile lane does not recognise", str(e.exception))
         study, records = self.study(self.put("cut.apk", good[:-30]))
         self.assertEqual((records, study["coverage"]["skipped"]), ([], {"malformed": 1}))
+        self.assertEqual(len(study["coverage"]["notes"]), 1)  # not also that the reading stopped
 
     def test_archives_in_a_folder(self):
         good = A.apk_bytes(A.SNAGDESK_MANIFEST, None, None)
@@ -939,15 +1162,6 @@ class OutcomeTest(Project):
         self.assertEqual(coverage["skipped"], {"too-large": 1})
 
     def test_binary_plists_whose_objects_overlap_or_repeat(self):
-        def bplist(objects, count=None, offsets=None, top=0, offset_size=2, ref_size=1):
-            body, at = b"bplist00", []
-            for o in objects:
-                at.append(len(body))
-                body += o
-            at = offsets or at
-            table = len(body)
-            return body + b"".join(o.to_bytes(offset_size, "big") for o in at) + struct.pack(
-                ">6xBBQQQ", offset_size, ref_size, count if count is not None else len(at), top, table)
         budget = safety.Budget({"timeLimit": 20})
         self.assertEqual(mobile._binary_plist(bplist([b"\xd1\1\2", b"\x51a", b"\x51b"]), budget), {"a": "b"})
         long = b"\x5f\x11\x01\x00" + b"x" * 256
@@ -1055,7 +1269,7 @@ class LeakTest(Project):
             with self.subTest(pattern):
                 info = {"CFBundleIdentifier": secret, "CFBundleVersion": secret, "UIBackgroundModes": [secret, "ok"],
                         f"NS{secret}UsageDescription": "x", "NSCameraUsageDescription": secret,
-                        "CFBundleURLTypes": [{"CFBundleURLSchemes": [secret, "ok"]}],
+                        "CFBundleURLTypes": [{"CFBundleURLSchemes": ["no", secret]}, {"CFBundleURLSchemes": ["ok"]}],
                         "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": secret, "NSExceptionDomains": {
                             secret: {}, "h.test?" + secret: {}, "ok.test": {}}}}
                 profile = b"xx" + plistlib.dumps({"Entitlements": {
@@ -1260,6 +1474,14 @@ class WrongTypeSweepTest(Project):
         self.assertEqual(read - seen, set())
         self.assertGreater(count, 300)
 
+    def test_a_bundle_id_is_text(self):
+        for value in (True, 5, 1.5, ["a"], {"a": 1}):
+            records, coverage = self.ios(dict(A.IPA_INFO, CFBundleIdentifier=value))
+            self.assertNotIn("mobile.package", facts(records))
+            self.assertEqual((coverage["notes"], coverage["missing"]), (
+                [mobile.LEFT_OUT["type"].format(1)], ["CFBundleIdentifier in the Info.plist"]))
+            self.assertEqual({r["coverage"] for r in records if r["source"]["path"] == APP + "Info.plist"}, {"partial"})
+
     def test_ios_values_are_text_or_null(self):
         for given, want in ((7, "7"), (1.5, "1.5"), (True, "true"), ("", None), ([1], None), (1 << 63, str(1 << 63))):
             records, _ = self.ios(dict(A.IPA_INFO, CFBundleVersion=given))
@@ -1386,6 +1608,50 @@ class LimitsTest(Project):
             with self.assertRaises(safety.Stop):
                 call()
 
+    def test_lists_of_one_shared_object(self):
+        def shared(n, scheme, types=1):
+            refs = b"\xaf\x12" + n.to_bytes(4, "big")
+            url_types, kinds = refs + b"\3" * n, b"\xd1\4\5"
+            return bplist([b"\xd1\1\2", b"\x5f\x10\x10CFBundleURLTypes", url_types, kinds,
+                           b"\x5f\x10\x12CFBundleURLSchemes", refs + b"\6" * n, scheme], offset_size=4)
+        for scheme, want in ((b"\x50", {}), (b"\x52ok", {"ok://"}), (b"\x09", {}), (b"\x5f\x11\x0f\xff" + b"a" * 4095, {})):
+            started = time.monotonic()
+            records, coverage, stopped = run_lane(self.put("p.ipa", stored_zip({APP + "Info.plist": shared(20_000, scheme)})),
+                                                  timeLimit=5)
+            self.assertLess(time.monotonic() - started, 3)
+            self.assertIsNone(stopped)
+            self.assertEqual(set(facts(records).get("mobile.deeplink", {})), set(want))
+            self.assertEqual(len(coverage["notes"]), 0 if want else 1)
+
+    def test_a_manifest_of_one_long_shared_name(self):
+        rows = [(1, i + 2, 0, 8, 0, 3, 0) for i in range(12_000)]
+        for uri, notes in ((700_000, 1), (axml.NAME_MAX, 0)):  # the second is short enough, and never read
+            data = document(wide_pool(["manifest", "u" * uri] + [f"a{i:05d}" for i in range(12_000)]),
+                            element(attrs=rows), END)
+            path = self.put("m.apk", stored_zip({AXML: data}))
+            (_, coverage, _), mib = peak(lambda: run_lane(path))
+            self.assertLess(mib, 40)
+            self.assertEqual(len(coverage["notes"]), notes)
+
+    def test_every_list_of_a_plist_looks_at_the_clock(self):
+        class Clock:
+            limits = safety.LIMITS
+
+            def check_time(self):
+                raise safety.Stop("time-limit")
+        lane = mobile._Lane(mock.Mock(), mock.Mock(budget=Clock()))
+        for value in ([1], {"a": 1}):
+            with self.assertRaises(safety.Stop):
+                list(lane.items(value, set()))
+        for n, notes in ((mobile.FILTER_LINKS_MAX, []), (mobile.FILTER_LINKS_MAX + 1, [mobile.LEFT_OUT["list"].format(1)])):
+            for info in ([{"CFBundleURLSchemes": [f"s{i}" for i in range(n)]}],
+                         [{"CFBundleURLSchemes": [f"s{i}"]} for i in range(n)]):
+                records, coverage = self.ios({"CFBundleIdentifier": "a.b", "CFBundleURLTypes": info},
+                                             evidencePerKind=30_000)
+                got = by_key(records, "mobile.deeplink")
+                self.assertEqual((len(got) - 1, coverage["notes"]), (mobile.FILTER_LINKS_MAX, notes))
+                self.assertEqual(got["s1://"]["coverage"], "partial" if notes else "complete")
+
     def test_long_plist_values(self):
         long = "a" * (mobile.VALUE_MAX + 1)
         records, coverage = self.ios(dict(A.IPA_INFO, CFBundleVersion=long, UIBackgroundModes=[long, long[1:]]))
@@ -1411,6 +1677,9 @@ class LimitsTest(Project):
 REGEX_CASES = {
     r"[\w-]+": ("finditer", "a", "a", "."),
     r"[@?](?:0x[0-9a-f]{8}|[A-Za-z][\w.:+*-]{0,200}/[\w.$-]{1,200})": ("fullmatch", "@", "a", "/"),
+    r"[A-Za-z][A-Za-z0-9+.-]{0,63}|\$?\{[\w.-]{1,64}\}": ("fullmatch", "a", "a", "/"),
+    r"(?:\[[0-9A-Fa-f:.]{2,64}\]|[^:\[\]]+)(?::(?:([0-9]{1,5})|\$?\{[\w.-]{1,64}\}))?": ("fullmatch", "a", "a", ":"),
+    r"[^/]@": ("search", "a", "a", "/"),
 }
 
 
@@ -1433,7 +1702,7 @@ class RegexTest(unittest.TestCase):
                     for _ in rx.finditer(text):
                         pass
                 else:
-                    rx.fullmatch(text)
+                    getattr(rx, use)(text)
                 self.assertLess(time.monotonic() - started, 10, pattern)
 
 

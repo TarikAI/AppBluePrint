@@ -6,7 +6,12 @@ bytes long, and the strings of a pool may not overlap (many offsets into one lon
 
 parse(b) -> [(depth, name, attrs)]: the elements in document order, the root at depth 0. An attribute of the android
 namespace is keyed "android:<name>", one without a namespace "<name>", any other "{<uri>}<name>". Values: a string, an
-int, a bool, or for a reference "@0x7f0a0001". read(b, budget) also returns the limitations of what was read.
+int, a bool, or for a reference "@0x7f0a0001". read(b, budget, names) also returns the limitations of what was read; with
+names, only attributes of these names that are android's or have no namespace are kept, and no other key is built.
+
+Many attributes may share one name or namespace of the pool, and a key is a copy of both: an attribute or element with a
+name longer than NAME_MAX is left out before its key is built, and the keys of one manifest are together no longer than
+KEY_TEXT_MAX. Both are counted in a limitation. An element that is left out goes with all it holds.
 
 Damage: a chunk, a pool or an element that does not fit its file is a ValueError (the manifest is not read at all, 6.2
 rule 2). An attribute whose name or value points nowhere is left out and counted in a limitation.
@@ -19,6 +24,9 @@ ANDROID = "http://schemas.android.com/apk/res/android"
 MAGIC = b"\x03\x00\x08\x00"
 ELEMENTS_MAX = 100_000      # elements read from one manifest
 ATTRIBUTES_MAX = 500_000    # attributes read from one manifest
+NAME_MAX = 2_048            # characters of the name or namespace of an attribute or element
+KEY_TEXT_MAX = 16_000_000   # characters of all attribute keys together
+LONG_NOTE = "{} attributes or elements were left out: their names are too long"
 
 _XML, _POOL, _RESOURCE_MAP = 0x0003, 0x0001, 0x0180
 _ELEMENT, _ELEMENT_END = 0x0102, 0x0103
@@ -106,8 +114,9 @@ def _value(strings, raw, kind, data):
     return f"0x{data:08x}"
 
 
-def _key(strings, ids, ns, name):
-    """The attribute's key; an empty name is looked up by its resource id (its index in the resource map)."""
+def _name(strings, ids, ns, name):
+    """(namespace, name) of an attribute; an empty name is looked up by its resource id (its index in the resource
+    map)."""
     text = strings.get(name)
     uri = strings.get(ns) if ns != _NONE else ""
     if not text:
@@ -115,17 +124,19 @@ def _key(strings, ids, ns, name):
         _need(name < count, "an attribute has no name")
         number = struct.unpack_from("<I", strings.b, start + 4 * name)[0]
         text, uri = ATTRIBUTE_IDS.get(number, f"@0x{number:08x}"), uri or ANDROID
-    return "android:" + text if uri == ANDROID else f"{{{uri}}}{text}" if uri else text
+    return uri, text
 
 
-def read(b, budget=None):
+def read(b, budget=None, names=None):
     """([(depth, name, attrs)], [limitations]) of an AXML manifest; ValueError when it is damaged. budget: its time
-    limit is looked at while reading."""
+    limit is looked at while reading. names: the attributes to keep (None: all)."""
     _need(len(b) >= 8, "too short")
     kind, header, size = struct.unpack_from("<HHI", b, 0)
     _need(kind == _XML and header <= size <= len(b), "not an XML chunk of this file's size")
     strings, ids = None, (0, 0)
     out, at, depth, attributes, lost, cut = [], header, 0, 0, 0, False
+    long, room = 0, KEY_TEXT_MAX
+    hidden = None               # the depth of the element being left out
     chunks = 0
     while at < size:
         chunks += 1
@@ -141,6 +152,8 @@ def read(b, budget=None):
         elif kind == _ELEMENT_END:
             depth -= 1
             _need(depth >= 0, "an element ends that did not start")
+            if hidden == depth:
+                hidden = None
         elif kind == _ELEMENT:
             _need(strings is not None and length >= 36, "an element without strings, or cut")
             _, name, start, width, count = struct.unpack_from("<IIHHH", b, at + 16)
@@ -149,22 +162,36 @@ def read(b, budget=None):
             if len(out) >= ELEMENTS_MAX or attributes + count > ATTRIBUTES_MAX:
                 cut = True
                 break
-            attributes += count
-            attrs = {}
-            for i in range(count):
-                if budget is not None and not i % 1024:
-                    budget.check_time()
-                ns, label, raw, _, _, value_kind, data = struct.unpack_from("<IIIHBBI", b,
-                                                                            at + 16 + start + i * width)
-                try:
-                    key = _key(strings, ids, ns, label)
-                    value = _value(strings, raw, value_kind, data)
-                except ValueError:
-                    lost += 1
-                    continue
-                attrs.setdefault(key, value)
-            out.append((depth, strings.get(name), attrs))
+            name = strings.get(name)
+            if hidden is None and len(name) > NAME_MAX:
+                hidden = depth
+                long += 1
             depth += 1
+            if hidden is None:
+                attributes += count
+                attrs = {}
+                for i in range(count):
+                    if budget is not None and not i % 1024:
+                        budget.check_time()
+                    ns, label, raw, _, _, value_kind, data = struct.unpack_from("<IIIHBBI", b,
+                                                                                at + 16 + start + i * width)
+                    try:
+                        uri, text = _name(strings, ids, ns, label)
+                        value = _value(strings, raw, value_kind, data)
+                    except ValueError:
+                        lost += 1
+                        continue
+                    if len(text) > NAME_MAX or len(uri) > NAME_MAX:
+                        long += 1
+                        continue
+                    if names is not None and (text not in names or uri not in ("", ANDROID)):
+                        continue
+                    room -= len(uri) + len(text)
+                    if room < 0:
+                        long += 1
+                        continue
+                    attrs.setdefault("android:" + text if uri == ANDROID else f"{{{uri}}}{text}" if uri else text, value)
+                out.append((depth - 1, name, attrs))
         at += length
     _need(out and (cut or depth == 0), "no element, or one that does not end")
     limitations = []
@@ -172,6 +199,8 @@ def read(b, budget=None):
         limitations.append(f"more than {ELEMENTS_MAX} elements or {ATTRIBUTES_MAX} attributes; the rest was not read")
     if lost:
         limitations.append(f"{lost} damaged attributes were left out")
+    if long:
+        limitations.append(LONG_NOTE.format(long))
     if strings.replaced:
         limitations.append("undecodable characters replaced")
     return out, limitations
