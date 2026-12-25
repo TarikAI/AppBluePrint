@@ -6,9 +6,8 @@ app's own files come before node_modules, so a limit costs the dependencies firs
 
 A script is not parsed. One linear pass (_Code) tells code from comments, strings, templates and regular expressions,
 and only a match in code is a fact; where a '/' can be read in two ways the facts behind it are partial. Of a page only
-the scripts a browser runs are read (_scripts). A name counts when
-its literal is the whole argument or value; one that code builds is left out and counted. What the scan can not see is
-named in one study note (SCAN).
+the scripts a browser runs are read (_scripts). A name counts when its literal is the whole argument or value; one that
+code builds is left out and counted. What the scan can not see is named in one study note (SCAN).
 
 Every excerpt holds matched expressions only (jsscan.excerpt_copy). A name that touches a credential-like string of the
 whole text, may hold a credential itself (_unfit), or is a path on a computer is dropped, counted and told in one study
@@ -50,6 +49,7 @@ DEEPER = "{} app.asar files lie deeper in the folder and were not read"
 NOT_IN_APP = "this file was not found in the app"
 STRAY_SCRIPT = "the page also names a script by a path that leads out of the app; it was left out"
 ODD_PAGE = "the page could not be followed to its end; more scripts are possible, and one here may not run"
+ODD_BASE = "the page sets a base address (<base href>) that could not be followed; the scripts behind it were left out"
 STRAY_MAIN = "main names a file by a path that leads out of the app; it was left out"
 DEPENDENCY = "this belongs to a dependency of the app (node_modules), not to the app itself"
 SIDE_NAMED = "the side is told by a webPreferences object that names this file as preload script"
@@ -120,7 +120,7 @@ _VALUE_END = re.compile(r"[\s>]")                  # ... and its value without q
 UPDATERS = {"electron-updater": "The app updates itself with electron-updater.",
             "autoUpdater": "The app sets the address autoUpdater asks for updates."}
 _TEXT_ONLY = ("script", "style", "textarea", "title", "noscript", "xmp", "iframe", "noembed", "noframes")
-_ASKED = ("src", "type", "language", "nomodule", "id")    # the attributes of a <script> that matter
+_ASKED = ("src", "type", "language", "nomodule", "id", "href")    # the attributes of a <script> or <base> that matter
 _BLANK = "".join(map(chr, range(33)))    # what a browser cuts off an address ...
 _BREAKS = dict.fromkeys(map(ord, "\t\n\r"))  # ... and leaves out inside it
 _VALUE_MAX = 2048        # characters of the value of preload, and of src
@@ -421,6 +421,7 @@ class _File:
         self.over = set()        # the kinds that have more facts than are kept
         self.html = path.lower().endswith(PAGES)
         self.odd = False         # a page whose tags could not be followed
+        self.base = None         # what the <base href> of a page says: see _base()
         self.code = None         # the _Code of its JavaScript
         self.work = 0            # characters of object literals that may still be read
         self.steps = 0           # characters of the values of preload that may still be looked at
@@ -584,7 +585,8 @@ class _File:
             limitations = (*limitations, DEPENDENCY)
         if self.odd:
             limitations = (*limitations, ODD_PAGE)
-        partial = self.replaced or not {CUT_OBJECT, UNSURE, MORE, STRAY_SCRIPT, ODD_PAGE}.isdisjoint(limitations)
+        partial = self.replaced or not {CUT_OBJECT, UNSURE, MORE, STRAY_SCRIPT, ODD_PAGE,
+                                        ODD_BASE}.isdisjoint(limitations)
         self.em.emit(kind, key, claim, path=self.stored, digest=self.digest, data=data,
                      limitations=tuple(limitations) + ((safety.UTF8_NOTE,) if self.replaced else ()),
                      coverage="partial" if partial else "complete", **place)
@@ -1036,8 +1038,8 @@ class _Code:
 
     parts: the (start, end) of each script in text; each is read by itself. A '/' divides or begins a regular
     expression. What stands before it tells which, but not for certain behind the ')' of an if, a while or a for, a '}',
-    '++', '--' or an operator word; then, when the line has a '/' that could end the expression, everything behind that
-    place is unsure. So is what follows a string without an end. modules: the numbers of the parts that are modules,
+    '++', '--' or an operator word, or in a later line than the word or string before it; then, when the line has a '/'
+    that could end the expression, everything behind that place is unsure. So is what follows a string without an end. modules: the numbers of the parts that are modules,
     where '<!--' and '-->' begin no comment."""
 
     def __init__(self, text, parts, tick, modules=()):
@@ -1206,16 +1208,22 @@ class _Code:
         if k < self.starts[self.k]:
             return True, True
         c = text[k]
-        if self.mask[k]:  # a string, a template or a regular expression: a value
-            return False, True
+        if self.mask[k]:  # a string, a template or a regular expression: a value, or the end of an import
+            return False, not (c in "\"'" and self.breaks(k, i))
         if c == ")":
             return closed == "if", closed == "("
         if c == "}" or (c == "<" and k == i - 1) or (c in "+-" and k and text[k - 1] == c):
             return False, False
-        if c in _BEFORE_PATTERN:
+        if c in _BEFORE_PATTERN or c == "/" or text.endswith("...", self.starts[self.k], k + 1):  # "/": it divides
             return True, True
         word = self.word(i)
-        return word in _STATEMENTS or word in _OPERATORS, word not in _OPERATORS
+        if word in _STATEMENTS:
+            return True, True
+        return word in _OPERATORS, word not in _OPERATORS and not (c not in ").]" and self.breaks(k, i))
+
+    def breaks(self, k, i):
+        """True when a line ends between k and i: without a semicolon a statement may end there, too (let q)."""
+        return _EOL.search(self.text, k + 1, i) is not None
 
     def word(self, i):
         """The word before i, when it is short and not the name of a member (x.return)."""
@@ -1584,7 +1592,7 @@ def _page(f, preloads):
     else:
         owner = "A dependency of the app" if _dependency(f.path) else "The app"
         f.emit("desktop.process", f"renderer:{f.stored}", f"{owner} has the page {f.stored}.", {},
-               (STRAY_SCRIPT,) * stray + (MORE,) * (named > FACTS_MAX))
+               (STRAY_SCRIPT,) * stray + (ODD_BASE,) * (f.base == ("built", "")) + (MORE,) * (named > FACTS_MAX))
     em = _Odd(f.em) if f.odd else f.em
     jsscan.framework_markers(f.text, f.stored, f.digest, em, source="html", replaced=f.replaced)
     if inline:
@@ -1603,7 +1611,8 @@ def _spaces(text):
 def _scripts(f):
     """(offset, attributes, start, end) of each script element of a page that a browser reads as such, start to end
     being what they hold. Not one inside a comment, an attribute, a <template> or an element that holds only text. Sets
-    f.odd when the page can not be followed: something is not closed, or is nested in a way this does not read."""
+    f.odd when the page can not be followed: something is not closed, or is nested in a way this does not read; and
+    f.base at the first <base href>, which counts for the scripts behind it."""
     text, i, steps = f.text, 0, 0
     drawing, templates = 0, 0  # how many <svg> or <math>, and <template>, are open
     while True:
@@ -1621,7 +1630,7 @@ def _scripts(f):
             i = text.find(">", i) + 1
         else:
             close, attributes = text.find(">", i), {}
-            if name == "script" or text.find('"', i, close) >= 0 or text.find("'", i, close) >= 0:
+            if name in ("script", "base") or text.find('"', i, close) >= 0 or text.find("'", i, close) >= 0:
                 attributes, close = _attributes(text, i, f.em.budget.check_time)
             i = close + 1
         if not i:  # it has no end
@@ -1638,6 +1647,8 @@ def _scripts(f):
             templates = max(0, templates - 1)
         elif name == "plaintext":
             return
+        elif name == "base" and f.base is None and "href" in attributes and not templates:
+            f.base = ("built", "") if drawing else _base(f, attributes["href"])
         elif name in _TEXT_ONLY and not (drawing and (whole or name in ("title", "style"))):
             start, end = i, i
             while True:
@@ -1711,6 +1722,25 @@ def _script_kind(attributes):
     return "script" if (not kind or kind in _SCRIPT_TYPES) and "nomodule" not in attributes else None
 
 
+def _base(f, source):
+    """(why, folder) of a <base href>: folder is what stands before each relative address of the page ("" for none); why
+    is "" or, when no script behind it can be told to be a file of the app, the reason in LEFT ("built": the address
+    is not understood). source: as for _loads()."""
+    value, s, e, _ = source
+    if f.secret(s, e) or len(value) > _VALUE_MAX:
+        return "built", ""
+    path = html.unescape(value).strip(_BLANK).translate(_BREAKS).split("#", 1)[0].split("?", 1)[0]
+    scheme, colon, _ = path.partition("/")[0].lower().partition(":")
+    if path.startswith("//") or (colon and scheme in ("http", "https")):
+        return "url", ""
+    if f.strays(path, path.startswith("/")):
+        return "local", ""
+    if colon or _unfit(path) or any(c in "{}<>%" for c in _decoded(path)):  # an unknown scheme, or a place holder
+        return "built", ""
+    last = path.rpartition("/")[2]
+    return "", path + "/" if _decoded(last) in (".", "..") else path[:len(path) - len(last)]
+
+
 def _loads(f, source, offset):
     """The script a <script src> names, when it is a file of the app. True when its path leads out of the app. source:
     the attribute, as _attributes() gives it."""
@@ -1735,6 +1765,15 @@ def _loads(f, source, offset):
     if _unfit(path):
         f.leave(_unfit(path))
         return False
+    why, folder = f.base or ("", "")
+    if why:
+        f.leave(why)
+        return why == "local"
+    if folder and not rooted:
+        name, rooted = _decoded(folder + path), folder.startswith("/")
+        if f.strays(folder + path, rooted):
+            f.leave("local")
+            return True
     here = f.stored_folder()
     place = f.resolve(("", here) if rooted else (here,), name, exact=True)
     if place is None or (rooted and not place[1]):  # from the root of the app, or of the computer

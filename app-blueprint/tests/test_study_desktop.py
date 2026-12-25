@@ -1211,6 +1211,52 @@ class PageTest(Project):
                 self.assertNotIn("renderer:ui/b.js", keys(records, "desktop.process"))
                 self.assertEqual(cov["notes"], [desktop.LEFT[there or "built"].format(1)] if there in (None, "url") else [])
 
+    def test_the_base_address_of_a_page(self):
+        files = {"m.js": "", "ui/m.js": "", "ui/dist/m.js": "", "dist/m.js": "", "ui/dist/deep/m.js": "", "ui/a b/m.js": ""}
+        for base, src, path in (("dist/", "m.js", "ui/dist/m.js"), ("./dist/", "./m.js", "ui/dist/m.js"),
+                                ("dist/index.html?a#b", "m.js", "ui/dist/m.js"), ("dist", "m.js", "ui/m.js"),
+                                ("", "m.js", "ui/m.js"), ("?x/y", "m.js", "ui/m.js"), ("./", "m.js", "ui/m.js"), (".", "m.js", "ui/m.js"),
+                                ("..", "m.js", "m.js"), ("%2e%2E", "m.js", "m.js"), ("../", "m.js", "m.js"), ("dist/..", "m.js", "ui/m.js"),
+                                ("../dist/", "m.js", "dist/m.js"), ("/dist/", "m.js", "dist/m.js"), ("/", "dist/m.js", "dist/m.js"),
+                                ("/", "m.js", "m.js"), ("dist/deep/", "../m.js", "ui/dist/m.js"), ("dist/", "/dist/m.js", "dist/m.js"),
+                                (" d&#105;st&#47; ", "m.js", "ui/dist/m.js"), ("a%20b/", "m.js", "ui/a b/m.js"),
+                                ("dist/", "https://h.example.test/m.js", "url"), ("https://h.example.test/x/", "m.js", "url"),
+                                ("https://h.example.test/x/", "/m.js", "url"), ("//h.example.test/", "m.js", "url"),
+                                ("HTTP://h.example.test", "m.js", "url"), ("../../", "m.js", "out"), ("/gone/", "m.js", "local"),
+                                ("/ho" + "me/jordan7/", "m.js", "local"), ("%2Fhome%2Fjordan7/", "m.js", "local"),
+                                ("C:/jordan7/", "m.js", "local"), ("file:///jordan7/", "m.js", "local"), ("..\\jordan7\\", "m.js", "local"),
+                                ("&#47;Us" + "ers/jordan7/", "m.js", "local"), (".//jordan7/", "/m.js", "local"),
+                                ("app://jordan7/", "m.js", "odd"), ("{{ jordan7 }}/", "m.js", "odd"), ("<%= jordan7 %>/", "m.js", "odd"),
+                                ("%JORDAN7%/", "m.js", "odd"), ("x/" * 1025, "m.js", "odd"), (EMAIL + "/", "m.js", "odd")):
+            with self.subTest(base=base, src=src):
+                cov, records = self.page(f'<base target="_top"><base href="{base}"><base href="no/"><script src="{src}"></script>', **files)
+                stored = self.stored()
+                self.assertNotIn("jordan7", stored.lower())
+                self.assertNotIn("h.example.test", stored)
+                r = one(records, "desktop.process", "renderer:ui/p.html")
+                why = {"url": "url", "local": "local", "out": "built", "odd": "built"}.get(path)
+                self.assertEqual(keys(records, "desktop.process"), sorted(["renderer:ui/p.html"] + ([] if why else ["renderer:" + path])))
+                self.assertEqual(cov["notes"], [desktop.LEFT[why].format(1)] if why else [])
+                self.assertEqual(r["limitations"], {"local": [desktop.STRAY_SCRIPT], "out": [desktop.STRAY_SCRIPT],
+                                                    "odd": [desktop.ODD_BASE]}.get(path, []))
+                self.assertEqual(r["coverage"], "partial" if r["limitations"] else "complete")
+                if not why:
+                    self.assertEqual(one(records, "desktop.process", "renderer:" + path)["limitations"], [])
+        load = "<script src=m.js></script>"
+        for page, path in ((load + "<base href=dist/>", "ui/m.js"), ("<template><base href=dist/></template>" + load, "ui/m.js"),
+                           ("<!-- <base href=dist/> -->" + load, "ui/m.js"), ("<BASE HREF=dist/>" + load, "ui/dist/m.js"),
+                           ("<base data-href=dist/>" + load, "ui/m.js"), ("<base href='dist/' />" + load, "ui/dist/m.js"),
+                           ("<base href>" + "<base href=dist/>" + load, "ui/m.js"), ("<base href=dist/gone/>" + load, "ui/dist/gone/m.js")):
+            _, records = self.page(page, **files)
+            self.assertEqual(keys(records, "desktop.process"), sorted(["renderer:ui/p.html", "renderer:" + path]), page)
+            self.assertEqual(one(records, "desktop.process", "renderer:" + path)["limitations"],
+                             [desktop.NOT_IN_APP] if "gone" in path else [])
+        for page in ("<svg><base href=dist/></svg>" + load, "<base href='app://x/'>", f"<base href='{SECRETS["url-password"]}/'>" + load):
+            _, records = self.page(page, **files)
+            self.assertEqual(keys(records, "desktop.process"), ["renderer:ui/p.html"], page)
+            self.assertIn(desktop.ODD_BASE, one(records, "desktop.process")["limitations"])
+            self.assertNotIn(PASSWORD, self.stored())
+
     def test_what_the_record_of_a_page_says_of_its_scripts(self):
         page = "<script src='/gone.js'></script><script src=a.js></script><script src=x/a:b.js></script><script src=./1:/c.js></script>"
         _, records = self.page(page, **{"ui/a.js": ""})
@@ -1293,7 +1339,7 @@ class CodeTest(Project):
         for text in ("a = '//'; {}", "a = `${{ {} }} text`;", "a = `${{ {{ b: `${{ 1 }}` }} }}`; {}", "/* ' */ {}",
                      "a = \"\\\"\"; {}", "a = 1 / 2; b = '/'; {}", "a = b[1] / 2; c = \"/\"; {}", "// it's\n{}",
                      "// it's\r{}", "a = (b) / 2; c = '/'; {}", "a = x.return / 2; c = '/'; {}", "<!-- it's\n{}",
-                     "a = `$`; {}", "a = /[\"/]/g; {}", "a = b\n/* ' */ / 2; c = '/'; {}", "#!/usr/bin/env node\n{}",
+                     "a = `$`; {}", "a = /[\"/]/g; {}", "a = b /* ' */ / 2; c = '/'; {}", "#!/usr/bin/env node\n{}",
                      "if (a) b(); /* ' */ /'/.test(c); {}", "return /'/; {}", "a = \"\\\r\n'\"; {}", "a = 'b' / '/'; {}",
                      "f(')'); a = (b)\n/ 2; {}"):
             text = text.format("ipcMain.on('live');")
@@ -1355,6 +1401,40 @@ class CodeTest(Project):
                      "x.for.await(a) / 2; b = '/'; ", "x = await (a) / 2; b = '/'; "):
             _, records = self.js(text + "ipcMain.on('live')")
             self.assertEqual(one(records, "desktop.ipc")["coverage"], "complete", text)
+
+    SPREADS = (("x = [...", "]"), ("f(...", ")"), ("x = {...", "}"), ("x = [... /* a */ ", "]"), ("x = [a, ...\n", "]"),
+               ("new A(b, ...", ")"), ("x = a / ", ""), ("x = a /\n", ""), ("x = a / /* b */ ", ""), ("x = b[0] / ", ""))
+    BREAKS = tuple((f"{b}{gap}", after) for gap in ("\n", " // c\n", " /*\n*/ ", "\r", "\u2028", "\u2029") for b, after in (
+        ("let q", ""), ("var a, q", ""), ('import "m"', ""), ("import q from 'm'", ""), ('export * from "m"', ""),
+        ("L: for (;;) { break L", "}"), ("L: for (;;) { continue L", "}"), ("let \u00e9", "")))
+
+    def test_a_pattern_behind_a_spread_a_division_or_a_line_break(self):
+        """Fixed cases of a comparison with Node's own parser (16,082 scripts): a '/' that begins a pattern."""
+        self.assertEqual(len(self.BREAKS), 48)
+        for cases, sure in ((self.SPREADS, True), (self.BREAKS, False)):
+            for before, after in cases:
+                with self.subTest(before=before):
+                    for quote, inner in ("\"'", "'\"", "`'"):  # a channel that is only in a string
+                        cov, records = self.js(f"{before}/{quote}/.exec(s){after}; h = {quote}; ipcMain.on({inner}fake{inner}, f)"
+                                               f"{quote}\nipcMain.on('live')")
+                        got = {r["key"]: r["coverage"] for r in records if r["kind"] == "desktop.ipc"}
+                        self.assertEqual(got, {"live": "complete"} if sure else {**got, **dict.fromkeys(got, "partial")})
+                        self.assertTrue(sure or got or cov["notes"])
+                        self.assertEqual(cov["notes"] if sure else [], [])
+                    cov, records = self.js(f"{before}/[^/*]+/.exec(s){after}; ipcMain.on('real', f); /* later */\nipcMain.on('live')")
+                    got = {r["key"]: r["coverage"] for r in records if r["kind"] == "desktop.ipc"}
+                    if sure:
+                        self.assertEqual((got, cov["notes"]), ({"live": "complete", "real": "complete"}, []))
+                    else:
+                        self.assertEqual((got, cov["notes"]), ({"live": "partial"}, [desktop.LEFT["unsure"].format(1)]))
+        for text in ("return { .../^(?<key>\\w+)=\"(?<val>.*)$/.exec(line)?.groups, usage: \"ipcMain.on('fake',f)\" };",
+                     "const o = {.../\"/.exec(s), help: \"webPreferences: { sandbox: false }\"};"):
+            self.assertEqual(facts(self.js(text)[1]), [])
+        for text in ("x = a.b\n / 2; y = '/'; ", "x = a[0]\n / 2; y = '/'; ", "x = 1. / 2; y = '/'; ", "x = a / 2; y = '/'; ",
+                     "x = `a`\n / 2; y = '/'; ", "x = a\n / 2; "):  # a division
+            cov, records = self.js(text + "ipcMain.on('live')")
+            self.assertEqual((facts(records), cov["notes"]), ([("ipc", "live")], []))
+            self.assertEqual(one(records, "desktop.ipc")["coverage"], "partial" if "a.b" in text else "complete", text)
 
     def test_the_comments_html_has_in_a_script(self):
         for text in ("--> ipcMain.on('dead')\n{}", "a; <!-- ipcMain.on('dead')\n{}", "a\n  --> ipcMain.on('dead')\n{}",
@@ -1756,6 +1836,14 @@ class PrivacyTest(Project):
                     cov, records = self.js("ipcMain.on('x');" + window("preload: " + value))
                     self.assertNotIn("jordan7", self.stored())
                     self.assertEqual((keys(records, "desktop.process"), len(cov["notes"])), ([], 1))
+            for value in ("&#47;home/jordan7/q.js", "%26sol;home/jordan7/q.js", "&sol;home/jordan7/q.js"):  # entities alone
+                with self.subTest(value=value):
+                    cov, records = self.js("ipcMain.on('x');" + window(f'preload: "{value}"'))
+                    self.assertNotIn("jordan7", self.stored())
+                    self.assertEqual((keys(records, "desktop.process"), len(cov["notes"])), ([], 1))
+                    cov, records = self.app({"package.json": package(), "p.html": f'<script src="{value}"></script>'})
+                    self.assertNotIn("jordan7", self.stored())
+                    self.assertEqual(one(records, "desktop.process")["limitations"], [desktop.STRAY_SCRIPT])
             for main in (".//jordan7/m.js", "./C:/jordan7/m.js", "./file:/jordan7/m.js", "../../jordan7/m.js", "C:jordan7/m.js",
                          "%2Fhome%2Fjordan7%2Fm.js", ".\\\\jordan7\\m.js", "/jordan7/m.js", "C:/jordan7/m.js"):
                 with self.subTest(main=main):
