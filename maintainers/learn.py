@@ -19,7 +19,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -459,9 +458,141 @@ def issue_observation(issue):
             "projectId": ISSUE_PROJECT, "at": _s(issue.get("createdAt")), "evidence": evidence}
 
 
+# >>> trusted programs. This block is the same, letter for letter, in app-blueprint/scripts/bp/core.py,
+# maintainers/check_owned.py and maintainers/learn.py: the maintainers' scripts cannot import the tool they judge.
+# maintainers/tests/test_check_owned.py compares the three.
+
+def _windows_program(name):
+    """<name>.exe in the Windows system folder, as the system itself names that folder (not PATH, not %SystemRoot%)."""
+    import ctypes
+    buf = ctypes.create_unicode_buffer(32768)
+    n = ctypes.windll.kernel32.GetSystemDirectoryW(buf, len(buf))
+    path = os.path.join(buf.value, name + ".exe") if 0 < n < len(buf) else ""
+    return path if os.path.isabs(path) and os.path.isfile(path) else None
+
+
+def _identity(path):
+    """What a file or folder is, whatever it is called (letter case, 8.3 and network names, links). OSError when the
+    system does not say: the callers then trust nothing."""
+    st = os.stat(path)
+    if not st.st_ino:
+        raise OSError("no file identity: " + path)
+    return st.st_dev, st.st_ino
+
+
+def _upwards(path):
+    """path, its parent, and so on to the top of the disk."""
+    while True:
+        yield path
+        parent = os.path.dirname(path)
+        if parent == path:
+            return
+        path = parent
+
+
+def _is_disk(path):
+    """The top of a disk (/, C:\\). A network share is not one: it can be the project folder itself."""
+    return os.path.dirname(path) == path and not path.startswith(("\\\\", "//"))
+
+
+def _steps(path):
+    """The full paths the system goes through to open `path`: as written, then again after each link or junction on
+    the way. A link's own place counts, not only where it leads: whoever owns that place chooses the target."""
+    path = os.path.abspath(path) if os.name == "nt" else path  # Windows drops "x/.." before it looks at x
+    steps = [path]
+    for _ in range(64):
+        drive, rest = os.path.splitdrive(path)
+        parts = [p for p in rest.replace(os.altsep or os.sep, os.sep).split(os.sep) if p not in ("", ".")]
+        here = drive + os.sep
+        for i, part in enumerate(parts):
+            step = os.path.dirname(here) if part == ".." else os.path.join(here, part)
+            try:
+                target = os.readlink(step)
+            except (OSError, ValueError):  # not a link
+                here = step
+                continue
+            path = os.path.join(here, target, *parts[i + 1:])
+            steps.append(path)
+            break
+        else:
+            return steps
+    raise OSError("too many links: " + steps[0])
+
+
+def _working_tree(folder):
+    """The highest folder at or above `folder` that holds .git (a folder or a file), found without git; in a list,
+    empty when there is none. The search ends below the home folder and the top of the disk: a repository there (the
+    person's own dotfiles) would make every program installed under it untrusted."""
+    try:
+        home = _identity(os.path.expanduser("~"))
+    except OSError:
+        home = None
+    found = []
+    for start in (os.path.abspath(folder), os.path.realpath(folder)):
+        highest = None
+        for place in _upwards(start):
+            if _is_disk(place) or _identity(place) == home:
+                break
+            try:
+                os.lstat(os.path.join(place, ".git"))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:  # there is something, and it cannot be read
+                pass
+            highest = place
+        found += [highest] if highest else []
+    return found
+
+
+def program(name, *untrusted):
+    """The full path of a program that may be started, or None. Never start one by its bare name: Windows looks in the
+    caller's current folder before PATH, and so does shutil.which, so a project could bring its own git.exe.
+
+    taskkill is the one in the Windows system folder. Anything else is looked up on PATH, <name>.exe only on Windows
+    (what a bare name starts there). Refused are entries that are not a full path ("", ".", "bin", "C:bin"), and a
+    program that is in, or is reached through, the current folder, a folder in `untrusted` (the project root), the
+    working tree around either, or anything below those. Folders are compared by identity, not by name; what cannot be
+    compared is refused. An untrusted folder that is a whole disk refuses only itself: every program is below it."""
+    windows = os.name == "nt"
+    if os.path.basename(name) != name or ":" in name:
+        return None
+    if windows and name == "taskkill":
+        return _windows_program(name)
+    same, below = set(), set()
+    try:
+        folders = list(untrusted)
+        try:
+            cwd = os.getcwd()
+            same.add(_identity(cwd))
+            folders += _working_tree(cwd)
+        except FileNotFoundError:  # the current folder was deleted
+            pass
+        for folder in untrusted:
+            folders += _working_tree(folder)
+        for folder in folders:
+            (same if _is_disk(os.path.realpath(folder)) else below).add(_identity(folder))
+    except OSError:
+        return None
+    for entry in os.environ.get("PATH", "" if windows else os.defpath).split(os.pathsep):
+        if not os.path.isabs(entry) or (windows and not os.path.splitdrive(entry)[0]):
+            continue
+        path = os.path.join(entry, name + ".exe" if windows else name)
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            continue
+        try:
+            if not any(_identity(os.path.dirname(step)) in same or any(_identity(p) in below for p in _upwards(step))
+                       for step in [*_steps(path), os.path.realpath(path)]):
+                return path
+        except OSError:
+            continue
+    return None
+
+# <<< trusted programs
+
+
 def fetch_issues(repo):
     """Open issues through the GitHub CLI, or None (with a warning) when gh is missing or fails."""
-    gh = shutil.which("gh")
+    gh = program("gh")
     if not gh:
         warn("gh (GitHub CLI) is not installed or not on PATH; skipping GitHub issues")
         return None
@@ -872,14 +1003,18 @@ def scan_text(text, terms_re=None):
     return out
 
 
+NO_GIT = "git is not installed, or not on PATH outside the repository and the current folder"
+
+
 def _git_paths(args, cwd):
     """Repo-relative paths from git, resolved against the repo top level."""
-    git = shutil.which("git")
+    git = program("git", str(cwd))
     if not git:
-        raise LearnError("git is not installed or not on PATH")
+        raise LearnError(NO_GIT)
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL=secrets.token_hex(16))  # as git_env in bp/core.py
 
     def run(cmd):
-        p = subprocess.run([git] + cmd, cwd=str(cwd), capture_output=True)
+        p = subprocess.run([git, "-c", "core.fsmonitor="] + cmd, cwd=str(cwd), capture_output=True, env=env)
         if p.returncode != 0:
             raise LearnError(f"git {' '.join(cmd)} failed: "
                              + (p.stderr.decode("utf-8", "replace").strip().splitlines() or ["?"])[0])
@@ -1051,11 +1186,12 @@ def cmd_export(args):
 # ----------------------------------------------------------------------------- store (git)
 
 def _git(args, cwd):
-    git = shutil.which("git")
+    """git in the person's own store. sync pulls and pushes, so the transports stay as the person set them."""
+    git = program("git", str(cwd))
     if not git:
-        raise LearnError("git is not installed or not on PATH")
+        raise LearnError(NO_GIT)
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-    return subprocess.run([git] + args, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8",
+    return subprocess.run([git, "-c", "core.fsmonitor="] + args, cwd=str(cwd), capture_output=True, text=True, encoding="utf-8",
                           errors="replace", env=env)
 
 
