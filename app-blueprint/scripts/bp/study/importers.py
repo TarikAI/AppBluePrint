@@ -68,6 +68,11 @@ _ESCAPED_AS = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", "s": " ", 
 _ID = re.compile(r"[0-9]+|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{16,}")
 _ROUTE_START = re.compile(r"https?://|/api/|/v[0-9]/")  # as jsscan.endpoint_literals starts
 _APPEND = re.compile(r"\s{0,16}\+")
+# a word, and what parts it from what follows
+_FREE = re.compile(r"(?<![A-Za-z0-9_.<-])([A-Za-z0-9_.-]{1,200})([\"'\])]{0,3}[^\S\n]{0,4}[:=]\s{0,4}"
+                   r"|[^\S\n]{1,4}is(?![A-Za-z])[^\S\n]{0,4}|[^\S\n]{0,4}\n\s{0,4}|[^\S\n]{1,4})?")
+_PAIR = re.compile(r"[^\s:]{1,64}:")  # user:password after -u
+_SPLIT = re.compile(r"[\s\"'`<>(),;/=?&\[\]]+")
 _NAME = re.compile(r"[\w.$:<>-]{1,120}")  # a string of a rea result that is kept as it is
 # a key of a rea result whose number or boolean is a count or a time, not the credential it is named after
 _COUNT_WORDS = frozenset(("count", "total", "num", "number", "size", "length", "len", "timeout", "ttl", "expiry",
@@ -340,6 +345,43 @@ def _route(text):
     return hide_paths(_template(_no_files(found[0][2])))
 
 
+def hide_free(text):
+    """A foreign sentence with what follows a credential hidden, to the end of its line: a flag of a command (-p...,
+    --password, -u a:b), Bearer or Basic, or a credential word with ':', '=', ' is ' or a line break."""
+    parts, pos, known = [], 0, {}
+    for m in _FREE.finditer(text):
+        name, mark = m.group(1), m.group(2) or ""
+        end = m.end()
+        if end <= pos:
+            continue
+        if name not in known:
+            known[name] = credential_name(name)
+        if name.startswith("-p") and len(name) > 2:
+            end = m.start() + 2
+        elif mark and not mark.strip() and "\n" not in mark:  # a space alone: only after a flag or a scheme
+            if not (name.startswith("-") and (known[name] or name == "-p") or name in ("Bearer", "bearer", "Basic")
+                    or name == "-u" and _PAIR.match(text, end)):
+                continue
+        elif not (mark and known[name]):
+            continue
+        stop = text.find("\n", end)
+        stop = len(text) if stop < 0 else stop
+        if stop > end >= pos:
+            parts += [text[pos:end], "<redacted>"]
+            pos = stop
+    return "".join(parts) + text[pos:]
+
+
+def free_text(value):
+    """A limitation or a question as stored: cleaned, and only its length when it still holds a token or an address."""
+    if len(value) > STRING_MAX:
+        return "<long text not stored>"
+    out = clean(hide_free(safety.scrub(safety.clean_text(value))[0]))
+    if jsscan.hide_emails(out) != out or any(map(secret_segment, _SPLIT.split(out))):
+        return f"<text:{len(value)} chars>"
+    return out
+
+
 def clean(value):
     """A foreign string as stored. Secrets are found on the whole string before anything is changed or cut."""
     if len(value) > STRING_MAX:
@@ -360,6 +402,13 @@ def _label(value, most=300):
     if not isinstance(value, str):
         return None
     return safety.one_line(clean(value))[:most] or None
+
+
+def _sentence(value, most):
+    """A foreign sentence: free_text, one line, cut; None when it is not text or blank."""
+    if not isinstance(value, str):
+        return None
+    return safety.one_line(free_text(value))[:most] or None
 
 
 def _words(key):
@@ -405,7 +454,7 @@ class _Result:
                 self.key_open = False
             return safety.PLACEHOLDER
         self.opens_key(value)
-        out = clean(value)
+        out = free_text(value)
         return "<path>" if self.holds(out) else out
 
     def name(self, value):
@@ -843,7 +892,7 @@ class _Rea(_Lane):
         for i, unknown in enumerate(unknowns):
             em.budget.check_time()
             item = unknown if isinstance(unknown, dict) else {}
-            key, question = _label(item.get("unknown_id"), 200), _label(item.get("question"), 1000)
+            key, question = _label(item.get("unknown_id"), 200), _sentence(item.get("question"), 1000)
             if not key or not question:
                 counts["unknowns"] += 1
                 em.skip(f"unknowns[{i}]", "malformed")

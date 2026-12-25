@@ -2404,6 +2404,9 @@ REGEX_CASES = {  # pattern -> (prefix, filler, terminator)
                                    ("h.aa:", "1", "!"), (" ", "a.a ", "!")],
     importers._RUN.pattern: [("a", "a", "!")],
     importers._ID.pattern: [("1", "1", "!"), ("a", "a", "!"), ("aaaaaaaa-", "a", "!")],
+    importers._FREE.pattern: [("a", "a", "!"), ("a", " ", "!"), ("a ", "a ", "!"), ("a:", " ", "!"), ("a", "\n", "!")],
+    importers._PAIR.pattern: [("a", "a", "!")],
+    importers._SPLIT.pattern: [(" ", " ", "a")],
     importers._NAME.pattern: [("a", "a", "!")],
     importers._EMBEDDED.pattern: [("http://", "a", " "), ("h", "http:", "/"), ("h", "ttp", "!")],
     capture._PATHLIKE.pattern: [("/home", "/", "x")],
@@ -2755,6 +2758,34 @@ class CredentialBesideTest(Project):
         self.assertEqual(records[0]["data"]["result"], {
             "headers": [["Accept", "<redacted>"], {"name": "Host", "value": "<redacted>"}],
             "pair": ["width", "height"], "darkMode": True, "list": ["a", "b", "c"]})
+
+
+class FreeTextTest(Project):
+    """The sentences of limitations and unknown questions (S3)."""
+
+    def test_what_follows_a_credential_is_hidden(self):
+        pw = PASSWORD
+        lines = ["curl -u bob:" + pw + " https://h.test/", "mysql -u root -p" + pw, "tool --password " + pw,
+                 "--auth-token=" + pw, "send Bearer " + pw, "Basic " + pw, "The Password is " + pw,
+                 "password\n" + pw, "access_key=" + pw, "pw=" + pw, "totp: " + pw, "jwt is " + pw]
+        _, records = self.rea([rec(i, limitations=[x]) for i, x in enumerate(lines)],
+                              [{"unknown_id": f"u{i}", "question": x} for i, x in enumerate(lines)])
+        for record in records:
+            text = json.dumps(record)
+            self.assertNotIn(pw, text)
+            self.assertNotIn(pw[8:], text)
+
+    def test_a_token_or_an_address_left_over_takes_the_whole_sentence(self):
+        token = random_tokens(32, 1, string.ascii_letters + string.digits)[0]
+        lines = ["the value " + token + " was seen", "ask " + EMAIL + " about it", "plain words stay as they are",
+                 "see https://h.test/o/" + token + " for more"]
+        _, records = self.rea([rec(1, limitations=lines)])
+        kept = records[0]["limitations"]
+        self.assertEqual(kept[2], "plain words stay as they are")
+        self.assertEqual(kept[3], "see https://h.test/o/{id} for more")
+        self.assertEqual(kept[0], "<text:%d chars>" % len(lines[0]))
+        self.assertNotIn(token, self.stored())
+        self.assertNotIn(EMAIL, self.stored())
 
 
 if __name__ == "__main__":
