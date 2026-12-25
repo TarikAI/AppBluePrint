@@ -1696,11 +1696,11 @@ class CredentialTest(Project):
     def test_the_two_modules_share_their_text_rules(self):
         import inspect
         for name in ("credential_name", "hide_assigned", "hide_paths", "_looks_encoded", "_int", "_float", "_Long",
-                     "secret_segment", "without_query",
+                     "secret_segment", "without_query", "hide_url_tokens",
                      "_token", "names_machine", "_Guard"):
             self.assertEqual(inspect.getsource(getattr(capture, name)), inspect.getsource(getattr(importers, name)),
                              name)
-        for name in ("_USERPASS", "_ASSIGNED", "_CAMEL", "_FOREIGN", "_PATH_END", "_RUN", "_AUTHORITY"):
+        for name in ("_USERPASS", "_ASSIGNED", "_CAMEL", "_FOREIGN", "_PATH_END", "_RUN", "_AUTHORITY", "_BARE_URL"):
             self.assertEqual(getattr(capture, name).pattern, getattr(importers, name).pattern, name)
         self.assertEqual((capture._WORDS, capture._WORD_PAIRS), (importers._WORDS, importers._WORD_PAIRS))
 
@@ -2408,6 +2408,8 @@ REGEX_CASES = {  # pattern -> (prefix, filler, terminator)
     importers._FREE.pattern: [("a", "a", "!"), ("a", " ", "!"), ("a ", "a ", "!"), ("a:", " ", "!"), ("a", "\n", "!")],
     importers._PAIR.pattern: [("a", "a", "!")],
     importers._SPLIT.pattern: [(" ", " ", "a")],
+    importers._BARE_URL.pattern: [("a", "a.", "!"), ("a.", "a", "!"), ("h.aa:", "1", "!"), ("h.aa/", "a", " "),
+                                  (" ", "a.a ", "!")],
     importers._NAME.pattern: [("a", "a", "!")],
     importers._EMBEDDED.pattern: [("http://", "a", " "), ("h", "http:", "/"), ("h", "ttp", "!")],
     capture._PATHLIKE.pattern: [("/home", "/", "x")],
@@ -2869,6 +2871,29 @@ class TokenInSegmentTest(Project):
         self.cap([step(1, "click", target=urls[0], requests=[request(u) for u in urls])])
         for token in (a, b[:17], b[7:23]):
             self.assertNotIn(token, self.stored())
+
+
+class BareUrlTest(Project):
+    """A URL written without its scheme (S8)."""
+
+    def test_its_token_is_taken_out(self):
+        token = random_tokens(24, 1, string.ascii_letters + string.digits)[0]
+        url = "hooks.slack.com/services/T0000AAAA/B0000BBBB/" + token
+        _, records = self.cap([step(1, "click", target="open " + url, screen=url + " page")])
+        screen = "hooks.slack.com/services/T0000AAAA/B0000BBBB/{id}"
+        got = by_kind(records)
+        self.assertEqual(list(got["flow.screen"]), [screen + " page"])
+        self.assertIn(capture.REPLACED_LABEL, got["flow.step"]["1 click open " + screen]["limitations"])
+        _, records = self.rea([rec(1, limitations=["post to " + url + " daily"])])
+        self.assertEqual(records[0]["limitations"][0], "post to " + screen + " daily")
+        self.assertNotIn(token, self.stored())
+
+    def test_its_folder_is_asked_about(self):
+        with mock.patch.object(evidence, "known_folders", lambda *a: tuple(evidence.path_forms("/srv/12345/app"))):
+            _, records = self.cap([step(1, "click", screen="h.test/srv/12345/app/x")])
+            self.assertEqual(by_kind(records).get("flow.screen"), None)
+            _, records = self.rea([rec(1, limitations=["at h.test/srv/12345/app/x now"])])
+        self.assertNotIn("12345", self.stored())
 
 
 if __name__ == "__main__":

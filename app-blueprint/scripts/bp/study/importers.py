@@ -198,6 +198,16 @@ def secret_segment(segment):
     return any(map(_token, runs)) or any(len(a) >= 16 and len(b) >= 16 and _token(a + b) for a, b in zip(runs, runs[1:]))
 
 
+# host and path without a scheme: what stands in a sentence or a label as a URL does
+_BARE_URL = re.compile(r"(?<![\w.%-])((?:[\w-]{1,63}\.){1,10}[A-Za-z]{2,24}(?::[0-9]{1,5})?)(/[^\s\"'<>`]*)")
+
+
+def hide_url_tokens(text):
+    """text with {id} for each token segment of a URL written without its scheme (and of one with it)."""
+    return _BARE_URL.sub(lambda m: m.group(1) + "/".join(
+        "{id}" if secret_segment(unquote(seg)) else seg for seg in m.group(2).split("/")), text)
+
+
 def without_query(rest):
     """What follows '://' of a URL, without its query and fragment, so that a long query does not lose the endpoint.
     Kept whole when an '@' after them could mean that they stand inside the user part."""
@@ -394,7 +404,7 @@ def clean(value):
     if url is None:
         text = _EMBEDDED.sub(lambda m: _url(m.group(0)) or m.group(0), safety.scrub(text)[0])
         url = safety.one_line(safety.scrub(jsscan.mask(text))[0])  # mask() covers whole a secret; one line first
-        url = hide_paths(url)
+        url = hide_url_tokens(hide_paths(url))
     return hide_assigned(url)
 
 
