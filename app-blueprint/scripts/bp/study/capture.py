@@ -44,8 +44,14 @@ NOT_SHAPE = "shape not understood; not shaped"
 NOT_JSON = "body not parseable as JSON; not shaped"
 TOO_DEEP = "body nested deeper than the parser allows; not shaped"
 NOT_BASE64 = "body not valid base64; not shaped"
+NO_LABEL = "a label of this step was not stored"
+NO_QUERY = "some query names were not recorded"
+NO_KEYS = "some keys were not recorded"
+SOME_LEFT = "some requests or steps were not read; counts and shapes may be incomplete"
 MANY_KEYS = "more than 50 keys in an object; the rest not read"
 STOPPED = "the reading stopped early; what was not yet read is missing from this study"
+# user:password@host without its scheme, which no URL rule sees
+_USERPASS = re.compile(r"(?<![\w.%+-])[\w.%+-]{1,64}:[^\s/:@\"'<>]{1,256}@(?=[\w\[])")
 _ASSIGNED = re.compile(r"(?<![A-Za-z0-9_.<-])([A-Za-z0-9_.-]{1,200})([ \t]{0,4}[=:][ \t]{0,4})(?!<)[^\s\"'&;,<>/]{1,2048}")
 # a key or a query name that is a path of a computer (a file listing may use them)
 _PATHLIKE = re.compile(r"\\|^[A-Za-z]:/|/(?:home|Users|root|var|tmp|private|mnt|opt|srv|Volumes)/")
@@ -133,7 +139,7 @@ def hide_assigned(text):
         probe = found.group(1) + '="x"'
         return found.group(0) if jsscan.mask(probe) == probe else found.group(1) + found.group(2) + "<redacted>"
 
-    return _ASSIGNED.sub(keep, text)
+    return _ASSIGNED.sub(keep, _USERPASS.sub("<redacted>@", text))
 
 
 def _low(text):
@@ -183,6 +189,8 @@ class _Flow:
         self.counts = dict.fromkeys(_COUNTED, 0)
         self.values = []
         self.many = False
+        self.unlabelled = 0  # labels not stored
+        self.unnamed = 0     # query names not stored
 
     def learn(self, steps):
         seen = set()
@@ -227,6 +235,12 @@ class _Flow:
         """A target or screen as stored, or None. Secrets are found on the whole text before anything is changed."""
         if not isinstance(value, str) or not value.strip():
             return None
+        out = self._label(value)
+        if out is None:
+            self.unlabelled += 1
+        return out
+
+    def _label(self, value):
         if len(value) > LABEL_MAX:
             self.counts["labels"] += 1
             return None
@@ -287,6 +301,12 @@ class _Flow:
 
     def query_name(self, name):
         """A query parameter's decoded name as stored, or None (counted)."""
+        out = self._query_name(name)
+        if out is None:
+            self.unnamed += 1
+        return out
+
+    def _query_name(self, name):
         if len(name) > 100:
             self.counts["values"] += 1
             return None
@@ -313,6 +333,7 @@ class _Flow:
             if not eq:
                 if part:
                     self.counts["values"] += 1
+                    self.unnamed += 1
                 continue
             name = self.query_name(unquote_plus(name)) if name else None
             if name:
@@ -324,7 +345,7 @@ class _Flow:
         keeps them: an id-like key is {id}; a key holding a secret is left out."""
         shape, cut = keys.json_shape_info(value)
         lims = [safety.deeper_note(4)] if cut else []
-        many = [False]
+        many, lost = [False], [False]
 
         def clean(raw, out):
             self.em.budget.check_time()
@@ -335,6 +356,7 @@ class _Flow:
                 for key, sub in out.items():
                     if safety.scrub(key)[1] or hide_assigned(key) != key:
                         self.counts["secrets"] += 1
+                        lost[0] = True
                         continue
                     name = key
                     if len(name) > 100 or _is_id(name) or _PATHLIKE.search(name):
@@ -350,7 +372,7 @@ class _Flow:
             return out
 
         shape = clean(value, shape)
-        return shape, lims + ([MANY_KEYS] if many[0] else [])
+        return shape, lims + ([MANY_KEYS] if many[0] else []) + ([NO_KEYS] if lost[0] else [])
 
     def note(self):
         for name, text in _COUNTED.items():
@@ -375,6 +397,7 @@ class _Requests:
 
     def __init__(self):
         self.endpoints, self.shapes = {}, {}
+        self.left = 0  # entries of the file that are not in these
 
     def add(self, method, target, status):
         host, path, query = target
@@ -470,8 +493,10 @@ def run(target, em, opts):
             _steps(em, flow, doc["steps"], requests, digest, replaced)
             finished = True
         finally:  # a Stop goes on to the engine; what was gathered is kept, marked
-            requests.emit(em, digest, "partial" if replaced or not finished else "complete",
-                          ([safety.UTF8_NOTE] if replaced else []) + ([] if finished else [STOPPED]))
+            some = flow.counts["steps"] or flow.counts["requests"]
+            lims = ([safety.UTF8_NOTE] if replaced else []) + ([] if finished else [STOPPED]) \
+                + ([SOME_LEFT] if some else [])
+            requests.emit(em, digest, "partial" if lims else "complete", lims)
         if opts.get("har"):
             _har(em, flow, opts["har"])
     finally:
@@ -504,6 +529,7 @@ def _steps(em, flow, steps, requests, digest, replaced):
         numbers.add(n)
         lims = list(base)
         lims += _step_requests(em, flow, step.get("requests"), requests)
+        unlabelled = flow.unlabelled
         screen = flow.label(step.get("screen"))
         value = _marker(step["value"]) if step.get("value") is not None else None
         if action == "navigate":
@@ -514,6 +540,8 @@ def _steps(em, flow, steps, requests, digest, replaced):
                 lims.append("url not understood; not stored")
         else:
             what = flow.label(step.get("target")) or ""
+        if flow.unlabelled > unlabelled:
+            lims.append(NO_LABEL)
         key = f"{n} {action} {what}".rstrip()
         if action == "type":
             claim = f"types {value or '<typed>'}" + (f" into {what}" if what else "")
@@ -540,13 +568,13 @@ def _step_requests(em, flow, items, requests):
     if not isinstance(items, list):
         flow.counts["requests"] += 1
         return [NOT_REQUEST]
-    for i, item in enumerate(items):
-        if not i % 64:
-            em.budget.check_time()
+    for item in items:
+        em.budget.check_time()
         if not (isinstance(item, dict) and _method(item.get("method")) and isinstance(item.get("url"), str)):
             flow.counts["requests"] += 1
             lims[NOT_REQUEST] = None
             continue
+        unnamed = flow.unnamed
         target = flow.url(item["url"])
         if not target:
             flow.counts["requests"] += 1
@@ -554,6 +582,8 @@ def _step_requests(em, flow, items, requests):
             continue
         status = item.get("status")
         key = requests.add(item["method"], target, status)
+        if flow.unnamed > unnamed:
+            requests.endpoints[key]["limitations"][NO_QUERY] = None
         for side, value in (("request", item.get("requestShape")), ("response", item.get("responseShape"))):
             if value is None:
                 continue
@@ -640,7 +670,8 @@ def _har(em, flow, path):
         try:
             _secrets(em, text, pieces, None, "the HAR file")
         finally:
-            lims = ([safety.UTF8_NOTE] if replaced else []) + ([] if finished else [STOPPED])
+            lims = ([safety.UTF8_NOTE] if replaced else []) + ([] if finished else [STOPPED]) \
+                + ([SOME_LEFT] if requests.left else [])
             requests.emit(em, None, "partial" if lims else "complete", lims)
 
 
@@ -650,11 +681,14 @@ def _har_entry(em, flow, i, entry, requests, pieces):
             and isinstance(request.get("url"), str)):
         em.skip(f"log.entries[{i}]", "malformed")
         em.note("HAR entries that are not a request and a response were skipped")
+        requests.left += 1
         return
+    unnamed = flow.unnamed
     target = flow.url(request["url"])
     if target is None:
         flow.counts["other"] += 1
     if not target:
+        requests.left += target == ""  # a URL that could not be read; another scheme is not a request of the app
         return
     bare = {unquote_plus(p) for p in urlsplit(safety.clean_text(request["url"])).query.split("&") if p and "=" not in p}
     listed = request.get("queryString")
@@ -665,12 +699,15 @@ def _har_entry(em, flow, i, entry, requests, pieces):
             continue
         if not isinstance(_obj(q).get("value"), str) or name in bare:
             flow.counts["values"] += 1
+            flow.unnamed += 1
             continue
         name = flow.query_name(name)
         if name:
             names.add(name)
     status = response.get("status")
     key = requests.add(request["method"], (target[0], target[1], names), status)
+    if flow.unnamed > unnamed:
+        requests.endpoints[key]["limitations"][NO_QUERY] = None
     post, content = _obj(request.get("postData")), _obj(response.get("content"))
     for side, container, encoded in (("request", post, False),
                                      ("response", content, content.get("encoding") == "base64")):
@@ -731,6 +768,8 @@ def command(sub, args, root):
     if args.path is None:
         raise BlueprintError("usage", "give the capture file, or --template for the procedure", code=64,
                              next=core.run_hint(root, "study capture --template", "commands/study"))
+    # nothing of the app is looked at before the user has said it may be analysed
+    engine.authorize("capture", False, False, args.authorization, args.own, root)
     _check(root, args.path)
     if args.har is not None:
         _check_har(args.har)

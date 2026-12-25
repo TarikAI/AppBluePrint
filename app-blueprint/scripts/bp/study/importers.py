@@ -49,7 +49,15 @@ _PACKAGE = re.compile(r"package[ \t]{1,16}([A-Za-z_$][\w$]{0,100}(?:\.[A-Za-z_$]
 _CLASS = re.compile(r"\.class[ \t]{1,16}(?:[a-z-]{1,20}[ \t]{1,16}){0,8}L([^;\s\"]{1,512});")
 _CONST = re.compile(r"const-string(?:/jumbo)?[ \t]{1,16}[vp][0-9]{1,5}[ \t]{0,16},[ \t]{0,16}")
 _STRING_TAG = re.compile(r"<string(?=[\s/>])")
+# user:password@host without its scheme, which no URL rule sees
+_USERPASS = re.compile(r"(?<![\w.%+-])[\w.%+-]{1,64}:[^\s/:@\"'<>]{1,256}@(?=[\w\[])")
 _ASSIGNED = re.compile(r"(?<![A-Za-z0-9_.<-])([A-Za-z0-9_.-]{1,200})([ \t]{0,4}[=:][ \t]{0,4})(?!<)[^\s\"'&;,<>/]{1,2048}")
+_IDENTIFIER = re.compile(r"[\w.$-]{1,512}")
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,63}")
+_HOST = re.compile(r"[\w.*-]{1,255}|\[[0-9A-Fa-f:.]{2,45}\]")
+_REFERENCE = re.compile(r"@[\w./-]{1,255}|\$\{[\w.]{1,255}\}")  # a resource or a build placeholder
+_PARTS = {"name": _IDENTIFIER, "package": _IDENTIFIER, "scheme": _SCHEME, "host": _HOST}
+_LINK = ("scheme", "host", "path", "pathPrefix", "pathPattern")
 _YML = re.compile(r"(minSdkVersion|targetSdkVersion|versionCode|versionName):([^\r\n]{0,200})")
 
 
@@ -75,7 +83,13 @@ def hide_assigned(text):
         probe = found.group(1) + '="x"'
         return found.group(0) if jsscan.mask(probe) == probe else found.group(1) + found.group(2) + "<redacted>"
 
-    return _ASSIGNED.sub(keep, text)
+    return _ASSIGNED.sub(keep, _USERPASS.sub("<redacted>@", text))
+
+
+def _no_files(path):
+    """A development server's /@fs/ names a file of its computer: nothing after it is kept."""
+    head, sep, _ = path.partition("/@fs/")
+    return head + sep + "{rest*}" if sep else path
 
 
 def _url(text):
@@ -97,7 +111,8 @@ def _url(text):
         return "<url not stored>"
     if not host or not all(c.isalnum() or c in ".-_:[]" for c in host):
         return "<url not stored>"
-    return f"{scheme.lower()}://{host}" + hide_paths(keys.path_template(parts.path or "/", concrete=True))
+    path = _no_files(parts.path or "/")
+    return f"{scheme.lower()}://{host}" + hide_paths(keys.path_template(path, concrete=True))
 
 
 def _looks_encoded(text):
@@ -554,10 +569,12 @@ def _file(path):
     return path is not None and os.path.isfile(path)
 
 
-def _modules(path):
+def _modules(path, budget=None):
     """The module folders of an export-gradle layout: <module>/src/main/AndroidManifest.xml."""
     out = []
     for name, sub in sorted(_listing(path).items()):
+        if budget is not None:
+            budget.check_time()
         main = _listing(_listing(sub).get("src", "")).get("main")
         if main and _file(_listing(main).get("AndroidManifest.xml")):
             out.append(name)
@@ -595,7 +612,7 @@ class _Android(_Lane):
             self.sdks(em, state, finished)
 
     def sdks(self, em, state, finished):
-        partial = not finished or state["partial"] or bool(state["binary"] or state["too-large"] or state["other"])
+        partial = not finished or state["partial"] or bool(em.coverage["skipped"])  # anything not read
         for prefix in sorted(state["packages"]):
             em.emit("mobile.sdk", prefix, f"The app holds classes of the package {prefix}.", path=None, digest=None,
                     data={"classes": state["packages"][prefix]}, limitations=(BY_TOOL[self.LANE],),
@@ -630,8 +647,8 @@ class _Android(_Lane):
             if text[start] != '"' or (wanted is not None and not wanted(text, start)):
                 continue
             if spans is None:
-                prepared = safety.Prepared(text)
-                spans = (getattr(prepared, "secret_spans", None) or prepared._secret_spans)()
+                # the password of a URL is in the user part, which the literal has lost already
+                spans = [s for s in safety.Prepared(text).secret_spans() if s[2] != "url-password"]
                 ends = [e for _, e, _ in spans]
             k = _first_after(ends, start)
             if k < len(spans) and spans[k][0] < end:
@@ -640,6 +657,7 @@ class _Android(_Lane):
             if jsscan.mask(value) != value or hide_assigned(value) != value:
                 state["literals"] += 1
                 continue
+            value = _no_files(value)
             if value not in found:
                 found[value] = (start, end)
         if not found:
@@ -736,9 +754,17 @@ def _value(name, value, left):
     route = name in ("path", "pathPrefix", "pathPattern")
     if name == "host":
         value = value.rsplit("@", 1)[-1]
+    if route and ("://" in value or value.startswith("//")):
+        left["url"] += 1  # a whole URL where a path belongs
+        return None
     if route:
         value = jsscan.path_of(value.split("#", 1)[0].split("?", 1)[0])
-    value = jsscan.hide_emails(safety.clean_text(value), "{id}")
+    value = safety.clean_text(value)
+    rule = _PARTS.get(name)
+    if rule is not None and value and not (rule.fullmatch(value) or _REFERENCE.fullmatch(value)):
+        left["url"] += 1  # a URL, an address or a password where a name belongs
+        return None
+    value = jsscan.hide_emails(value, "{id}")
     if jsscan.mask(value) != value or hide_assigned(value) != value:  # password=..., a query value, the user part of a URL
         left["secret"] += 1
         return None
@@ -757,6 +783,8 @@ def _node(element, em, left):
             value = _value(key, value, left)
             if value is not None:
                 attrs[key] = value
+            elif name == "data" and key in _LINK:
+                attrs["unsound"] = True
     children = []
     for i, child in enumerate(element):
         if not i % 512:
@@ -770,6 +798,9 @@ def _bounded_links(node, total, left):
     """The data elements of an intent filter cut so scheme x host x path stays small: the engine writes one key for
     each combination."""
     name, attrs, children = node
+    if any(c[0] == "data" and c[1].get("unsound") for c in children):
+        # without the part left out the filter would declare a wider link than the app does
+        children = [c for c in children if c[0] != "data"]
     schemes = hosts = paths = 0
     kept = []
     for child in children:
@@ -801,7 +832,7 @@ def _facts(em, root, rel, digest, by, lims, replaced, fill):
     if _local(root.tag) != "manifest":
         em.skip(rel, "unsupported", "an XML file that is not an Android manifest")
         return
-    left = {"long": 0, "secret": 0, "links": 0}
+    left = {"long": 0, "secret": 0, "links": 0, "url": 0}
     _, attrs, children = _node(root, em, left)
     for key in ("versionName", "versionCode"):
         if key in fill and attrs.get(key) is None:
@@ -821,11 +852,11 @@ def _facts(em, root, rel, digest, by, lims, replaced, fill):
             components.append((comp[0], comp[1], [_bounded_links(f, total, left) for f in comp[2]]))
         for i in range(0, max(len(components), 1), 50):
             chunks.append([("application", app[1], components[i:i + 50])])
-    lims, cut = list(lims), bool(left["long"] or left["secret"] or left["links"])
+    lims, cut = list(lims), any(left.values())
     if cut:
         lims.append("some values of the manifest were not read")
-        em.note("some values of a manifest were not read: too long, holding a credential-like string, or too many "
-                "link combinations", force=True)
+        em.note("some values of a manifest were not read: too long, holding a credential-like string, not the name or "
+                "link part they stand for, or too many link combinations", force=True)
     out = _Marked(em, "partial" if replaced or cut else "complete")
     for chunk in chunks or [[]]:
         em.budget.check_time()
@@ -850,30 +881,30 @@ class _Jadx(_Android):
         top = _listing(target.path)
         manifest = _file(_listing(top.get("resources", "")).get("AndroidManifest.xml"))
         sources = _folder(top.get("sources"))
-        modules = _modules(target.path)
-        manifests, roots = [], []
+        modules = _modules(target.path, em.budget)
+        manifests, plain = [], False
         if manifest or sources or not modules:
             if manifest:
                 manifests.append("resources/AndroidManifest.xml")
             else:
                 em.missing("resources/AndroidManifest.xml")
             if sources:
-                roots.append("sources/")
+                plain = True
             else:
                 em.missing("sources/")
         for name in modules:
             manifests.append(f"{name}/src/main/AndroidManifest.xml")
-            roots += [f"{name}/src/main/java/", f"{name}/src/main/kotlin/"]
             main = _listing(_listing(_listing(top[name]).get("src", "")).get("main", ""))
             if not (_folder(main.get("java")) or _folder(main.get("kotlin"))):
                 em.missing(f"{name}/src/main/java/")
-        roots = tuple(roots)
-        done = set()
+        modules, manifests = set(modules), set(manifests)
         for rel in target.files():
+            module, _, below = rel.partition("/")
             if rel in manifests:
-                done.add(rel)
                 self.manifest(target, em, rel, state)
-            elif roots and rel.startswith(roots) and rel.endswith((".java", ".kt")):
+            elif rel.endswith((".java", ".kt")) and (
+                    (module == "sources" and plain) or
+                    (module in modules and below.startswith(("src/main/java/", "src/main/kotlin/")))):
                 self.source(target, em, rel, state)
 
     def source(self, target, em, rel, state):
@@ -917,7 +948,7 @@ class _Apktool(_Android):
             if m:
                 value = m.group(2).strip().strip("'\"").strip()
                 if value and value != "null":
-                    value = _value(m.group(1), value, {"long": 0, "secret": 0})
+                    value = _value(m.group(1), value, {"long": 0, "secret": 0, "url": 0})
                     if value is not None:
                         values.setdefault(m.group(1), value)
         return values
@@ -926,7 +957,7 @@ class _Apktool(_Android):
         top = _listing(target.path)
         manifest = _file(top.get("AndroidManifest.xml"))
         strings = _listing(_listing(top.get("res", "")).get("values", "")).get("strings.xml")
-        smali = [n for n, p in top.items() if (n == "smali" or n.startswith("smali_")) and _folder(p)]
+        smali = {n for n, p in top.items() if (n == "smali" or n.startswith("smali_")) and _folder(p)}
         if not manifest:
             em.missing("AndroidManifest.xml")
         if not smali:
@@ -970,6 +1001,8 @@ def command(sub, args, root):
     if lane is None:
         raise BlueprintError("usage", "--from must be rea, jadx or apktool", code=64,
                              next=f"{core.AGAIN} with --from rea, jadx or apktool")
+    # nothing of the app is looked at before the user has said it may be analysed
+    engine.authorize("import", False, False, args.authorization, args.own, root)
     study = engine.run_study(root, "import", Path(args.path), study_id=args.id, authorization=args.authorization,
                              own=args.own, lanes=[lane])
     cov, counts = study["coverage"], study["counts"]

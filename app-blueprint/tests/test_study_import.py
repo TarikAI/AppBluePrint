@@ -8,6 +8,7 @@ import base64
 import contextlib
 import io
 import json
+import os
 import re
 import shutil
 import sys
@@ -378,12 +379,13 @@ class CaptureFixtureTest(Project):
         self.assertEqual(from_har["data"], {"statuses": [201], "requestTypes": ["application/json"],
                                             "responseTypes": ["application/vnd+json"], "count": 1,
                                             "queryParams": ["q"]})
-        self.assertEqual((from_har["source"]["path"], from_har["coverage"]), (".", "complete"))
+        self.assertEqual((from_har["source"]["path"], from_har["coverage"], from_har["limitations"]),
+                         (".", "partial", [capture.NO_QUERY, capture.SOME_LEFT]))
         ends = {r["key"]: r for r in records if r["kind"] == "web.endpoint"}
         for name, text in (("bad", capture.NOT_JSON), ("b64", capture.NOT_BASE64), ("deep", capture.TOO_DEEP)):
             self.assertEqual((ends[f"GET h.test/{name}"]["limitations"], ends[f"GET h.test/{name}"]["coverage"]),
-                             ([text], "partial"))
-        self.assertEqual(ends["GET h.test/html"]["limitations"], [])
+                             ([text, capture.SOME_LEFT], "partial"))
+        self.assertEqual(ends["GET h.test/html"]["limitations"], [capture.SOME_LEFT])
         self.assertEqual({k: r["data"]["shape"] for k, r in got["web.payload-shape"].items()},
                          {"POST h.test/api/one request": {"user": "string"},
                           "POST h.test/api/one response": {"k": "string"}})
@@ -822,7 +824,7 @@ class AndroidBehaviourTest(Project):
                                                    'android:pathPrefix="/ho' 'me/feed?k=%s"/>' % (PASSWORD + "@" + "h.test", QUERY))))
         study, got = self.jadx({"resources/AndroidManifest.xml": manifest(body, 'package="com.x" android:versionName="%s"'
                                                                           % HOME)})
-        self.assertEqual(list(got["mobile.permission"]), ["{id}"])
+        self.assertNotIn("mobile.permission", got)  # an address, a key and 600 letters are no permission's name
         self.assertEqual(list(got["mobile.deeplink"]), ["https://h.test/ho" "me/feed"])
         self.assertEqual(got["mobile.package"]["com.x"]["data"]["versionName"], "<path>")
         self.assertEqual(got["mobile.setting"]["networkSecurityConfig"]["data"], {"value": "<path>"})
@@ -1193,6 +1195,197 @@ class LastGuardTest(Project):
         self.assertEqual(set(map(tuple, types.values())), {()})
 
 
+class AuthorizationFirstTest(Project):
+    """The authorization is checked before a file of the target is looked at, opened or read."""
+
+    def run_command(self, module, path, **over):
+        args = argparse.Namespace(**dict(dict(template=False, path=str(path), har=None, id=None, authorization=None,
+                                              own=False, json=False, cmd="study x", source="rea"), **over))
+        inside = str(self.tmp / "in")
+        looked = []
+
+        def spy(real):
+            def call(target, *a, **kw):
+                if isinstance(target, (str, bytes, Path)) and str(target).startswith(inside):
+                    looked.append((real.__name__, str(target)))
+                return real(target, *a, **kw)
+            return call
+
+        with mock.patch("builtins.open", spy(open)), mock.patch("io.open", spy(io.open)), \
+                mock.patch("os.open", spy(os.open)), mock.patch("os.scandir", spy(os.scandir)), \
+                mock.patch("os.stat", spy(os.stat)), mock.patch("os.lstat", spy(os.lstat)):
+            with self.assertRaises(BlueprintError) as ctx:
+                module.command("x", args, self.root)
+        return ctx.exception, looked
+
+    def test_no_authorization_means_nothing_is_looked_at(self):
+        good = FT.make_capture(self.tmp / "in" / "c.json")[0]
+        bad = self.put("bad.json", "not json")
+        bundle = FT.make_rea_bundle(self.tmp / "in" / "b.json")[0]
+        missing = self.tmp / "in" / "none"
+        folder = self.tmp / "in"
+        cases = [(capture, p, {}) for p in (good, bad, missing, folder)]
+        cases += [(capture, good, {"har": str(missing)}), (capture, good, {"har": str(bad)})]
+        for source in ("rea", "jadx", "apktool"):
+            cases += [(importers, p, {"source": source}) for p in (bundle, bad, missing, folder)]
+        answers = set()
+        for module, path, over in cases:
+            with self.subTest(module=module.__name__, path=path.name, over=sorted(over)):
+                error, looked = self.run_command(module, path, **over)
+                self.assertEqual((error.error, error.code, looked), ("not-authorized", 3, []))
+                answers.add((error.message, error.next))
+        self.assertEqual(len(answers), 1)
+
+    def test_a_statement_that_is_too_short_is_refused_before_the_file(self):
+        for module in (capture, importers):
+            error, looked = self.run_command(module, self.tmp / "in" / "none", authorization="mine")
+            self.assertEqual((error.error, looked), ("not-authorized", []))
+
+
+class SecondRoundTest(Project):
+    def flows(self, steps, **kw):
+        study, records = self.cap(steps, **kw)
+        return study, by_kind(records)
+
+    def test_what_is_left_out_of_a_record_makes_it_partial(self):
+        _, got = self.flows([step(1, "click", target="x" * 1001), step(2, "click", screen="y" * 1001),
+                             step(3, "click", target="fine"),
+                             step(4, requests=[request("https://a.test/q?12345=1"), request("https://a.test/b?flag"),
+                                               request("https://a.test/k", responseShape={HIDDEN["aws-key"]: 1}),
+                                               request("https://a.test/ok?q=1")])])
+        flows = got["flow.step"]
+        for key in ("1 click", "2 click"):
+            self.assertEqual((flows[key]["coverage"], flows[key]["limitations"]), ("partial", [capture.NO_LABEL]))
+        self.assertEqual(flows["3 click fine"]["coverage"], "complete")
+        ends = got["web.endpoint"]
+        for path in ("q", "b"):
+            self.assertEqual((ends["GET a.test/" + path]["coverage"], ends["GET a.test/" + path]["limitations"]),
+                             ("partial", [capture.NO_QUERY]))
+        self.assertEqual(ends["GET a.test/ok"]["coverage"], "complete")
+        shape = got["web.payload-shape"]["GET a.test/k response"]
+        self.assertEqual((shape["coverage"], shape["limitations"]), ("partial", [capture.NO_KEYS]))
+
+    def test_a_skipped_step_or_entry_makes_the_requests_partial(self):
+        good = request("https://a.test/x", responseShape={"a": 1})
+        for steps, har in (([1, step(1, requests=[good])], None),
+                           ([step(1, requests=[1, good])], None),
+                           ([step(1)], {"log": {"entries": [
+                               {"request": {"method": "GET", "url": "https://a b/"}, "response": {}},
+                               {"request": {"method": "GET", "url": "https://a.test/x"}, "response": {"status": 200}}]}})):
+            _, got = self.flows(steps, har=har)
+            record = got["web.endpoint"]["GET a.test/x"]
+            self.assertEqual((record["coverage"], record["limitations"]), ("partial", [capture.SOME_LEFT]))
+
+    def test_a_password_in_a_url_is_dropped_and_the_route_kept(self):
+        url = "https://bob:" + PASSWORD + "@h.test/q?x=1"
+        _, records = self.tree("jadx", {"sources/a.java": 'x = "%s";\n' % url})
+        got = by_kind(records)
+        self.assertEqual(list(got["mobile.endpoint"]), ["https://h.test/q"])
+        self.assertIn("url-password@sources/a.java", got["secret.embedded"])
+        _, got = self.flows([step(1, requests=[request(url)])])
+        self.assertEqual(list(got["web.endpoint"]), ["GET h.test/q"])
+        self.assertIn("url-password@.", got["secret.embedded"])
+        _, records = self.rea([rec(1, url)])
+        self.assertEqual(by_kind(records)["rea.list-strings"]["list_strings:1"]["data"]["result"], "https://h.test/q")
+        self.assertEqual(found_in(self.stored()), [])
+
+    def test_a_password_without_a_scheme(self):
+        pair = "admin:" + PASSWORD + "@localhost"
+        self.cap([step(1, "click", target="open " + pair, screen=pair, requests=[
+            request("https://a.test/" + pair, requestShape={pair: 1}), request("https://a.test/?" + pair + "=1")])])
+        self.rea([rec(1, {pair: pair, "a": "see " + pair}, limitations=[pair], authority=pair,
+                      locations=[{"kind": "address", "address": pair}, {"kind": "artifact-path", "path": pair}]),
+                  rec(2, operation=pair), rec(3, subject={"name": pair})],
+                 [{"unknown_id": pair, "question": pair}])
+        self.tree("jadx", {"sources/a.java": 'x = "/api/%s";\n' % pair, "resources/AndroidManifest.xml": manifest(
+            '<uses-permission android:name="%s"/><application android:networkSecurityConfig="%s"/>' % (pair, pair),
+            'package="com.x" android:versionName="%s"' % pair)})
+        self.assertEqual(found_in(self.stored()), [])
+
+    def test_a_link_part_that_is_not_one_gives_no_link(self):
+        secret = "admin:" + PASSWORD
+        bad = ['android:scheme="https://%s@h.test/x?token=%s"' % (secret, QUERY), 'android:scheme="%s"' % EMAIL,
+               'android:scheme="a b"', 'android:scheme="s" android:host="%s"' % secret,
+               'android:scheme="s" android:host="h/x"',
+               'android:scheme="s" android:host="h" android:path="//%s@localhost/x"' % secret,
+               'android:scheme="s" android:host="h" android:pathPrefix="https://h.test/x"']
+        for data in bad:
+            with self.subTest(data=data.split("=")[0] + data[-12:]):
+                for element in ("data", "x:data"):
+                    body = ('<application><activity android:name=".A" xmlns:x="u">%s</activity></application>'
+                            % intent('<%s android:scheme="ok" android:host="h"/><%s %s/>' % (element, element, data)))
+                    study, records = self.tree("jadx", {"resources/AndroidManifest.xml": manifest(body)})
+                    got = by_kind(records)
+                    self.assertNotIn("mobile.deeplink", got)
+                    self.assertEqual(got["mobile.package"]["com.x"]["coverage"], "partial")
+                    self.assertTrue(any("some values of a manifest" in n for n in study["coverage"]["notes"]))
+        self.assertEqual(found_in(self.stored()), [])
+
+    def test_names_and_link_parts_that_are_fine_are_kept(self):
+        body = ('<uses-permission android:name="com.x.permission.GO-2"/><application>'
+                '<activity android:name=".A$B">%s</activity><service android:name="@string/name"/></application>'
+                % intent('<data android:scheme="${appScheme}" android:host="*.h.test"/>'))
+        _, records = self.tree("jadx", {"resources/AndroidManifest.xml": manifest(body)})
+        got = by_kind(records)
+        self.assertEqual((list(got["mobile.permission"]), list(got["mobile.deeplink"])),
+                         (["com.x.permission.GO-2"], ["${appScheme}://*.h.test"]))
+        self.assertEqual(got["mobile.package"]["com.x"]["coverage"], "complete")
+
+    def test_dev_server_file_paths_are_cut(self):
+        _, records = self.tree("jadx", {"sources/a.java": 'x = "http://localhost:5173/@fs/srv2/someone/app.js";\n'})
+        self.assertEqual(list(by_kind(records)["mobile.endpoint"]), ["http://localhost:5173/@fs/{rest*}"])
+        _, records = self.rea([rec(1, "http://localhost:5173/@fs/srv2/someone/app.js")])
+        self.assertEqual(records[0]["data"]["result"], "http://localhost:5173/@fs/{rest*}")
+
+    def test_the_package_count_is_partial_when_the_engine_skipped_something(self):
+        _, records = self.tree("jadx", {"sources/a.java": "package io.sentry;\n",
+                                        "resources/AndroidManifest.xml": "<?xml version='1.0'?><other/>"})
+        self.assertEqual(by_kind(records)["mobile.sdk"]["io/sentry"]["coverage"], "partial")
+
+    def test_modules_are_read_from_their_code_folders_only(self):
+        files = {"app/src/main/AndroidManifest.xml": manifest(""), "app/src/main/java/a.java": 'x = "/api/in";\n',
+                 "app/src/main/kotlin/b.kt": 'x = "/api/kt";\n', "app/src/test/java/c.java": 'x = "/api/test";\n',
+                 "other/src/main/java/d.java": 'x = "/api/other";\n', "sources/e.java": 'x = "/api/plain";\n'}
+        _, records = self.tree("jadx", files)
+        self.assertEqual(sorted(by_kind(records)["mobile.endpoint"]), ["/api/in", "/api/kt", "/api/plain"])
+
+    def test_no_known_folder_of_this_machine_is_stored(self):
+        forms = []
+        for folder in (self.root, self.tmp / "in", Path(tempfile.gettempdir()), Path.home()):
+            forms += sorted(evidence.path_forms(str(folder)))
+        for i, form in enumerate(forms):
+            where = form.rstrip("/\\") + "/file.txt"
+            url = "https://h.test/" + where.lstrip("/").replace("\\", "/")
+            self.cap([step(1, "click", target=where, screen="at " + where), step(2, "navigate", url=url),
+                      step(3, requests=[request(url, requestShape={where: 1}), request("https://h.test/?" + where)])])
+            self.rea([rec(i, {where: where, "a": "see " + where}, limitations=[where], authority=where,
+                          locations=[{"kind": "address", "address": where}])], [{"unknown_id": "u", "question": where}])
+            xml = where.replace("&", "&amp;").replace('"', "&quot;")
+            self.tree("jadx", {"sources/a.java": 'x = "/api%s"; y = "%s";\n' % (where.replace("\\", "/"), url),
+                               "resources/AndroidManifest.xml": manifest(
+                                   '<uses-permission android:name="%s"/>' % xml, 'package="com.x" '
+                                   'android:versionName="%s"' % xml)})
+        folders = [str(self.root), str(self.tmp / "in"), tempfile.gettempdir(), str(Path.home())]
+        known = evidence.known_folders(self.root, [str(self.tmp / "in")])
+        for path in sorted((self.root / ".blueprint" / "studies").rglob("evidence.jsonl")):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                record = json.loads(line)
+                for text in _texts(record):
+                    self.assertFalse(evidence.names_folder(text, known), (folders, text))
+
+
+def _texts(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield k
+            yield from _texts(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _texts(v)
+
+
 class CommandOutputTest(Project):
     def test_a_stopped_study_says_so_and_both_commands_return_0(self):
         study = {"id": "S-x", "coverage": {"skipped": {}, "truncated": True, "stoppedBy": "time-limit"},
@@ -1239,7 +1432,7 @@ class TimeCheckTest(Project):
 
 PLACES = {"capture._har": 1, "capture._secrets": 1, "capture._step_requests": 1, "capture._steps": 2,
           "capture._strings": 1, "capture.clean": 1, "capture.learn": 1, "capture.query_names": 1,
-          "importers._facts": 1, "importers._found": 1, "importers._links": 1, "importers._node": 1,
+          "importers._facts": 1, "importers._found": 1, "importers._links": 1, "importers._modules": 1, "importers._node": 1,
           "importers._record": 2, "importers._records": 4, "importers._strings": 1, "importers._unknowns": 1,
           "importers.endpoints": 2, "importers.read": 1, "importers.smali": 1, "importers.source": 1,
           "importers.text": 1, "importers.walk": 2, "importers.yml": 1}
@@ -1316,7 +1509,7 @@ class SweepTest(Project):
                  "textBytes", "captureBytes", "reaBundleBytes",
                  "sources", "count", "typed", "basis", "long", "encoded", "coverage", "secret", "navigate", "keys", "har",
                  "data", "names", "artifact", "links", "binary", "values", "other", "labels", "claim", "res", "main", "partial",
-                 "statuses", "src", "strings", "counts", "scheme", "bodies", "result", "host", "many", "digest"}
+                 "statuses", "src", "strings", "counts", "scheme", "bodies", "result", "host", "many", "digest", "unsound", "url"}
         self.assertEqual(keys_read() - named - mine, set())
 
     def run_lane(self, lane, doc, opts=None):
@@ -1357,6 +1550,12 @@ class SweepTest(Project):
 
 
 REGEX_CASES = {  # pattern -> (prefix, filler, terminator)
+    importers._USERPASS.pattern: [("a", "a", ":"), ("a:", "a", "!"), ("a:", ":", "@"), ("a:a@", "a:a@", "!")],
+    capture._USERPASS.pattern: [("a:", "a", "!")],
+    importers._IDENTIFIER.pattern: [("a", "a", "!")],
+    importers._SCHEME.pattern: [("a", "a", "!")],
+    importers._HOST.pattern: [("a", "a", "!"), ("[", ":", "!")],
+    importers._REFERENCE.pattern: [("@", "a", "!"), ("${", "a", "!")],
     importers._ASSIGNED.pattern: [("a", "a", "!"), ("a=", "a", "/"), ("password", " ", "!"), ("a", "=", "a")],
     capture._ASSIGNED.pattern: [("a", "a", "!")],
     capture._PATHLIKE.pattern: [("/home", "/", "x")],
