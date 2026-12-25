@@ -4,7 +4,7 @@
 
 The repository's own plan: who builds which file of app-blueprint 2.0, taken from section 11 of the contract.
 
-**141 planned files, 7 patterns.** Status: ○ planned 32, ◑ on disk 109. Last sync: 2026-12-24T05:20:44Z at `a0564c9`.
+**141 planned files, 7 patterns.** Status: ○ planned 21, ◑ on disk 120. Last sync: 2026-12-25T20:23:11Z at `533901f`.
 
 ## Build approach
 
@@ -63,25 +63,25 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   │   │   │   └── study.py  ◑ The study command (W2-E, W2)
 │   │   │   ├── study/
 │   │   │   │   ├── __init__.py  ◑ Package marker for the study engine (W2-E, W2)
-│   │   │   │   ├── aabproto.py  ○ Reader for protobuf manifests of app bundles (W2-M, W2)
+│   │   │   │   ├── aabproto.py  ◑ Reader for protobuf manifests of app bundles (W2-M, W2)
 │   │   │   │   ├── adopt.py  ○ study adopt: evidence into plan entries (W2-SY, W2)
 │   │   │   │   ├── asar.py  ○ Reader for Electron asar archives (W2-D, W2)
-│   │   │   │   ├── axml.py  ○ Reader for binary Android manifests (W2-M, W2)
+│   │   │   │   ├── axml.py  ◑ Reader for binary Android manifests (W2-M, W2)
 │   │   │   │   ├── capture.py  ○ Tier B: capture (W2-T, W2)
 │   │   │   │   ├── compare.py  ○ Compare lane (W2-DA, W2)
 │   │   │   │   ├── datafiles.py  ○ Data lane: data files (W2-DA, W2)
 │   │   │   │   ├── desktop.py  ○ Desktop lane: Electron (W2-D, W2)
-│   │   │   │   ├── dex.py  ○ Reader for dex files (W2-M, W2)
+│   │   │   │   ├── dex.py  ◑ Reader for dex files (W2-M, W2)
 │   │   │   │   ├── engine.py  ◑ Lane interface and the study run (W2-E, W2)
 │   │   │   │   ├── importers.py  ○ Tier C: importers for foreign tools (W2-T, W2)
-│   │   │   │   ├── jsscan.py  ○ JavaScript scanner shared by the web, desktop and mobile lanes (W2-W, W2)
+│   │   │   │   ├── jsscan.py  ◑ JavaScript scanner shared by the web, desktop and mobile lanes (W2-W, W2)
 │   │   │   │   ├── keys.py  ◑ Record keys shared by the lanes (W2-E, W2)
-│   │   │   │   ├── mobile.py  ○ Mobile lane: APK, AAB, XAPK, IPA (W2-M, W2)
+│   │   │   │   ├── mobile.py  ◑ Mobile lane: APK, AAB, XAPK, IPA (W2-M, W2)
 │   │   │   │   ├── safety.py  ◑ Read limits, hostile-input rules and secret scanning (W2-E, W2)
-│   │   │   │   ├── source.py  ○ Source lane: repositories and the import graph (W2-S, W2)
+│   │   │   │   ├── source.py  ◑ Source lane: repositories and the import graph (W2-S, W2)
 │   │   │   │   ├── synth.py  ○ Synthesis of behaviours from evidence (W2-SY, W2)
-│   │   │   │   ├── trace.py  ○ study trace: roles and depth (W2-S, W2)
-│   │   │   │   └── web.py  ○ Web lane: HAR, source maps and bundles (W2-W, W2)
+│   │   │   │   ├── trace.py  ◑ study trace: roles and depth (W2-S, W2)
+│   │   │   │   └── web.py  ◑ Web lane: HAR, source maps and bundles (W2-W, W2)
 │   │   │   ├── views/
 │   │   │   │   ├── __init__.py  ◑ Package marker for the view modules (W0-A2, W0)
 │   │   │   │   ├── context.py  ◑ The context every view and status hook reads (W0-A2, W0)
@@ -152,9 +152,9 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   │   ├── test_study_data.py  ○ Tests of the data and compare lanes (W2-DA, W2)
 │   │   ├── test_study_desktop.py  ○ Tests of the desktop lane (W2-D, W2)
 │   │   ├── test_study_import.py  ○ Tests of capture and importers (W2-T, W2)
-│   │   ├── test_study_mobile.py  ○ Tests of the mobile lane and its parsers (W2-M, W2)
-│   │   ├── test_study_source.py  ○ Tests of the source lane and trace (W2-S, W2)
-│   │   ├── test_study_web.py  ○ Tests of the web lane (W2-W, W2)
+│   │   ├── test_study_mobile.py  ◑ Tests of the mobile lane and its parsers (W2-M, W2)
+│   │   ├── test_study_source.py  ◑ Tests of the source lane and trace (W2-S, W2)
+│   │   ├── test_study_web.py  ◑ Tests of the web lane (W2-W, W2)
 │   │   ├── test_synth.py  ○ Tests of synth, check and adopt (W2-SY, W2)
 │   │   ├── test_unknowns.py  ◑ Tests of unknowns (W1-U, W1)
 │   │   └── test_validate.py  ◑ Tests of validation codes and findings (W0-A2, W0)
@@ -163,7 +163,7 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   ├── */
 │   │   └── .blueprint/
 │   │       └── **  ⟨pattern example-plan: The example's own plan, state, views and tool copy; 0 on disk⟩ (orchestrator, W0)
-│   └── **  ⟨pattern example-project: The generated example project, rebuilt by maintainers/make_example.py; 72 on disk⟩ (orchestrator, W0)
+│   └── **  ⟨pattern example-project: The generated example project, rebuilt by maintainers/make_example.py; 80 on disk⟩ (orchestrator, W0)
 ├── learning/
 │   └── LESSONS.md [modify]  ◑ Lessons the learning loop has adopted (maintainers, W0)
 ├── maintainers/  # Maintainers' tools, specification, design contract and learning-loop agents [maintainers]
@@ -251,7 +251,7 @@ These files are depended on by several owners. Change them only through their ow
 | Pattern | Glob | One instance contains | Owner | Phase | On disk |
 |---|---|---|---|---|---|
 | dogfood-views | `.blueprint/*` | One file init, sync or render writes in .blueprint/ (README.md, blueprint.json, state.json, log.jsonl, STRUCTURE.md, ROSTER.md, map.html, and later ROADMAP.md and FEATURES.md). The tool copy in .blueprint/bin is not committed. | orchestrator | W0 | 7 |
-| example-project | `examples/**` | One file of the example, including its own .blueprint folder and tool copy; never edited by hand. | orchestrator | W0 | 72 |
+| example-project | `examples/**` | One file of the example, including its own .blueprint folder and tool copy; never edited by hand. | orchestrator | W0 | 80 |
 | example-plan | `examples/*/.blueprint/**` | One file under an example's .blueprint folder, written by the tool when make_example.py runs. | orchestrator | W0 | 0 |
 | v1-goldens | `app-blueprint/tests/data/v1/**` | One frozen input, golden or generator script of the version 1 behaviour tests. | W0-A2 | W0 | 4 |
 | android-goldens | `app-blueprint/tests/data/android/**` | One manifest source or aapt2 output (text, binary AXML or proto). | W2-FX1 | W2 | 3 |
@@ -335,20 +335,20 @@ These files are depended on by several owners. Change them only through their ow
 | `app-blueprint/assets/tab-studies.js` | create | assets | W2 | W2-E | ◑ on disk | Studies tab of the map |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/tests/test_evidence.py` | create | tests | W2 | W2-E | ◑ on disk | Tests of the evidence store |  |  | `python -m unittest discover -s app-blueprint/tests` |
 | `app-blueprint/tests/test_study_core.py` | create | tests | W2 | W2-E | ◑ on disk | Tests of the study engine and its safety rules |  |  | `python -m unittest discover -s app-blueprint/tests` |
-| `app-blueprint/scripts/bp/study/source.py` | create | tool | W2 | W2-S | ○ planned | Source lane: repositories and the import graph |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/scripts/bp/study/trace.py` | create | tool | W2 | W2-S | ○ planned | study trace: roles and depth |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/tests/test_study_source.py` | create | tests | W2 | W2-S | ○ planned | Tests of the source lane and trace |  |  | `python -m unittest discover -s app-blueprint/tests` |
-| `app-blueprint/scripts/bp/study/web.py` | create | tool | W2 | W2-W | ○ planned | Web lane: HAR, source maps and bundles |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/scripts/bp/study/jsscan.py` | create | tool | W2 | W2-W | ○ planned | JavaScript scanner shared by the web, desktop and mobile lanes |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/tests/test_study_web.py` | create | tests | W2 | W2-W | ○ planned | Tests of the web lane |  |  | `python -m unittest discover -s app-blueprint/tests` |
+| `app-blueprint/scripts/bp/study/source.py` | create | tool | W2 | W2-S | ◑ on disk | Source lane: repositories and the import graph |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/scripts/bp/study/trace.py` | create | tool | W2 | W2-S | ◑ on disk | study trace: roles and depth |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/tests/test_study_source.py` | create | tests | W2 | W2-S | ◑ on disk | Tests of the source lane and trace |  |  | `python -m unittest discover -s app-blueprint/tests` |
+| `app-blueprint/scripts/bp/study/web.py` | create | tool | W2 | W2-W | ◑ on disk | Web lane: HAR, source maps and bundles |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/scripts/bp/study/jsscan.py` | create | tool | W2 | W2-W | ◑ on disk | JavaScript scanner shared by the web, desktop and mobile lanes |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/tests/test_study_web.py` | create | tests | W2 | W2-W | ◑ on disk | Tests of the web lane |  |  | `python -m unittest discover -s app-blueprint/tests` |
 | `app-blueprint/scripts/bp/study/asar.py` | create | tool | W2 | W2-D | ○ planned | Reader for Electron asar archives |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/scripts/bp/study/desktop.py` | create | tool | W2 | W2-D | ○ planned | Desktop lane: Electron |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/tests/test_study_desktop.py` | create | tests | W2 | W2-D | ○ planned | Tests of the desktop lane |  |  | `python -m unittest discover -s app-blueprint/tests` |
-| `app-blueprint/scripts/bp/study/axml.py` | create | tool | W2 | W2-M | ○ planned | Reader for binary Android manifests |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/scripts/bp/study/aabproto.py` | create | tool | W2 | W2-M | ○ planned | Reader for protobuf manifests of app bundles |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/scripts/bp/study/dex.py` | create | tool | W2 | W2-M | ○ planned | Reader for dex files |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/scripts/bp/study/mobile.py` | create | tool | W2 | W2-M | ○ planned | Mobile lane: APK, AAB, XAPK, IPA |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/tests/test_study_mobile.py` | create | tests | W2 | W2-M | ○ planned | Tests of the mobile lane and its parsers |  |  | `python -m unittest discover -s app-blueprint/tests` |
+| `app-blueprint/scripts/bp/study/axml.py` | create | tool | W2 | W2-M | ◑ on disk | Reader for binary Android manifests |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/scripts/bp/study/aabproto.py` | create | tool | W2 | W2-M | ◑ on disk | Reader for protobuf manifests of app bundles |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/scripts/bp/study/dex.py` | create | tool | W2 | W2-M | ◑ on disk | Reader for dex files |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/scripts/bp/study/mobile.py` | create | tool | W2 | W2-M | ◑ on disk | Mobile lane: APK, AAB, XAPK, IPA |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/tests/test_study_mobile.py` | create | tests | W2 | W2-M | ◑ on disk | Tests of the mobile lane and its parsers |  |  | `python -m unittest discover -s app-blueprint/tests` |
 | `app-blueprint/scripts/bp/study/datafiles.py` | create | tool | W2 | W2-DA | ○ planned | Data lane: data files |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/scripts/bp/study/compare.py` | create | tool | W2 | W2-DA | ○ planned | Compare lane |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/tests/test_study_data.py` | create | tests | W2 | W2-DA | ○ planned | Tests of the data and compare lanes |  |  | `python -m unittest discover -s app-blueprint/tests` |
