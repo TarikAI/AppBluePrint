@@ -36,6 +36,7 @@ NARROWED = "the filter also narrows the link by port, path suffix, pattern or mi
 YML_PARTLY = "some values of apktool.yml were not read"
 STOPPED = "the reading stopped early; what was not yet read is missing from this study"
 SHARED = "several literals of the source share this key"
+NOT_A_NAME = "a field of the record that should be a name was not one; not stored"
 REPLACED = "some values of the result were not stored: a credential, or text that is not a name, a number or a URL"
 
 REA_MAX = 16 * 1024 * 1024  # a larger bundle is not read: parsed, it takes many times its size in memory
@@ -411,6 +412,18 @@ def _sentence(value, most):
     return safety.one_line(free_text(value))[:most] or None
 
 
+def _named(value, most, refused):
+    """A field that should be a name: kept when it is one, else None, and noted in refused."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, str) and len(value) <= most and _NAME.fullmatch(value) and not safety.scrub(value)[1] \
+            and hide_assigned(value) == value and jsscan.hide_emails(value) == value and jsscan.mask(value) == value \
+            and not secret_segment(value) and not _looks_encoded(value):
+        return value
+    refused.append(NOT_A_NAME)
+    return None
+
+
 def _words(key):
     return [word.lower() for word in _CAMEL.findall(key)]
 
@@ -755,7 +768,7 @@ class _Rea(_Lane):
         sha = identity.get("sha256") if isinstance(identity, dict) else None
         digest = "sha256:" + sha.lower() if isinstance(sha, str) and _HEX64.fullmatch(sha) else None
 
-        lims = []
+        lims, refused = [], []
         path = offset = address = rendered = None
         locations = record.get("locations")
         for i, location in enumerate(locations if isinstance(locations, list) else []):
@@ -777,7 +790,7 @@ class _Rea(_Lane):
                 offset = location["offset"] if offset is None else offset
             elif kind == "address":
                 value = location.get("address")
-                shown = str(value) if type(value) is int else _label(value, 80)
+                shown = str(value) if type(value) is int else _named(value, 80, refused)
                 address = shown if address is None else address
             if i == 0:
                 rendered = shown
@@ -786,10 +799,12 @@ class _Rea(_Lane):
         basis = confidence if confidence in ("observed", "derived", "inferred") else "inferred"
         provider = record.get("provider")
         provider = provider if isinstance(provider, dict) else {}
-        meta = {"id": _label(record.get("evidence_id"), 80), "operation": operation,
-                "authority": _label(record.get("authority"), 80),
-                "provider": " ".join(x for x in (_label(provider.get("name"), 80),
-                                                 _label(provider.get("version"), 40)) if x) or None}
+        meta = {"id": _named(record.get("evidence_id"), 80, refused), "operation": operation,
+                "authority": _named(record.get("authority"), 80, refused),
+                "provider": " ".join(x for x in (_named(provider.get("name"), 80, refused),
+                                                 _named(provider.get("version"), 40, refused)) if x) or None}
+        if refused:
+            lims.append(NOT_A_NAME)
         room = ROOM
         while True:
             result = _Result(em.budget, room, em.holds)
@@ -898,9 +913,10 @@ class _Rea(_Lane):
                 em.skip(f"unknowns[{i}]", "malformed")
                 continue
             key = _numbered(keys, "rea.unknown", key, counts)
-            em.emit("rea.unknown", key, question, path=".", digest=digest, basis="inferred",
-                    data={"severity": _label(item.get("severity"), 40), "status": _label(item.get("status"), 40)},
-                    limitations=[NOTE] + extra, coverage="unknown")
+            refused = []
+            data = {name: _named(item.get(name), 40, refused) for name in ("severity", "status")}
+            em.emit("rea.unknown", key, question, path=".", digest=digest, basis="inferred", data=data,
+                    limitations=[NOTE] + extra + refused[:1], coverage="unknown")
 
 
 # ------------------------------------------------------------------------------------------------ Android folders

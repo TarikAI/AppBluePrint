@@ -672,7 +672,7 @@ class ReaBehaviourTest(Project):
             self.assertLessEqual(len(json.dumps(r["data"], separators=(",", ":"), ensure_ascii=False)), 4096)
         self.assertEqual(got["list_strings:3"]["data"]["result"], "<long text not stored>")
         self.assertIn("10 more rea limitations not kept", got["list_strings:5"]["limitations"])
-        self.assertEqual(len(got["list_strings:6"]["data"]["rea"]["authority"]), 80)
+        self.assertIsNone(got["list_strings:6"]["data"]["rea"]["authority"])  # too long for a name
 
     def test_a_million_links_and_cycles_stay_quick(self):
         records = [rec(1, links=["ev-2"] * 200000 + [{"evidence_id": "ev-1"}] * 200000), rec(2, links=["ev-1"])]
@@ -2786,6 +2786,33 @@ class FreeTextTest(Project):
         self.assertEqual(kept[0], "<text:%d chars>" % len(lines[0]))
         self.assertNotIn(token, self.stored())
         self.assertNotIn(EMAIL, self.stored())
+
+
+class NameFieldTest(Project):
+    """Fields of a rea record that should be names (S4)."""
+
+    def test_a_value_that_is_no_name_is_left_out_and_said(self):
+        bad = "password " + PASSWORD
+        _, records = self.rea([rec(1, evidence_id=bad, authority=bad, provider={"name": bad, "version": bad},
+                                   locations=[{"kind": "address", "address": bad}]),
+                               rec(2, authority="static", provider={"name": "rizin", "version": "1.2"},
+                                   locations=[{"kind": "address", "address": "0x1000"}])],
+                              [{"unknown_id": "u", "question": "q", "status": bad, "severity": bad},
+                               {"unknown_id": "v", "question": "q", "status": "open", "severity": "high"}])
+        got = by_kind(records)
+        one, two = got["rea.list-strings"]["list_strings:Acme.apk"], got["rea.list-strings"]["list_strings:0x1000"]
+        self.assertEqual(one["data"]["rea"], {"id": None, "operation": "list_strings", "authority": None,
+                                              "provider": None})
+        self.assertNotIn("address", one["data"])
+        self.assertIn(importers.NOT_A_NAME, one["limitations"])
+        self.assertEqual(two["data"]["rea"]["provider"], "rizin 1.2")
+        self.assertNotIn(importers.NOT_A_NAME, two["limitations"])
+        first, second = got["rea.unknown"]["u"], got["rea.unknown"]["v"]
+        self.assertEqual((first["data"], second["data"]), ({"severity": None, "status": None},
+                                                          {"severity": "high", "status": "open"}))
+        self.assertIn(importers.NOT_A_NAME, first["limitations"])
+        self.assertNotIn(importers.NOT_A_NAME, second["limitations"])
+        self.assertNotIn(PASSWORD, self.stored())
 
 
 if __name__ == "__main__":
