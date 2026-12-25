@@ -9,6 +9,9 @@ Work toward 2.0 on the `v2` branch. The tool reports version 1.9.N until 2.0.0 i
 ### Security
 
 - The fix of 1.9.3 (below) is part of this branch: `git` is looked up on `PATH` only, by its full path, and the project's own git settings cannot start a program. On this branch every program the tool starts goes through one lookup (`core.program`), every git call through one function (`core.run_git`), and a test fails when any module starts a program another way.
+- The tool runs only the few `git` commands on a fixed list. `git diff`, `log -p`, `show`, `blame` and others can start a program that a project's own settings name; the tool does not use them, and now it cannot.
+- `init --refresh-tool` leaves only the tool's own files in `.blueprint/bin`. Python looks for modules in that folder first, so a file such as `json.py` that a project brought there survived a refresh and ran with the next command. A refresh now removes every other file and folder and names them, never follows a link out of the folder, and fails with the name of the file when one cannot be removed. A `.blueprint` or `.blueprint/bin` that is a link is refused.
+- The project's copy of the tool checks its folder before it loads anything from it. When there is a file that `MANIFEST` does not list, every command stops as with an incomplete copy and prints the command that repairs it. If you keep files of your own in `.blueprint/bin`, move them out. A copy that a project changed on purpose, `blueprint.py` itself included, cannot protect you: refresh it from the skill first.
 
 ### Changed
 
@@ -46,6 +49,10 @@ Work toward 2.0 on the `v2` branch. The tool reports version 1.9.N until 2.0.0 i
 - Two `migrate` commands at the same time no longer both rewrite the plan: the second one finds the plan already migrated and changes nothing.
 - A hand-edited `state.json` could make `verify` hash a file outside the project and store its path. Recorded pattern files that are not files of the project are skipped and counted.
 - Commands running at the same time no longer lose each other's changes to `state.json`. Before, 16 parallel `claim` commands could keep 12 and drop 4, and two commands could crash on a shared temporary file. Every change now goes through one locked update that re-reads the file inside the lock, changes only the part the command owns, and writes through a uniquely named temporary file. The lock belongs to the operating system, so a command that crashes or is killed releases it. A command that cannot get the lock in time exits 1 with `state-busy` and says to run it again (`BLUEPRINT_LOCK_TIMEOUT` sets the wait in seconds; the default is 15). Windows and WSL processes working on the same folder do not share the lock. `task` and `migrate` write under the same lock.
+- `doctor` warns about files in `.blueprint/bin` that are not the tool's (`--strict` exits 1), and says when the only `git` it finds is inside the project or the current folder and is therefore not used.
+- A user name and password in a URL (`https://user:password@host/`) are removed before a note or an error report is stored or printed, for every scheme. Before, `report` and the learning store kept them for `http` and `https`.
+- `init --refresh-tool` no longer leaves `bp.old` behind on Windows when another program, such as a virus scanner, holds a file of it open for a moment.
+- Maintainers: `learn.py store sync` stops when the store is on no branch (it said "pushed" for a record that was not) and while a merge is open (it pushed the conflict markers). `check_owned.py` refuses to judge, exit 64, when git cannot read a file of the base's tool.
 
 ### Added
 
