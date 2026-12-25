@@ -453,6 +453,17 @@ def _relative(path):
     return safety.clean_text(p)
 
 
+def _numbered(seen, kind, key, counts):
+    """key, or key#2, #3, ... for the second and later record of one kind with it, in bundle order: without the
+    number they would be one record wherever the claim is not part of the id."""
+    at = (kind, key[:evidence.KEY_MAX])
+    seen[at] = n = seen.get(at, 0) + 1
+    if n == 1:
+        return key
+    counts["repeats"] += 1
+    return f"{key[:evidence.KEY_MAX - len(str(n)) - 1]}#{n}"
+
+
 class _Rea(_Lane):
     def __init__(self):
         super().__init__("rea", {"rea.<operation>": "a record of a rea evidence bundle",
@@ -489,7 +500,7 @@ class _Rea(_Lane):
         _secrets(em, ".", text, digest, _strings(doc, em.budget))
         if doc["evidence_format"] not in (1, 2):
             em.note(f"unrecognised evidence_format {doc['evidence_format']}", force=True)
-        counts = {"records": 0, "unknowns": 0, "keys": 0, "links": 0, "names": 0}
+        counts = {"records": 0, "unknowns": 0, "keys": 0, "links": 0, "names": 0, "repeats": 0}
         try:
             self._records(em, doc["records"], [safety.UTF8_NOTE] if replaced else [], counts)
             self._unknowns(em, doc.get("unknowns"), digest, [safety.UTF8_NOTE] if replaced else [], counts)
@@ -499,7 +510,9 @@ class _Rea(_Lane):
                                 ("names", "{} records were skipped: their operation is not a name that can be stored"),
                                 ("keys", "{} keys of results held a credential-like string or repeated another and "
                                          "were not recorded"),
-                                ("links", "{} records had more links than are kept")):
+                                ("links", "{} records had more links than are kept"),
+                                ("repeats", "{} records or unknowns repeat the key of an earlier one and carry a "
+                                            "number")):
                 if counts[name]:
                     em.note(text_.format(counts[name]), force=True)
 
@@ -588,56 +601,50 @@ class _Rea(_Lane):
                 "limitations": kept + [NOTE] + lims + ([evidence.DATA_TRIMMED] if result.cut else [])}
 
     def _records(self, em, records, extra, counts):
-        wanted = set()  # the rea ids some record links to
-        for record in records:
-            em.budget.check_time()
-            listed = record.get("evidence_links") if isinstance(record, dict) else None
-            for i, entry in enumerate(listed if isinstance(listed, list) else []):
-                if not i % 1024:
-                    em.budget.check_time()
-                entry = entry.get("evidence_id") if isinstance(entry, dict) else entry
-                if isinstance(entry, str):
-                    wanted.add(entry)
-        ids = {}  # rea id -> our id: the first pass keeps only these
-        for record in records:
-            em.budget.check_time()
-            own = record.get("evidence_id") if isinstance(record, dict) else None
-            if not isinstance(own, str) or own not in wanted or own in ids:
-                continue
-            args = self._record(em, record, dict.fromkeys(counts, 0))
-            if not args:
-                continue
-            source = {"artifact": args["artifact"], "path": args["path"], "line": None, "offset": args["offset"],
-                      "digest": args["digest"], "excerpt": None}
-            try:
-                made = evidence.make_record("S-rea", args["kind"], args["key"], args["claim"], args["basis"], source,
-                                            by=self.BY)
-            except (ValueError, TypeError):
-                continue
-            ids[own] = made["id"]
-        for i, record in enumerate(records):
-            em.budget.check_time()
-            args = self._record(em, record, counts)
-            if not args:
-                if args is None:
-                    counts["records"] += 1
-                em.skip(f"records[{i}]", "malformed")
-                continue
-            links, dropped = self._links(em, record.get("evidence_links"), ids, counts)
-            em.emit(args["kind"], args["key"], args["claim"], path=args["path"], digest=args["digest"],
-                    basis=args["basis"], offset=args["offset"], artifact=args["artifact"], data=args["data"],
-                    limitations=args["limitations"] + dropped + extra, coverage="unknown", links=links)
+        """Two passes: every record is emitted, then linked to the records that were stored."""
+        keys, ids, linked = {}, {}, []  # our keys so far; rea id -> our id; (our id, what the record links to)
+        try:
+            for i, record in enumerate(records):
+                em.budget.check_time()
+                args = self._record(em, record, counts)
+                if not args:
+                    if args is None:
+                        counts["records"] += 1
+                    em.skip(f"records[{i}]", "malformed")
+                    continue
+                key = _numbered(keys, args["kind"], args["key"], counts)
+                made = em.emit(args["kind"], key, args["claim"], path=args["path"], digest=args["digest"],
+                               basis=args["basis"], offset=args["offset"], artifact=args["artifact"],
+                               data=args["data"], limitations=args["limitations"] + extra, coverage="unknown")
+                if made is None:
+                    continue
+                own = record.get("evidence_id")
+                if isinstance(own, str):
+                    ids.setdefault(own, made)
+                if record.get("evidence_links") is not None:
+                    linked.append((made, record["evidence_links"]))
+        finally:  # a Stop too: what was stored is linked among itself
+            self._link(em, linked, ids, counts)
 
-    def _links(self, em, listed, ids, counts):
+    def _link(self, em, linked, ids, counts):
+        """The emitter takes a record's links with the record, before it can be known which records are stored (one is
+        refused when it names a folder of this machine); so they are set here, on the records it holds. A record the
+        cap of its kind removes when the study ends is the engine's."""
+        ids = {own: made for own, made in ids.items() if made in em.records}
+        for made, listed in linked:
+            record = em.records.get(made)
+            if record is None:
+                continue
+            links, dropped = self._links(listed, ids, counts)
+            record["links"] = links
+            record["limitations"] += [x for x in dropped if x not in record["limitations"]]
+
+    def _links(self, listed, ids, counts):
         """(our ids, limitations) of a record's evidence_links (the second pass)."""
-        if listed is None:
-            return [], []
         if not isinstance(listed, list):
             return [], [BAD_LINK]
         links, dropped, more = {}, {}, 0
-        for i, entry in enumerate(listed):
-            if not i % 1024:
-                em.budget.check_time()
+        for entry in listed:  # in memory already: bounded by the file, and run when the time is up too
             if isinstance(entry, dict):
                 entry = entry.get("evidence_id")
             if not isinstance(entry, str):
@@ -665,6 +672,7 @@ class _Rea(_Lane):
             counts["unknowns"] += 1
             em.skip("unknowns", "malformed")
             return
+        keys = {}
         for i, unknown in enumerate(unknowns):
             em.budget.check_time()
             item = unknown if isinstance(unknown, dict) else {}
@@ -673,6 +681,7 @@ class _Rea(_Lane):
                 counts["unknowns"] += 1
                 em.skip(f"unknowns[{i}]", "malformed")
                 continue
+            key = _numbered(keys, "rea.unknown", key, counts)
             em.emit("rea.unknown", key, question, path=".", digest=digest, basis="inferred",
                     data={"severity": _label(item.get("severity"), 40), "status": _label(item.get("status"), 40)},
                     limitations=[NOTE] + extra, coverage="unknown")

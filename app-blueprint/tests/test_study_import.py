@@ -1645,6 +1645,63 @@ class TokenPathTest(Project):
         self.assertIn("sent to https://api.telegram.org/{id}/sendMessage twice", self.stored())
 
 
+def nowhere(n, **over):
+    """A rea record without a location, over a named artifact of a known digest: its claim is not part of its id."""
+    return rec(n, **dict({"locations": [], "subject": {"name": "App.exe", "identity": {"sha256": SHA}}}, **over))
+
+
+class RepeatedRecordTest(Project):
+    """Results that share a key stay apart, and a link never points at nothing (PR #33, M4)."""
+
+    def test_a_repeated_key_is_numbered_in_bundle_order(self):
+        records = [nowhere(1, result={"hits": 3}), nowhere(2, result={"hits": 0}), rec(3, links=["ev-2"])]
+        records.append(nowhere(4, result={"hits": 7}))
+        study, got = self.rea(records, [{"unknown_id": "u", "question": "a"}, {"unknown_id": "u", "question": "b"}])
+        got = by_kind(got)
+        ours = got["rea.list-strings"]
+        self.assertEqual({k: r["data"]["result"] for k, r in ours.items() if "App" in k},
+                         {"list_strings:App.exe": {"hits": 3}, "list_strings:App.exe#2": {"hits": 0},
+                          "list_strings:App.exe#3": {"hits": 7}})
+        self.assertEqual(ours["list_strings:3"]["links"], [ours["list_strings:App.exe#2"]["id"]])
+        self.assertEqual({k: r["claim"] for k, r in got["rea.unknown"].items()}, {"u": "a", "u#2": "b"})
+        self.assertIn("3 records or unknowns repeat the key of an earlier one and carry a number",
+                      study["coverage"]["notes"])
+
+    def test_a_long_key_keeps_its_number(self):
+        op = "o" * 80
+        _, got = self.rea([nowhere(i, operation=op, subject={"name": "n" * 200}) for i in (1, 2)])
+        keys = sorted(r["key"] for r in got)
+        self.assertEqual([len(k) <= evidence.KEY_MAX for k in keys], [True, True])
+        self.assertEqual(sum(k.endswith("#2") for k in keys), 1)
+
+    def test_a_link_to_a_record_that_was_refused_is_dropped(self):
+        real = engine.Emitter.emit
+
+        def refusing(em, kind, key, *args, **kw):  # as the guard for a folder of this machine answers
+            return None if key == "list_strings:1" else real(em, kind, key, *args, **kw)
+
+        with mock.patch.object(engine.Emitter, "emit", refusing):
+            _, got = self.rea([rec(1), rec(2, links=["ev-1"])])
+        self.assertEqual([(r["key"], r["links"]) for r in got], [("list_strings:2", [])])
+        self.assertEqual(got[0]["limitations"], [NOTE, "link ev-1 not in this bundle; dropped"])
+
+    def test_a_stop_links_what_was_read(self):
+        real, calls = importers._Rea._record, []
+
+        def stopping(lane, em, record, counts):
+            calls.append(1)
+            if len(calls) > 2:
+                raise safety.Stop("time-limit")
+            return real(lane, em, record, counts)
+
+        with mock.patch.object(importers._Rea, "_record", stopping):
+            study, got = self.rea([rec(1), rec(2, links=["ev-1", "ev-3"]), rec(3)])
+        got = {r["key"]: r for r in got}
+        self.assertEqual(study["coverage"]["stoppedBy"], "time-limit")
+        self.assertEqual(got["list_strings:2"]["links"], [got["list_strings:1"]["id"]])
+        self.assertEqual(got["list_strings:2"]["limitations"], [NOTE, "link ev-3 not in this bundle; dropped"])
+
+
 def _texts(value):
     if isinstance(value, str):
         yield value
@@ -1704,8 +1761,8 @@ class TimeCheckTest(Project):
 PLACES = {"capture._har": 1, "capture._secrets": 1, "capture._step_requests": 1, "capture._steps": 2,
           "capture._strings": 1, "capture.clean": 1, "capture.learn": 2,
           "capture.query_names": 1, "capture.typed_segments": 1,
-          "importers._facts": 1, "importers._found": 1, "importers._links": 1, "importers._modules": 1, "importers._node": 1,
-          "importers._record": 2, "importers._records": 4, "importers._strings": 1, "importers._unknowns": 1,
+          "importers._facts": 1, "importers._found": 1, "importers._modules": 1, "importers._node": 1,
+          "importers._record": 2, "importers._records": 1, "importers._strings": 1, "importers._unknowns": 1,
           "importers.endpoints": 2, "importers.read": 1, "importers.smali": 1, "importers.source": 1,
           "importers.name": 1, "importers.object": 1, "importers.walk": 1, "importers.yml": 1}
 
@@ -1775,7 +1832,7 @@ class SweepTest(Project):
     def test_the_documents_hold_every_key_the_modules_read(self):
         named = self.names(CAPTURE_FULL) | self.names(HAR_FULL) | self.names(REA_FULL)
         # read from the engine's own study record, not from a foreign file
-        mine = {"skipped", "truncated", "stoppedBy", "own", "name", "id", "evidence", "secrets", "folder"}
+        mine = {"skipped", "truncated", "stoppedBy", "own", "name", "id", "evidence", "secrets", "folder", "repeats"}
         # the modules' own tables: counts, state, folder names, limits
         mine |= {"urls", "java", "kotlin", "literals", "repeat", "shapes", "query", "packages", "resources", "key",
                  "textBytes", "captureBytes", "reaBundleBytes",
