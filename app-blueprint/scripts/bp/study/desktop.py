@@ -351,7 +351,7 @@ class _File:
     def secret(self, start, end):
         """True when [start, end) of the text touches a credential-like string of the whole text."""
         if self._spans is None:
-            self._spans = safety.Prepared(self.text)._secret_spans()
+            self._spans = safety.Prepared(self.text).secret_spans()
             self._ends = [e for _, e, _ in self._spans]
         k = bisect.bisect_right(self._ends, start)
         return k < len(self._spans) and self._spans[k][0] < end
@@ -361,7 +361,7 @@ class _File:
         if "\\" in value or value[:5].lower() == "file:" or (value[1:2] in (":", "|") and value[2:3] == "/"
                                                               and value[:1].isalpha()):
             return True
-        return "/" in value and evidence.machine_path(self.lane.root, value)
+        return "/" in value and evidence.machine_path(self.lane.root, value, folders=self.lane.target.folders)
 
     def leave(self, why, count=1):
         self.lane.left[why] += count
@@ -732,7 +732,7 @@ def _package(f, preloads):
         f.secrets(*([] if decoded is None else [decoded]))
     if not isinstance(doc, dict):
         raise ValueError("package.json is not an object")
-    held = [t[s:e] for t in (f.text, decoded) for s, e, _ in safety.Prepared(t)._secret_spans()]
+    held = [t[s:e] for t in (f.text, decoded) for s, e, _ in safety.Prepared(t).secret_spans()]
 
     def clean(value, most=NAME_MAX):
         """value when it may be stored as a name; else None, counted."""

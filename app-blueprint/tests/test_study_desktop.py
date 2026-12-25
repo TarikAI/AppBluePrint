@@ -1008,7 +1008,8 @@ class PageTest(Project):
 
 # ------------------------------------------------------------------------------------------------ privacy
 
-SECRETS = {name: value for name, value in FT.SECRETS.items()}
+PASSWORD = "Planted" + "Pass" + "word77"
+SECRETS = dict(FT.SECRETS, **{"url-password": "https" + "://svc:" + PASSWORD + "@" + "db.example.test"})
 PEM_LINE = next(line for line in SECRETS["private-key"].split("\n") if "-----" not in line)
 
 
@@ -1016,6 +1017,8 @@ def pieces(name):
     """What of a secret must never be stored: a private key's body line, else the whole value and its tail."""
     if name == "private-key":
         return [PEM_LINE]
+    if name == "url-password":
+        return [PASSWORD]
     value = SECRETS[name].split(" ")[-1]
     return [value, value[-12:]]
 
@@ -1034,7 +1037,7 @@ class PrivacyTest(Project):
             window(f"preload: {q}{secret}{q}"), window(f"preload: path.join(__dirname, {q}{secret}{q}, 'p.js')"),
             f"nodeIntegration: true, /* {secret} */ x; ipcMain.on('beside'); // {secret}",
             f"require('electron-updater/{js}')"])
-        flat = secret.replace("\n", " ").replace("/", "_")
+        flat = secret.replace("\n", " ").replace("/", "_").replace(PASSWORD, "x")  # no pattern knows it in a file name
         return {"package.json": json.dumps({"name": secret, "version": secret, "main": secret,
                                             "dependencies": {secret: "1", "good": secret}}),
                 "m.js": script, f"{flat[:200]}.js": "ipcMain.on('named')",
@@ -1157,9 +1160,7 @@ class PrivacyTest(Project):
         self.assertNotIn(EMAIL, self.stored())
 
     def test_no_folder_of_this_machine_is_stored(self):
-        # a folder directly below the root (/tmp, /root) is not one evidence.machine_path knows
-        folders = [self.root] + [f for f in (Path(tempfile.gettempdir()), Path.home()) if len(f.parts) > 2]
-        for i, folder in enumerate(folders):
+        for i, folder in enumerate((self.root, Path(tempfile.gettempdir()), Path.home())):
             for form in (folder.as_posix(), str(folder), folder.as_posix().upper()):
                 quoted = form.replace("\\", "\\\\")
                 text = (f"ipcMain.on('{quoted}/x'); ipcMain.on('see {quoted}/x'); "
@@ -1173,6 +1174,17 @@ class PrivacyTest(Project):
                 found = leaks(self.stored(), machine)
                 self.assertEqual(found, [], f"{i} {form}")
         self.assertTrue(leaks(self.stored() + str(self.root), machine_strings(self.root)))
+
+    def test_the_studied_folder_is_no_name(self):
+        target = self.tmp / "in/own app"
+        self.put("own app/resources/app/package.json", package())
+        self.put("own app/resources/app/m.js", f"ipcMain.on('see {target.as_posix()}/x'); ipcMain.on('ok')")
+        other = "/nowhere/at-all"  # the home and the temp folder of this machine may hold the target: not here
+        with mock.patch.object(tempfile, "gettempdir", return_value=other), \
+                mock.patch("os.path.expanduser", return_value=other), \
+                mock.patch.dict("os.environ", {"TEMP": "", "TMP": ""}):
+            cov, records, _ = run_lane(target)
+        self.assertEqual((keys(records, "desktop.ipc"), cov["notes"]), (["ok"], [desktop.LEFT["local"].format(1)]))
 
     def test_nothing_of_the_target_folder_is_stored(self):
         FA.make_asar(self.tmp / "in/app/resources/app.asar", FA.ELECTRON_FILES, unpacked=["preload.js"])
