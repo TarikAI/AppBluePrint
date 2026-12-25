@@ -1304,7 +1304,7 @@ class SecondRoundTest(Project):
 
     def test_a_link_part_that_is_not_one_gives_no_link(self):
         secret = "admin:" + PASSWORD
-        bad = ['android:scheme="https://%s@h.test/x?token=%s"' % (secret, QUERY), 'android:scheme="%s"' % EMAIL,
+        bad = ['android:scheme="https://%s' '@h.test/x?token=%s"' % (secret, QUERY), 'android:scheme="%s"' % EMAIL,
                'android:scheme="a b"', 'android:scheme="s" android:host="%s"' % secret,
                'android:scheme="s" android:host="h/x"',
                'android:scheme="s" android:host="h" android:path="//%s@localhost/x"' % secret,
