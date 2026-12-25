@@ -2506,11 +2506,8 @@ class StatementTimeTest(ChildProject):
         for error, want in ((safety.Stop("time-limit"), ("limit", datafiles.SLOW_NOTE)),
                             (MemoryError(), ("limit", datafiles.MEMORY_NOTE)),
                             (safety.Skip("malformed"), ("malformed", None))):
-            out, given = argparse.Namespace(buffer=io.BytesIO()), argparse.Namespace(buffer=io.BytesIO(b"a.db"))
-            with mock.patch.object(datafiles, "_schema_here", side_effect=error), \
-                    mock.patch.object(datafiles.sys, "stdin", given), mock.patch.object(datafiles.sys, "stdout", out):
-                datafiles._serve("5")
-            answer = json.loads(out.buffer.getvalue())
+            with mock.patch.object(datafiles, "_schema_here", side_effect=error):
+                answer = json.loads(datafiles._serve("a.db", "5"))
             self.assertEqual((answer["skip"], answer["note"]), want)
 
     def test_the_heap_limit_and_long_statements_in_the_child(self):
@@ -2691,6 +2688,209 @@ class ChildAnswerTest(ChildProject):
             return      # Windows without the right to make one
         self.study(folder, replace=True)
         self.assertEqual(self.records(), [])
+
+
+def spellings(folder):
+    """A folder of this machine as it may stand in a text, in the spellings of its own system."""
+    out = [str(folder), folder.as_posix()]
+    if folder.drive:
+        rest = folder.as_posix()[2:]
+        out += [f"/{folder.drive[0].lower()}{rest}", f"/mnt/{folder.drive[0].lower()}{rest}"]
+    return out
+
+
+class CompareFolderTest(CompareBase):
+    """C1: compare builds its own records, so it has to look for folders of this machine itself."""
+
+    PLAIN = "GET /users/public reads /etc/hosts"
+
+    def folders(self):
+        return [s for folder in (self.root, Path.home()) for s in spellings(folder)]
+
+    def compared(self, first, second, behaviours=()):
+        for sid, records in (("S-a", first), ("S-b", second)):
+            self.make(sid, records)
+        if behaviours:
+            self.behaviours("S-b", list(behaviours))
+        out = self.compare(replace=True)
+        records = self.records("S-a-vs-b")
+        stored = "".join(json.dumps([r["key"], r["claim"], r["data"], r["source"], r["limitations"]])
+                         for r in records)
+        stored += json.dumps(self.study_json("S-a-vs-b"))
+        stored += "\n".join(x for x in out.splitlines() if not x.startswith("Every record: "))  # the command to type
+        for spelling in self.folders():
+            for form in walk_strings(spelling):
+                self.assertNotIn(form, stored)
+        return records, self.study_json("S-a-vs-b")["coverage"]
+
+    def left_out(self, records, coverage, count, kind):
+        note = (f"{count} record{'s' if count > 1 else ''} that named a folder of this machine "
+                f"{'were' if count > 1 else 'was'} not stored")
+        self.assertIn(note, coverage["notes"])
+        self.assertEqual(coverage["missing"], [kind])
+        self.assertTrue(compare._incomplete({"coverage": coverage})[1])
+
+    def test_a_behaviour_that_names_a_folder_is_left_out(self):
+        fact = [("data.table", "ok", "a.db", {})]
+        plain = {"id": "B-0", "trigger": {"kind": "api", "key": self.PLAIN}, "given": "a", "when": "b", "then": "c"}
+        for folder in self.folders():
+            for field in ("key", "given", "when", "then", "mustNot", "status"):
+                bad = {"id": "B-1", "trigger": {"kind": "ui", "key": "open"}, "given": "a", "when": "b", "then": "c"}
+                value = f"see {folder}/doc"
+                if field == "key":
+                    bad["trigger"]["key"] = value
+                else:
+                    bad[field] = value
+                records, coverage = self.compared(fact, fact, [plain, bad])
+                self.assertEqual([(r["key"], r["coverage"]) for r in records],
+                                 [("api " + self.PLAIN, "partial")], (folder, field))
+                self.left_out(records, coverage, 1, "behaviour")
+
+    def test_a_stored_record_that_names_a_folder_is_left_out(self):
+        home = Path.home().as_posix()
+
+        def forged(**changes):
+            record = evidence.make_record("S-b", "data.table", "zz", "A claim.", "observed",
+                                          {"artifact": "a", "path": "a.db", "line": None, "offset": None,
+                                           "digest": "sha256:" + "a" * 64, "excerpt": None}, {}, by="agent:t")
+            record["source"].update(changes.pop("source", {}))
+            record.update(changes)
+            return record
+
+        kept = [("data.table", "plain", "a.db", {"v": self.PLAIN}), ("data.view", "v", "a.db", {})]
+        for bad in (forged(key=f"{home}/x"), forged(data={"a": [{"b": f"in {home}"}]}), forged(data={home: 1}),
+                    forged(source={"excerpt": f"x = '{home}/y'"}), forged(source={"excerpt": "y" * 400 + " " + home}),
+                    forged(key="z" * 400 + " " + home),    # past the cut of a key
+                    forged(data={"v": "x" * 5000 + " " + home}),    # past what data keeps
+                    forged(data={"v": "in " + str(self.root)[:-2]}, limitations=[evidence.DATA_TRIMMED])):
+            records, coverage = self.compared([], kept + [bad])
+            self.assertEqual(sorted((r["key"], r["coverage"]) for r in records),
+                             [("data.table plain", "partial"), ("data.view v", "complete")], bad)
+            self.left_out(records, coverage, 1, "data.table")
+            # the same record on the side that is removed, and as the old half of a change
+            records, coverage = self.compared(kept + [bad], [])
+            self.assertEqual(len(records), 2)
+        same = forged(data={"v": "new"})
+        records, coverage = self.compared([forged(data={"v": home})], [same])
+        self.assertEqual(records, [])
+        self.left_out(records, coverage, 1, "data.table")
+
+    def test_a_comparison_without_folders_leaves_nothing_out(self):
+        records, coverage = self.compared([], [("data.table", self.PLAIN, "a.db", {"v": "x" * 5000})])
+        self.assertEqual((len(records), coverage["missing"]), (1, []))
+        self.assertFalse(any("folder of this machine" in n for n in coverage["notes"]))
+
+    def test_notes_that_are_not_a_list_count_as_unread(self):
+        for notes, unread in (([], False), (None, True), ("x", True), ({}, True)):
+            coverage = dict(evidence.empty_coverage(), notes=notes)
+            self.assertEqual(compare._incomplete({"coverage": coverage}), (False, unread), notes)
+
+
+class ChildEndTest(ChildProject):
+    """The child's answer is not the end of it, and the child ends itself."""
+
+    def test_a_child_that_answers_and_then_hangs(self):
+        path = self.sql("a.db", "CREATE TABLE t (a)")
+        good = json.dumps({"rows": [ChildAnswerTest.ROW], "left": None})
+        say = f"import os, time\nos.write(1, {good.encode()!r})\n"
+        for code, stopped, keys in ((say + "time.sleep(60)", "time-limit", []),
+                                    (say + "os.close(1)\ntime.sleep(60)", "time-limit", []),
+                                    (say + "os.close(1)\ntime.sleep(1.5)", None, ["t"])):
+            started = time.monotonic()
+            with mock.patch.object(datafiles, "_CHILD", code):
+                study = self.study(path, replace=True, time_limit=6)
+            self.assertEqual((study["coverage"]["stoppedBy"], self.keys("data.table")), (stopped, keys), code)
+            self.assertLess(time.monotonic() - started, 30)
+
+    def test_an_interpreter_that_is_not_an_absolute_path_is_not_started(self):
+        for executable in ("python", os.path.join("bin", "python"), "", None):
+            with mock.patch.object(datafiles.sys, "executable", executable), \
+                    mock.patch.object(datafiles.subprocess, "Popen") as popen, self.assertRaises(safety.Skip) as cm:
+                _SCHEMA(self.tmp / "a.db", safety.Budget())
+            popen.assert_not_called()
+            self.assertEqual(cm.exception.note, datafiles.NO_CHILD_NOTE)
+
+    def start(self, path, seconds, prelude=""):
+        child = subprocess.Popen([sys.executable, "-I", "-B", "-c", prelude + datafiles._CHILD, str(core.TOOL_HOME),
+                                  str(seconds)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL)
+        self.addCleanup(child.communicate)
+        self.addCleanup(child.kill)
+        child.stdin.write(os.fsencode(path) + b"\0")
+        child.stdin.flush()
+        return child
+
+    def slow(self):
+        kind, sql = slow_statements()[0]
+        return one_statement_db(self.tmp / "slow.db", kind, "u", sql)
+
+    def test_the_child_ends_itself_at_its_deadline(self):
+        started = time.monotonic()
+        child = self.start(self.slow(), 2)      # inside one statement: nothing but the timer can end it
+        self.assertEqual(child.wait(40), datafiles.CHILD_LATE)
+        self.assertLess(time.monotonic() - started, 25)
+
+    def test_the_child_ends_when_its_input_closes(self):
+        beat = self.tmp / "beat"
+        prelude = ("import threading, time\ndef beat():\n    while True:\n"
+                   f"        open({str(beat)!r}, 'a').write('.')\n        time.sleep(0.1)\n"
+                   "threading.Thread(target=beat, daemon=True).start()\n")
+        child = self.start(self.slow(), 600, prelude)
+        deadline = time.monotonic() + 30
+        while not beat.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        time.sleep(2)       # by now it is parsing
+        self.assertIsNone(child.poll())
+        child.stdin.close()
+        self.assertEqual(child.wait(20), 2)
+
+    def test_no_child_is_left_when_the_study_is_killed_hard(self):
+        beat = self.tmp / "beat"
+        prelude = ("import threading, time\ndef beat():\n    while True:\n"
+                   f"        open({str(beat)!r}, 'a').write('.')\n        time.sleep(0.1)\n"
+                   "threading.Thread(target=beat, daemon=True).start()\n")
+        parent = ("import sys; sys.path.insert(0, sys.argv[1]); from bp.study import datafiles, safety; "
+                  f"datafiles._CHILD = {prelude!r} + datafiles._CHILD; "
+                  "datafiles._schema(sys.argv[2], safety.Budget({'timeLimit': 600}))")
+        process = subprocess.Popen([sys.executable, "-c", parent, str(core.TOOL_HOME), str(self.slow())],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        deadline = time.monotonic() + 60
+        while not beat.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        time.sleep(2)
+        process.kill()
+        process.wait()
+        time.sleep(3)
+        size = beat.stat().st_size
+        time.sleep(3)
+        self.assertEqual(beat.stat().st_size, size)
+
+    def test_every_path_makes_an_address_that_opens_it(self):
+        names = ["a#b.db", "a%41.db", "a b & c.db", "é \U0001F600.db", "a;b=c.db", "a'b.db", "[x].db"]
+        names += [] if os.name == "nt" else ["a?b.db", "a\\b.db", "a:b.db"]
+        for n, name in enumerate(names):
+            path = self.tmp / f"d {n} #%" / name
+            path.parent.mkdir()
+            con = sqlite3.connect(str(path))
+            con.execute("CREATE TABLE t (a)")
+            con.close()
+            rows, _ = datafiles._schema_here(path, safety.Budget())
+            self.assertEqual([row[1] for row in rows], ["t"], name)
+            self.assertEqual(_SCHEMA(path, safety.Budget()), (rows, None), name)
+            self.assertEqual(sorted(p.name for p in path.parent.iterdir()), [name])
+        self.assertTrue(datafiles._uri("/x?y").startswith("file:///x%3Fy?mode=ro"))
+        self.assertTrue(datafiles._uri("//server/share/a.db").startswith("file:////server/share/a.db?"))
+
+    def test_the_child_does_not_load_what_it_does_not_need(self):
+        path = self.sql("a.db", "CREATE TABLE t (a)")
+        check = datafiles._CHILD.replace("datafiles._child(", "assert 'urllib.request' not in sys.modules; "
+                                         "datafiles._child(")
+        self.assertNotEqual(check, datafiles._CHILD)
+        with mock.patch.object(datafiles, "_CHILD", check):
+            self.study(path)
+        self.assertEqual(self.keys("data.table"), ["t"])
 
 
 class SkippedSecretTest(CompareBase):

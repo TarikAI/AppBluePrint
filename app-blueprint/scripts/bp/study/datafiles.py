@@ -29,7 +29,6 @@ import sys
 import threading
 import time
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from bp import core, evidence
@@ -79,7 +78,9 @@ STOPPED_KEPT = 2000             # records of an unfinished file still stored onc
 COLUMN_TOKENS = 100             # tokens kept of one column definition
 # the child that reads a schema: isolated, told where the tool is and the seconds left
 _CHILD = ("import sys; sys.path.insert(0, sys.argv[1]); from bp.study import datafiles; "
-          "datafiles._serve(sys.argv[2])")     # the database's path comes on standard input
+          "datafiles._child(sys.argv[2])")     # the database's path comes on standard input
+CHILD_LATE = 75                 # exit status of a child that ended itself at its deadline
+CHILD_GRACE = 2.0               # seconds after the time given: the study's process normally kills it first
 CHILD_ENVIRONMENT = ("SYSTEMROOT", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")  # what starting Python itself may need
 NESTING_MAX = 64                # proto blocks
 
@@ -218,7 +219,7 @@ class _File:
         self.capped = False         # one of the tool's limits, not damage
         self.records = []
         self.seen = set()
-        self.skipped_as = None      # (reason, note) of a file that is a skip and still has records
+        self.skipped_as = None      # the reason of a file that is a skip and still has records
         self.secret_records = 0     # the first of the records: stored however the file ends
 
     def partial(self, limitation, cap=False):
@@ -271,7 +272,7 @@ class _File:
                     self._cut_short(rid)
             raise
         if self.skipped_as:
-            return self.skipped_as[0]
+            return self.skipped_as
         if records or self.coverage == "complete":
             return None
         return "limit" if self.capped else "malformed"
@@ -376,15 +377,17 @@ def _columns(sql, hidden):
 
 
 def _uri(path):
+    """The address SQLite opens the file by. Built here: urllib.request is a large part of the child's start."""
     text = str(path)
     if text.startswith("\\\\?\\") and not text.startswith("\\\\?\\UNC\\"):
         text = text[4:]
-    try:
-        url = urllib.request.pathname2url(text)
-    except UnicodeError:  # a name that is not valid Unicode (Linux): its bytes, percent-encoded
-        url = urllib.parse.quote(text.encode("utf-8", "surrogateescape"))
-    if url.startswith("//") and not url.startswith("///"):  # a UNC path: keep the server out of the URI's authority
-        url = "//" + url
+    if os.name == "nt":
+        text = text.replace("\\", "/")
+    url = urllib.parse.quote(os.fsencode(text), safe="/:")
+    if url.startswith("/"):
+        url = "//" + url        # an empty authority: "file:///x", and "file:////server/share" for a UNC path
+    elif os.name == "nt" and url[1:2] == ":":
+        url = "///" + url
     return "file:" + url + "?mode=ro&immutable=1"
 
 
@@ -423,9 +426,8 @@ def _limit_memory(con):
         raise safety.Skip("limit", NO_HEAP_NOTE)
 
 
-def _serve(seconds):
-    """The child of _schema: one database, its path on standard input, the answer as JSON on standard output."""
-    path = os.fsdecode(sys.stdin.buffer.read())
+def _serve(path, seconds):
+    """What the child answers for one database, as JSON bytes."""
     try:
         rows, left = _schema_here(path, safety.Budget({"timeLimit": float(seconds)}))
         answer = {"rows": rows, "left": left}
@@ -435,7 +437,38 @@ def _serve(seconds):
         answer = {"skip": "limit", "note": SLOW_NOTE}
     except MemoryError:
         answer = {"skip": "limit", "note": MEMORY_NOTE}
-    sys.stdout.buffer.write(json.dumps(answer, ensure_ascii=False).encode("utf-8"))
+    return json.dumps(answer, ensure_ascii=False).encode("utf-8")
+
+
+def _orphaned():
+    """End the child when its standard input closes: the study's process closes it only after the child is gone, so
+    that process has ended."""
+    with contextlib.suppress(OSError):
+        while os.read(0, 1 << 16):
+            pass
+    os._exit(2)
+
+
+def _child(seconds):
+    """The child of _schema: the database's path on standard input, up to a NUL; the answer on standard output. It also
+    ends by itself, when the study's process is gone or a little after the time it was given, also while SQLite is
+    inside one statement."""
+    given = bytearray()
+    while b"\0" not in given:
+        chunk = os.read(0, 1 << 16)
+        if not chunk:
+            os._exit(2)
+        given += chunk
+    late = threading.Timer(float(seconds) + CHILD_GRACE, os._exit, (CHILD_LATE,))
+    late.daemon = True
+    late.start()
+    threading.Thread(target=_orphaned, daemon=True).start()
+    try:
+        sys.stdout.buffer.write(_serve(os.fsdecode(bytes(given[:given.index(0)])), seconds))
+        sys.stdout.buffer.flush()
+    except BaseException:
+        os._exit(1)
+    os._exit(0)     # not the normal way out: a thread is still reading standard input
 
 
 def _exchange(child, payload, out):
@@ -443,8 +476,7 @@ def _exchange(child, payload, out):
     that is how the read has a time limit on every system."""
     with contextlib.suppress(OSError):      # the child may be gone already
         child.stdin.write(payload)
-    with contextlib.suppress(OSError):
-        child.stdin.close()
+        child.stdin.flush()     # and left open: the child ends when it closes
     with contextlib.suppress(OSError, ValueError, MemoryError):
         while len(out) <= OUTPUT_MAX:
             chunk = child.stdout.read1(min(1 << 16, OUTPUT_MAX + 1 - len(out)))
@@ -472,9 +504,10 @@ def _answer(data):
 def _schema(path, budget):
     """What _schema_here returns, always from another process: SQLite calls no progress handler while it parses one
     statement, so only a process that can be killed holds the time limit. That process is killed when the study's time
-    runs out. It starts nothing itself, so killing it is enough: no other program is run, and none by a bare name, which Windows would look for in the current folder
-    first. The interpreter by its full path, isolated, no shell, next to no environment, the folder of Python's own
-    library as its working folder, and nothing of the target on the command line: the path goes on standard input."""
+    runs out. It starts nothing itself, so killing it is enough: no other program is run, and none by a bare name, which
+    Windows would look for in the current folder first. The interpreter by its full path, isolated, no shell, next to no
+    environment, the folder of Python's own library as its working folder, and nothing of the target on the command
+    line: the path goes on standard input."""
     budget.check_time()
     left = min(max(budget.limits["timeLimit"] - (budget.clock() - budget.started), 0.001), 86_400)
     environment = {name: os.environ[name] for name in CHILD_ENVIRONMENT if name in os.environ}
@@ -488,7 +521,7 @@ def _schema(path, budget):
     except (OSError, ValueError):
         raise safety.Skip("limit", NO_CHILD_NOTE) from None
     out, began = bytearray(), time.monotonic()
-    reader = threading.Thread(target=_exchange, args=(child, os.fsencode(os.path.abspath(path)), out), daemon=True)
+    reader = threading.Thread(target=_exchange, args=(child, os.fsencode(os.path.abspath(path)) + b"\0", out), daemon=True)
     try:
         reader.start()
         reader.join(left)
@@ -511,6 +544,8 @@ def _schema(path, budget):
             for pipe in (child.stdin, child.stdout):
                 with contextlib.suppress(OSError):
                     pipe.close()
+    if child.returncode == CHILD_LATE:
+        raise safety.Stop("time-limit")
     try:
         if child.returncode:
             raise ValueError("the child failed")
@@ -868,7 +903,7 @@ def _plist_records(f, source, root):
     if cut and len(found) <= PLIST_PATHS:   # how many are not recorded cannot be said
         f.partial(STEPS_NOTE, cap=True)
         if len(found) < PLIST_PATHS:
-            f.skipped_as = ("limit", STEPS_NOTE)
+            f.skipped_as = "limit"
     if deeper:
         f.partial(safety.deeper_note(PLIST_DEPTH), cap=True)
     if len(found) > PLIST_PATHS:
@@ -1254,7 +1289,7 @@ def run(target, em, opts):
                 reason = reading[0].flush() if reading else None
                 if reason is None:
                     continue
-                note = reading[0].skipped_as[1] if reading[0].skipped_as else None
+                note = None
             except safety.Stop:
                 if reading:     # what the file gave before the study stopped is stored, and says so
                     reading[0].partial(STOPPED_NOTE, cap=True)

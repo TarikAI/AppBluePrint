@@ -110,8 +110,12 @@ def _source(rec):
             "excerpt": excerpt if isinstance(excerpt, str) else None}
 
 
+CUT_NOTES = {evidence.KEY_CUT, evidence.CLAIM_CUT, evidence.DATA_TRIMMED}     # a record whose texts end in a cut
+LEFT_OUT_LIMITATION = "a difference of this kind named a folder of this machine and was left out"
+
+
 def _facts(root, study):
-    """({(kind, key, path): [(canonical data, id, data, source)]}, lines that could not be used, the paths of files the
+    """({(kind, key, path): [(canonical data, id, data, source, was a text of it cut)]}, lines that could not be used, the paths of files the
     study did not read in full). A study whose count of records differs from what its evidence.jsonl yields is damaged:
     facts that were lost would be reported as removed."""
     sid = study["id"]
@@ -136,7 +140,9 @@ def _facts(root, study):
         if source is None or canonical is None:
             bad += 1
             continue
-        out.setdefault((rec["kind"], rec["key"], source["path"]), []).append((canonical, rec["id"], data, source))
+        lims = rec.get("limitations")
+        cut = isinstance(lims, list) and any(isinstance(x, str) and x in CUT_NOTES for x in lims)
+        out.setdefault((rec["kind"], rec["key"], source["path"]), []).append((canonical, rec["id"], data, source, cut))
     return out, bad, partial
 
 
@@ -208,14 +214,42 @@ def _claim(category, what, a, b):
 
 
 class _Output:
-    """The compare records, under the caps of 6.2: the lowest ids per kind and per study."""
+    """The compare records, under the caps of 6.2: the lowest ids per kind and per study. A record that names a folder
+    of this machine is not stored: compare builds its records itself, so the engine's check never sees them."""
 
-    def __init__(self, study):
+    def __init__(self, study, root):
         self.study = study
+        self.forms = evidence.known_folders(root)
         self.records = {}
+        self.about = {}         # id of a record: the kind of fact it is a difference of
+        self.thin = set()       # the kinds of which a difference was left out
+        self.left_out = 0
         self.refused = 0
 
-    def add(self, kind, key, claim, source, data, limitations, links):
+    def _names_machine(self, values, cut):
+        stack = list(values)
+        while stack:
+            v = stack.pop()
+            if isinstance(v, str):
+                if evidence.names_folder(v, self.forms, cut):
+                    return True
+            elif isinstance(v, dict):
+                stack.extend(v)
+                stack.extend(v.values())
+            elif isinstance(v, list):
+                stack.extend(v)
+        return False
+
+    def add(self, about, cut, kind, key, claim, source, data, limitations, links):
+        """One difference of a fact of the kind `about`. Every text is looked at as it came, before make_record cuts or
+        masks it. cut: a text of one of the two records had been cut."""
+        excerpt = source.get("excerpt")
+        if self._names_machine([key, claim, source.get("path"), data, limitations], cut) \
+                or isinstance(excerpt, str) \
+                and self._names_machine([excerpt], len(excerpt) >= safety.LIMITS["excerpt"] - 1):
+            self.thin.add(about)
+            self.left_out += 1
+            return
         try:
             rec = evidence.make_record(self.study, kind, key, claim, "derived", source, data, limitations,
                                        "partial" if limitations else "complete", links,
@@ -224,8 +258,18 @@ class _Output:
             self.refused += 1
             return
         self.records.setdefault(rec["id"], rec)
+        self.about.setdefault(rec["id"], about)
 
     def finish(self, coverage):
+        for rid, rec in self.records.items():
+            if self.about[rid] in self.thin:        # the list of this kind is not all there
+                rec["coverage"] = "partial"
+                rec["limitations"] = [*rec["limitations"], LEFT_OUT_LIMITATION]
+        coverage["missing"] += sorted(self.thin)
+        if self.left_out:       # the engine's own words, which a later comparison reads (REFUSED_NOTE)
+            one = self.left_out == 1
+            coverage["notes"].append(f"{self.left_out} record{'' if one else 's'} that named a folder of this machine "
+                                     f"{'was' if one else 'were'} not stored")
         cap, total = safety.LIMITS["evidencePerKind"], safety.LIMITS["evidence"]
         by_kind = {}
         for rid in sorted(self.records):
@@ -271,7 +315,7 @@ def _compare(root, a, b, sid):
         if side.bad_behaviours:
             coverage["notes"].append(f"{side.bad_behaviours} behaviour(s) of {study['id']} without a usable trigger "
                                      "were not compared")
-    out = _Output(sid)
+    out = _Output(sid, root)
     unread_files = first.unread_files | second.unread_files
     marked = set()          # the files of which a difference may only be what was not read
 
@@ -291,13 +335,13 @@ def _compare(root, a, b, sid):
         what = f"{kind} {key}"
         links = [r[1] for r in (old, new) if r is not None]
         source = (new or old)[3]
-        out.add(f"compare.{category}", what, _claim(category, what, ida, idb), source,
+        out.add(kind, any(r is not None and r[4] for r in (old, new)), f"compare.{category}", what, _claim(category, what, ida, idb), source,
                 {"before": old[2] if old else None, "after": new[2] if new else None}, limits(category, path),
                 links)
     for category, (kind, key), old, new in _diff(first.behaviours, second.behaviours):
         what = f"{kind} {key}"
         source = {"artifact": ".", "path": None, "line": None, "offset": None, "digest": None, "excerpt": None}
-        out.add(f"compare.behaviour-{category}", what, _claim(category, "the behaviour " + what, ida, idb), source,
+        out.add("behaviour", False, f"compare.behaviour-{category}", what, _claim(category, "the behaviour " + what, ida, idb), source,
                 {"before": old[2] if old else None, "after": new[2] if new else None}, limits(category), [])
     if marked:
         coverage["notes"].append(f"{len(marked)} file(s) with differences: {PARTIAL_FILE_NOTE}")
@@ -322,6 +366,7 @@ def _lines(root, study, records, counts):
                   for key, path, kind in rows[:SHOWN]]
         if len(rows) > SHOWN:
             lines.append(f"  and {len(rows) - SHOWN} more")
+    lines += ["Left out: " + n + "." for n in study["coverage"]["notes"] if REFUSED_NOTE.fullmatch(n)]
     if study["coverage"]["truncated"]:
         lines.append("Truncated: " + TRUNCATED_NOTE + ".")
     lines.append("Every record: " + run_hint(root, f"evidence list --study {study['id']}", "commands/evidence"))
