@@ -684,9 +684,9 @@ class FactsTest(Project):
         self.assertEqual(coverage["notes"], [mobile.ARSC])
 
     def test_endpoints_of_a_dex(self):
-        strings = ["https://planted@a.test/x?key=planted#planted", "http://b.test:8080/a;sid=planted/b", "/api/x?q=planted",
+        strings = ["https://planted@a.test/x?key=planted#planted", "http://b.test:8080/a;sid=planted/b", "/api/x?q=planted",  # scan-private: allow
                    "/v9/y", "/vx/z", "/apix/z", "ftp://c.test/", "https://%s/x", "see https://d.test/x", "https://",
-                   "https://e.test/a sentence", 'https://f.test/"quoted"', "/api/who@mail.example.test/z", "HTTPS://g.test/"]
+                   "https://e.test/a sentence", 'https://f.test/"quoted"', "/api/who@mail.example.test/z", "HTTPS://g.test/"]  # scan-private: allow
         records, coverage = self.lane(apk(strings=strings, types=[]))
         got = by_key(records, "mobile.endpoint")
         self.assertEqual(sorted(got), ["/api/x", "/api/{id}/z", "/v9/y", "http://b.test:8080/a/b", "https://a.test/x"])
@@ -736,7 +736,7 @@ class FactsTest(Project):
                              ({"classes": 1}, "partial", [mobile.SDK_PARTIAL]))
 
     def test_endpoints_of_a_bundle(self):
-        text = ('var a="https://planted@a.test/x?key=planted";var secretish="planted-neighbour";\n\n'
+        text = ('var a="https://planted@a.test/x?key=planted";var secretish="planted-neighbour";\n\n'  # scan-private: allow
                 'b=`/api/${user.id}/z`;c=`/api/${f("planted")}/y`;d="/v1/x";e="/v1/x";g=\'/v2/q;s=planted\';\n'
                 'h=`https://h.test/${a+"planted"}`;i="/v1/x";j="/v3/${k}";')
         records, coverage = self.lane(apk(files={BUNDLE: text}))
@@ -804,10 +804,10 @@ class FactsTest(Project):
                         (4, "data", {f"android:{k}": v for k, v in d.items()}),
                         (4, "action", {"android:name": "android.intent.action.VIEW"}),
                         (4, "category", {"android:name": "android.intent.category.BROWSABLE"})])
-        cases = [(dict(scheme="https", host="u:planted@h.test", path="/x?k=planted"), "https://h.test/x"),
+        cases = [(dict(scheme="https", host="u:planted@h.test", path="/x?k=planted"), "https://h.test/x"),  # scan-private: allow
                  (dict(scheme="https", host="*.h.test", pathPattern="/a/.*;s=planted"), "https://*.h.test/a/.*"),
-                 (dict(scheme="https", host="h.test/planted", pathPrefix="/me@mail.example.test/z"), "https://h.test/{id}/z"),
-                 (dict(scheme="https", host="h.test?planted@x.test"), None), (dict(scheme="a", host="b c"), None),
+                 (dict(scheme="https", host="h.test/planted", pathPrefix="/me@mail.example.test/z"), "https://h.test/{id}/z"),  # scan-private: allow
+                 (dict(scheme="https", host="h.test?planted@x.test"), None), (dict(scheme="a", host="b c"), None),  # scan-private: allow
                  (dict(scheme="https", host="h.test", path="#planted"), None)]
         for given, want in cases:
             with self.subTest(given):
@@ -986,7 +986,7 @@ class OutcomeTest(Project):
 
 SECRETS = dict(FT.SECRETS)
 if "url-password" in safety.SECRET_PATTERNS:
-    SECRETS["url-password"] = "https://user:" + "planted-url-pw@h.test"
+    SECRETS["url-password"] = "https://user:" + "planted-url-pw@h.test"  # scan-private: allow
 ONE_LINE = {k: v.replace("\n", " ") for k, v in SECRETS.items()}
 PIECES = [FT.TOKEN, "FIXTURE-NOT-A-KEY", "FIXTURE0000000AB", "FixtureNotARealKey", "fixturesignature0000",
           "live_FIXTURE", "planted-url-pw", "0000000000-FIXTURE", "p_FIXTURE0"] + SECRETS["jwt"].split(".")
@@ -1120,7 +1120,7 @@ class LeakTest(Project):
 
     def test_no_machine_path_is_stored(self):
         A.make_apk(self.tmp / "a.apk", A.SNAGDESK_MANIFEST, A.SNAGDESK_STRINGS, A.SNAGDESK_TYPES, {
-            BUNDLE: A.SAMPLE_BUNDLE + 'r=[{path:"C:/Users/planted/x"},{path:"/Users/planted/dir/x"},{path:"/home"}]'})
+            BUNDLE: A.SAMPLE_BUNDLE + 'r=[{path:"C:/Users/planted/x"},{path:"/Users/planted/dir/x"},{path:"/home"}]'})  # scan-private: allow
         _, records = self.study(self.tmp / "a.apk")
         self.study(A.make_ipa(self.put("f/a.ipa", b""), A.IPA_INFO).parent)
         text = self.stored()
@@ -1323,7 +1323,7 @@ class LimitsTest(Project):
 
     def test_texts_that_are_slow_to_scrub(self):
         n = 30 * safety.MIB
-        for piece in (".eyJ", "AKIA", "-----BEGIN PRIVATE KEY-----\n", "eyJ" + "a" * 26 + ".eyJ" + "b" * 40 + " "):
+        for piece in (".eyJ", "AKIA", "-----BEGIN PRIVATE KEY-----\n", "eyJ" + "a" * 26 + ".eyJ" + "b" * 40 + " "):  # scan-private: allow
             _, coverage, stopped = self.bounded(self.big(BUNDLE, (piece * (n // len(piece))).encode()))
             self.assertEqual((coverage["skipped"], stopped), ({"limit": 1}, None))
             self.assertIn("beginnings of credentials", " ".join(coverage["notes"]))
