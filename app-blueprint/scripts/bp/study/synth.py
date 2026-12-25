@@ -391,7 +391,7 @@ def _unescaped(s):
         return bytes.fromhex(s.replace("%", "")).decode("utf-8", "replace")
     if s[0] == "&":
         return html.unescape(s)
-    if s[1] in "uUx" and len(s) > 2:
+    if s[1] in "uUx":  # _ESCAPE matches these only with their digits
         code = int(s[2:].strip("{}"), 16)
         return chr(code) if code < 0x110000 else ""
     return " " if s[1] in "ntrbfv0" else s[1]
@@ -659,7 +659,7 @@ def _damage(root, holder, store, bad):
         return f"{name} {e}"
     if data is None:
         return f"{name} is missing"
-    odd = bad.get(holder, 0) + sum(1 for h, r in store.values() if h == holder
+    odd = bad[holder] + sum(1 for h, r in store.values() if h == holder
                                    and not isinstance(r["source"].get("excerpt"), (str, type(None))))
     if odd:
         return f"{odd} line(s) of {name} cannot be read as evidence"
@@ -734,9 +734,7 @@ def _copy_check(root, study, store, bad, cited, j):
 
 
 def compared_line(j):
-    """How much the copied-text check had to compare with; None when every study in scope is the user's own."""
-    if j.compared is None:
-        return None
+    """How much the copied-text check had to compare with, in words. Not for a j.compared of None."""
     c = j.compared
     more = f" and {c['dataStrings']} long texts in their data" if c["dataStrings"] else ""
     if c["excerpts"]:

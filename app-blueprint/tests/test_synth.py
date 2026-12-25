@@ -250,6 +250,21 @@ class SynthTest(Base):
         self.assertEqual(self.check()["errors"], [])
         self.assertEqual(self.run_cmd("synth")[1], {"added": 0, "kept": 2, "leftOut": 0})  # the same id each time
 
+    def test_a_screen_with_a_class_name_keeps_it(self):
+        for kinds in (("mobile.screen", "flow.screen"), ("flow.screen", "mobile.screen")):
+            recs = [{"id": f"ev-{n}", "kind": k, "key": "SnagList"} for n, k in enumerate(kinds)]
+            (b,), _ = synth.candidates(self.root, "S-app", recs)
+            self.assertEqual((b["title"], b["evidence"]), ("SnagList", ["ev-0", "ev-1"]))
+
+    def test_which_record_is_a_step_that_shows_the_screen(self):
+        def rec(n, kind, key, data):
+            return {"id": f"ev-{n}", "kind": kind, "key": key, "data": data}
+        shows = {"screen": "Home"}
+        self.assertEqual(synth._step_of([rec(1, "web.flag", "1 a", shows), rec(2, "flow.step", "2 a", ["screen"]),
+                                         rec(3, "flow.step", "x a", shows), rec(4, "flow.step", "\u00b2 a", shows),
+                                         rec(5, "flow.step", "\u0663 a", shows), rec(6, "flow.step", "0000001 a", shows),
+                                         rec(7, "flow.step", "123456 a", shows)], "Home"), (123456, "ev-7"))
+
     def test_what_is_no_trigger(self):
         ids = self.make([fact("source.entry", "server.js", data={"via": "main"}), fact("source.env", "TOKEN"),
                          fact("web.page", "example.test/")])
@@ -739,6 +754,8 @@ class CopiedTextTest(Base):
         for odd in ("\\u{ffffffff}", "&#xffffffff;", "%ff%fe", "\\ud800", "&;", "<", "%", "\\", "<b", "&#", "\\u12"):
             synth.decode(odd).encode("utf-8")  # nothing raises, nothing is left that cannot be written
         self.assertEqual(synth.decode("\\u{110000}a"), "a")
+        self.assertEqual(synth.decode("\\xe9\\u2019\\U0001f600"), "\u00e9\u2019\U0001f600")
+        self.assertEqual(synth.decode("\\'a\\\"b\\nc"), "'a\"b c")
         self.assertEqual(synth.decode("a \u2028 b"), "a \u2028 b")
         self.assertEqual(synth.decode("5 < 6 & 7 > 2, 100% sure"), "5   2, 100% sure")  # read as a tag; raw is compared too
 
@@ -751,7 +768,7 @@ class CopiedTextTest(Base):
             self.assertIn("title", message, kind)
             for field in ("title", "given", "when", "then", "mustNot"):
                 self.assert_caught(self.beh(**{field: COPY}))
-        wordy = "GET /a b c d e " + "f" * 40  # more words than an identifier has
+        wordy = "GET /a b c d " + "f" * 40  # more words than an identifier has
         self.ev = self.make([fact("source.route", wordy)], replace=True)["source.route", wordy]
         self.assertEqual(self.codes(self.beh(then=wordy)), ["behaviour-copied-text"])
         name = "GET /b c d e/" + "f" * 40
@@ -759,7 +776,7 @@ class CopiedTextTest(Base):
         self.assertEqual(self.codes(self.beh(then=name)), [])
 
     def test_text_in_the_data_of_a_record(self):
-        for data in ({"text": COPY}, {"a": [{"b": [COPY]}]}, {"text": COPY[:41]}):
+        for data in ({"text": COPY}, {"a": [{"b": [COPY]}]}, {"text": COPY[4:44]}):
             self.ev = self.make([fact("web.flag", "zz", data=data)], replace=True)["web.flag", "zz"]
             self.assert_caught(self.beh(then=COPY))
         self.assertIn("only 1 long texts in their data were compared", self.run_cmd("check", json=False)[1])
@@ -773,6 +790,7 @@ class CopiedTextTest(Base):
         ids = self.make([fact("source.route", "GET /x"), fact("source.route", "GET /y", excerpt=COPY)], replace=True)
         self.ev = ids["source.route", "GET /x"]
         mine = self.make([fact("note.x", "k", excerpt="z")], sid="S-mine", own=True)["note.x", "k"]
+        other = self.make([fact("note.x", "k", excerpt="z")], sid="S-other")["note.x", "k"]
         items = self.beh(then=COPY), self.beh("B-two")
         path = self.root / ".blueprint/studies/S-app/evidence.jsonl"
         good = path.read_bytes()
@@ -783,8 +801,10 @@ class CopiedTextTest(Base):
             if r["key"] == "GET /y":
                 r["source"]["excerpt"] = [COPY]
         listed = "".join(json.dumps(r) + "\n" for r in lines).encode("utf-8")
+        both = listed + b"{\n"
         for data, want in ((whole.replace(COPY + '"', COPY).encode("utf-8"), "1 line(s) of " + name),
                            (whole.encode("utf-16"), "line(s) of " + name), (listed, "1 line(s) of " + name),
+                           (both, "2 line(s) of " + name),
                            (good.replace(b"shutter", b"shutt\xffr"), name + " is not UTF-8 text"),
                            (None, name + " is missing"), ("folder", name + " is a folder")):
             with self.subTest(want):
@@ -802,18 +822,29 @@ class CopiedTextTest(Base):
                 self.assertEqual((data["features"], data["unknowns"], data["written"]), ([], [], False))
                 self.assertIn("evidence-damaged", data["skipped"][0]["reason"])
                 self.assertEqual(self.plan_path.read_bytes(), before)
-                self.write(self.beh(evidence=[mine]), sid="S-mine")
-                self.assertEqual(self.check(sid="S-mine")["errors"], [])  # it has nothing to do with that study
+                for sid, cited in (("S-mine", mine), ("S-other", other)):
+                    self.write(self.beh(evidence=[cited]), sid=sid)
+                    self.assertEqual(self.check(sid=sid)["errors"], [])  # it has nothing to do with that study
                 if path.is_dir():
                     path.rmdir()
                 path.write_bytes(good)
         path.write_text(whole.replace(COPY + '"', COPY), encoding="utf-8")
         self.write(self.beh(evidence=[mine, self.ev]), sid="S-mine")  # cites the damaged study
         self.assertEqual([e["code"] for e in self.check(sid="S-mine")["errors"]], ["evidence-damaged"])
+        path.write_bytes(good)
+        own = self.make([fact("note.x", "k", excerpt="z"), fact("note.x", "l", excerpt=COPY)], sid="S-mine", own=True,
+                        replace=True)["note.x", "k"]
+        self.write(self.beh(evidence=[own, self.ev], then=COPY[:41]), sid="S-mine")
+        lines = [json.loads(x) for x in whole.splitlines() if "GET /x" in x]
+        path.write_text("".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
+        self.assertEqual(self.check(sid="S-mine")["errors"], [])  # the user's own text, though another study is cited
         path = self.root / ".blueprint/studies/S-mine/evidence.jsonl"
         path.write_text(path.read_text(encoding="utf-8") + "{\n", encoding="utf-8")
         self.write(self.beh(evidence=[mine]), sid="S-mine")
         self.assertEqual(self.check(sid="S-mine")["errors"], [])  # the user's own app: nothing is compared
+        only = next(r["id"] for r in evidence.load(self.root, "S-mine") if r["key"] == "l")
+        self.write(self.beh(evidence=[only]), sid="S-other")
+        self.assertEqual(self.check(sid="S-other")["errors"], [])  # nor when another study cites it
 
     def test_text_split_over_fields_and_behaviours(self):
         a, b, c = COPY[:22], COPY[22:44], COPY[44:]
@@ -852,6 +883,24 @@ class CopiedTextTest(Base):
                                     {"artifact": ".", "path": None, "digest": None}, by="agent:x")
         evidence.add(self.root, "S-app", note)
         self.assert_caught(self.beh(then=COPY, evidence=[self.ev, note["id"]]))
+        mine = "A note of the author about how a snag gets its number"  # what an agent wrote is no text of the app
+        evidence.add(self.root, "S-app", evidence.make_record("S-app", "note.k", mine, "A note.", "observed",
+                                                              {"artifact": ".", "path": None, "digest": None},
+                                                              by="agent:x"))
+        self.assertEqual(self.copied(self.beh(then=mine)), [])
+        phrase = "Photographing organisational shortcomings immediately"  # few words, so only its author tells
+        self.make([fact("source.route", "POST /snags", excerpt=phrase)], replace=True)
+        for by, want in (("agent:x", ["behaviour-copied-text"]), ("tool:source@1", [])):
+            rec = evidence.make_record("S-app", "source.route", phrase, "A note.", "observed",
+                                       {"artifact": ".", "path": None, "digest": None}, by=by)
+            path = self.root / ".blueprint/studies/S-app/evidence.jsonl"
+            path.write_text(path.read_text(encoding="utf-8") + json.dumps(dict(rec, id="ev-%016x" % len(want))) + "\n",
+                            encoding="utf-8")
+            study = evidence.load_study(self.root, "S-app")
+            recs = [r for r in evidence.load(self.root, "S-app") if r["key"] != phrase or r["by"] == by]
+            with mock.patch.object(evidence, "load_info", lambda root, sid, recs=recs: (recs, 0)):
+                j = synth.judge(self.root, study, [self.beh(then=phrase, evidence=[recs[0]["id"]])])
+            self.assertEqual([e["code"] for e in j.errors], want, by)
         ids = self.make([fact("source.route", "POST /snags", excerpt=COPY), fact("web.flag", "e"),
                          fact("web.flag", "t"), fact("web.flag", "a"), fact("web.flag", "o")], replace=True)
         self.assert_caught(self.beh(then=COPY, evidence=sorted(ids.values())))
@@ -916,6 +965,10 @@ class CopiedTextTest(Base):
         self.assertIn("nothing was compared", text)
         self.assertIn(synth.LIMITS_OF_CHECK[0], text)
         self.assertEqual(self.adopt(sid="S-none")["compared"], data["compared"])
+        path = self.root / ".blueprint/studies/S-none/evidence.jsonl"
+        path.write_text("".join(json.dumps(dict(r, source=dict(r["source"], excerpt=""))) + "\n"
+                                for r in evidence.load(self.root, "S-none")), encoding="utf-8")
+        self.assertEqual(self.check(sid="S-none")["compared"], data["compared"])  # an empty one is none
         self.assertIn("nothing was compared", self.run_cmd("adopt", sid="S-none", json=False)[1])
         self.make([fact("note.x", "k")], sid="S-mine", own=True)
         self.write(self.beh(evidence=[evidence.load(self.root, "S-mine")[0]["id"]]), sid="S-mine")
@@ -961,6 +1014,8 @@ class CopiedTextTest(Base):
         for n, w in enumerate(nav):
             items[n] = self.beh(f"B-{n}", title=w, area="the menu")
         self.assertEqual(len(self.copied(*items)), 6)  # titles that are not the names of their areas
+        self.make([fact("source.route", "POST /snags", excerpt="x" * 20 + " " + "y" * 20)], replace=True)
+        self.assertEqual(self.copied(self.beh("B-1", area="x" * 20), self.beh("B-2", area="y" * 20)), [])
         self.make([fact("source.route", "POST /snags", excerpt="x" * 21 + " " + "y" * 21)], replace=True)
         self.assert_caught(self.beh("B-1", area="x" * 21), self.beh("B-2", area="y" * 21))  # too long for a name
 
@@ -970,6 +1025,10 @@ class CopiedTextTest(Base):
             made.assert_not_called()
             check.behaviours([])
             made.assert_called_once()
+        check = synth.CopyCheck([COPY], [], [])
+        with mock.patch.object(safety.Budget, "check_time", side_effect=safety.Stop("time-limit")):
+            for slow in (check._fold, lambda t: synth.decode(t, check._clock)):
+                self.assertRaises(safety.Stop, slow, "&lt;")
 
     def test_a_check_that_cannot_finish_fails_closed(self):
         mine = self.make([fact("note.x", "k")], sid="S-mine", own=True)["note.x", "k"]
@@ -1334,7 +1393,7 @@ class AdoptTest(Base):
         self.assertIn("--write would refuse this: " + said, text)
         self.assertNotIn("review the draft features", text)
         e = self.refused("plan-invalid", 1, self.adopt, write=True)
-        self.assertIn(said, e.message)
+        self.assertIn("the plan would no longer pass validate: " + said, e.message)
         self.assertIn("To fix it: " + e.next, text)
         for part in ('"infrastructure": true', "this adoption has F-snags", core.run_hint(self.root, "validate")):
             self.assertIn(part, e.next)
@@ -1363,7 +1422,16 @@ class AdoptTest(Base):
         self.assertIn("rename the area in behaviours.json", e.next)
         self.assertNotIn("files and patterns", e.next)
 
-    def test_two_areas_with_one_id(self):
+    def test_the_way_out_of_any_other_error(self):
+        out = {"features": [{"id": "F-a"}], "unknowns": []}
+        with mock.patch.object(adopt, "_errors", lambda plan, root: {("odd", "x"): "Odd\nthing"} if plan else {}):
+            r = adopt.Refusal(self.root, {}, {"a": 1}, out, {})
+            self.assertEqual((r.code, r.problems, r.files), ("plan-invalid", ["Odd thing"], []))
+            self.assertIn("fix the errors named in .blueprint/blueprint.json; then ", r.next)
+            r = adopt.Refusal(self.root, {"a": 1}, {"a": 1}, out, {})
+            self.assertEqual((r.code, r.problems, r.next), (None, [], None))
+
+    def test_areas_that_give_one_id(self):
         a, b = "x" * 40 + " one", "x" * 40 + " two"
         self.write(self.beh("B-1", area=a), self.beh("B-2", area=b), self.beh("B-3"))
         before = self.snapshot()
