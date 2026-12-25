@@ -4,8 +4,9 @@ The archive is read in memory through study.asar, nothing is extracted, run, loa
 its package.json, its JavaScript (.js, .mjs, .cjs) and its pages (.html, .htm); every other file is only counted. The
 app's own files come before node_modules, so a limit costs the dependencies first.
 
-A script is not parsed. One linear pass (_Code) tells code from comments, strings, templates and regular expressions, and
-only a match in code is a fact; where a '/' can be read in two ways the facts behind it are partial. A name counts when
+A script is not parsed. One linear pass (_Code) tells code from comments, strings, templates and regular expressions,
+and only a match in code is a fact; where a '/' can be read in two ways the facts behind it are partial. Of a page only
+the scripts a browser runs are read (_scripts). A name counts when
 its literal is the whole argument or value; one that code builds is left out and counted. What the scan can not see is
 named in one study note (SCAN).
 
@@ -1359,9 +1360,10 @@ def _package(f, preloads):
     if raw and main is None and f.strays(raw):
         limits += (STRAY_MAIN,)
     elif main:
-        place = None if f.strays(main) else f.resolve(("",), main)
+        strays = f.strays(main)
+        place = None if strays else f.resolve(("",), main)
         if place is None:
-            f.leave("local" if f.strays(main) else "built")
+            f.leave("local" if strays else "built")
             main, limits = None, limits + (STRAY_MAIN,)
     if name and version and ":" in name[1:-1]:  # with the '@' of the key it reads like user:password@host
         f.leave("secret")
@@ -1582,7 +1584,7 @@ def _page(f, preloads):
     else:
         owner = "A dependency of the app" if _dependency(f.path) else "The app"
         f.emit("desktop.process", f"renderer:{f.stored}", f"{owner} has the page {f.stored}.", {},
-               (STRAY_SCRIPT,) if stray else ())
+               (STRAY_SCRIPT,) * stray + (MORE,) * (named > FACTS_MAX))
     em = _Odd(f.em) if f.odd else f.em
     jsscan.framework_markers(f.text, f.stored, f.digest, em, source="html", replaced=f.replaced)
     if inline:
@@ -1599,10 +1601,10 @@ def _spaces(text):
 
 
 def _scripts(f):
-    """[(offset, attributes, start, end)] of the script elements of a page that a browser reads as such, start to end
+    """(offset, attributes, start, end) of each script element of a page that a browser reads as such, start to end
     being what they hold. Not one inside a comment, an attribute, a <template> or an element that holds only text. Sets
     f.odd when the page can not be followed: something is not closed, or is nested in a way this does not read."""
-    text, i, out, steps = f.text, 0, [], 0
+    text, i, steps = f.text, 0, 0
     drawing, templates = 0, 0  # how many <svg> or <math>, and <template>, are open
     while True:
         steps += 1
@@ -1611,7 +1613,7 @@ def _scripts(f):
         m = _TAG.search(text, i)
         if m is None:
             f.odd = f.odd or bool(drawing or templates)
-            return out
+            return
         g, i, name = m.start(), m.end(), m.group()[1:].lower()
         if name == "!--":
             i = _comment_end(text, g)
@@ -1624,7 +1626,7 @@ def _scripts(f):
             i = close + 1
         if not i:  # it has no end
             f.odd = True
-            return out
+            return
         whole = text[i - 2] == "/"
         if name in ("svg", "math"):
             drawing += not whole
@@ -1635,7 +1637,7 @@ def _scripts(f):
         elif name == "/template":
             templates = max(0, templates - 1)
         elif name == "plaintext":
-            return out
+            return
         elif name in _TEXT_ONLY and not (drawing and (whole or name in ("title", "style"))):
             start, end = i, i
             while True:
@@ -1646,7 +1648,7 @@ def _scripts(f):
             i = m.start() if m else len(text)
             f.odd = f.odd or m is None
             if name == "script" and not templates:
-                out.append((g, attributes, start, i))
+                yield g, attributes, start, i
                 inner = text.find("<!--", start, i)
                 if drawing or (inner >= 0 and _SCRIPT_OPEN.search(text, inner, i)):  # </script> may not end it here
                     f.odd = True
