@@ -577,6 +577,54 @@ class StoreTests(LearnTestCase):
         self.assertEqual(code, 1)
         self.assertIn("store init", err)
 
+    def store_with_remote(self):
+        """A synced store, one new record in it, and its remote."""
+        self.isolate_git()
+        remote = self.tmp / "remote.git"
+        self.git("init", "-q", "--bare", str(remote), cwd=self.tmp)
+        self.write_jsonl("incidents.jsonl", [incident("3f2a9c1b7d4e")])
+        (self.home / "private-terms.txt").write_text("Zorblax\n", encoding="utf-8")
+        self.assertEqual(self.run_learn("store", "init", "--remote", remote)[0], 0)
+        self.assertEqual(self.run_learn("store", "sync")[0], 0)
+        return remote
+
+    def state(self, remote):
+        """What a refused sync must not change: every commit and ref on both sides, the index, the files."""
+        return (self.git("rev-list", "--all", "HEAD", cwd=self.home), self.git("for-each-ref", cwd=self.home),
+                self.git("for-each-ref", cwd=remote), self.git("ls-files", "-s", cwd=self.home),
+                {p.name: p.read_bytes() for p in self.home.iterdir() if p.is_file()})
+
+    def refused(self, remote, code):
+        before = self.state(remote)
+        status, out, err = self.run_learn("store", "sync")
+        self.assertEqual((status, out), (1, ""), err)
+        self.assertIn(f"[{code}]", err)
+        self.assertEqual(self.state(remote), before)
+        return err
+
+    def test_sync_on_no_branch_commits_and_pushes_nothing(self):
+        """Review of PR 36, S1: the record went into a commit no branch names, main was pushed, and it said "pushed"."""
+        remote = self.store_with_remote()
+        self.git("checkout", "-q", "--detach", cwd=self.home)
+        self.write_jsonl("incidents.jsonl", [incident("0123456789ab")])
+        (self.home / ".gitignore").unlink()  # sync writes it again: not when it refuses
+        err = self.refused(remote, "store-no-branch")
+        self.assertIn("switch main", err)
+        code, out, _ = self.run_learn("store", "status")
+        self.assertEqual(code, 0)
+        self.assertIn("git: no branch (detached HEAD)", out)
+        self.git("switch", "-q", "main", cwd=self.home)
+        code, out, err = self.run_learn("store", "sync")
+        self.assertEqual(code, 0, err)
+        self.assertIn("0123456789ab", self.git("show", "main:incidents.jsonl", cwd=remote))
+
+    def test_sync_when_the_branch_name_cannot_be_read(self):
+        remote = self.store_with_remote()
+        real = learn._git
+        with mock.patch.object(learn, "_git", lambda args, cwd: real(args, cwd) if args[0] != "symbolic-ref" else
+                               subprocess.CompletedProcess(args, 128, "", "fatal: the disk is on fire")):
+            self.assertIn("the disk is on fire", self.refused(remote, "store-no-branch"))
+
     def test_status_without_store(self):
         code, out, _ = self.run_learn("store", "status")
         self.assertEqual(code, 0)

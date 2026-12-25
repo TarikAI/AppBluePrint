@@ -1218,8 +1218,11 @@ def _git_identity(store):
 
 
 def _git_branch(store):
+    """(the branch the store is on, "") or (None, why): never a guess, sync commits on it and pushes it."""
     p = _git(["symbolic-ref", "--short", "HEAD"], store)
-    return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else "main"
+    if p.returncode == 0 and p.stdout.strip():
+        return p.stdout.strip(), ""
+    return None, (p.stderr or "").strip() or "git gave no name"
 
 
 def _mask_url(url):
@@ -1339,8 +1342,12 @@ def cmd_store_sync(args):
     store = store_dir()
     if not (store / ".git").exists():
         raise LearnError(f"{store} is not a git repository yet; run: learn.py store init [--remote URL]")
+    branch, why = _git_branch(store)
+    if branch is None:
+        raise LearnError(f"[store-no-branch] the store {store} is on no branch, so a new commit would stay there and not be "
+                         f"pushed ({why}). Nothing was committed. Go back to the store's branch there "
+                         "(git switch main), then run store sync again.")
     ident = _git_identity(store)
-    branch = _git_branch(store)
     stamp = now_iso()
     report = []
     _ignore_stamps(store)
@@ -1399,7 +1406,8 @@ def cmd_store_status(args):
         print("  git: not a repository (learn.py store init [--remote URL] to sync it between machines)")
         return EXIT_OK
     remote = _origin(store)
-    print(f"  git: branch {_git_branch(store)}, remote "
+    branch, _why = _git_branch(store)
+    print(f"  git: {'branch ' + branch if branch else 'no branch (detached HEAD)'}, remote "
           + ("none" if remote is None else f"origin {_mask_url(remote)}"))
     last = _git(["log", "-1", "--format=%h %cI %s"], store)
     print(f"  last commit: {last.stdout.strip() if last.returncode == 0 and last.stdout.strip() else 'none'}")
