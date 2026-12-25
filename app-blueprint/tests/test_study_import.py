@@ -1386,7 +1386,10 @@ class SecondRoundTest(Project):
         self.assertEqual(sorted(by_kind(records)["mobile.endpoint"]), ["/api/in", "/api/kt", "/api/plain"])
 
     def folders(self):
-        return [self.root, self.tmp / "in", Path(tempfile.gettempdir()), Path.home()]
+        """The folders of this machine the rule knows. On Windows they all stand in the user's folder, so the folder
+        of the inputs is one too; elsewhere /tmp alone is no folder of anyone."""
+        out = [self.root, Path(tempfile.gettempdir()), Path.home()] + [self.tmp / "in"] * (os.name == "nt")
+        return [f for f in out if evidence.path_forms(str(f))]
 
     def spellings(self, folder):
         """The folder as a URL, a tool or a system may write it."""
@@ -1440,6 +1443,16 @@ class SecondRoundTest(Project):
                                                 name))
                     self.tree("jadx", {"resources/AndroidManifest.xml": manifest(body, 'package="%s"' % package)})
         self.assertNoFolder()
+
+    def test_a_route_spelled_like_a_folder_is_left_out_on_every_system(self):
+        # a folder that is not on a drive is not looked for behind a host name, so the path is asked about alone
+        where = "/srv/build/my%20proj/a.js"
+        with mock.patch.object(evidence, "known_folders", lambda root, folders=(): {"/srv/build/my proj"}):
+            self.cap([step(1, "navigate", url="https://h.test" + where, requests=[request("https://h.test" + where)])])
+            study, records = self.tree("jadx", {"sources/A.java": 'a = "https://h.test%s"; b = "/api/ok";\n' % where})
+        self.assertNotIn("srv/build", self.stored())
+        self.assertEqual(list(by_kind(records)["mobile.endpoint"]), ["/api/ok"])
+        self.assertIn("1 endpoints named a folder of this machine and were not recorded", study["coverage"]["notes"])
 
     def test_a_request_that_names_a_folder_is_left_out_and_counted(self):
         url = "http://h.test/" + str(Path.home()).replace("\\", "/").replace(" ", "%20").lstrip("/") + "/a.js"

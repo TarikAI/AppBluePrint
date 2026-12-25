@@ -510,7 +510,13 @@ class _Flow:
             self.counts["urls"] += 1
             return ""
         root, folders = self.em.target.root, self.em.target.folders
-        if evidence.machine_path(root, f"http://{host}{path}", folders):
+
+        def a_folder(route):
+            # with the host, and alone: a folder that is not on a drive is not looked for behind a host name
+            return evidence.machine_path(root, f"http://{host}{route}", folders) \
+                or evidence.machine_path(root, unquote(route), folders)
+
+        if a_folder(path):
             self.counts["folder"] += 1
             return ""
         if self.holds_typed(host):
@@ -530,7 +536,7 @@ class _Flow:
             held = jsscan.mask(seg) != seg or hide_assigned(seg) != seg  # password=... written as a segment
             segments.append("{id}" if held or secret_segment(plain) or (seg and self.many) else seg)
         template = keys.path_template("/".join(segments), concrete=True)
-        if evidence.machine_path(root, f"http://{host}{template}", folders):
+        if a_folder(template):
             self.counts["folder"] += 1
             return ""
         return host, template, self.query_names(query)

@@ -772,7 +772,7 @@ class _Android(_Lane):
             **{"secret.embedded": "a credential-like string embedded in a file"}), formats)
 
     def run(self, target, em, opts):
-        state = {"packages": {}, "binary": 0, "too-large": 0, "other": 0, "literals": 0, "escaped": 0, "partial": False,
+        state = {"packages": {}, "binary": 0, "too-large": 0, "other": 0, "literals": 0, "escaped": 0, "folder": 0, "partial": False,
                  "strings": None}
         finished = False
         try:
@@ -786,6 +786,8 @@ class _Android(_Lane):
             if state["literals"]:
                 em.note(f"{state['literals']} literals or names held a credential-like string and were not recorded",
                         force=True)
+            if state["folder"]:
+                em.note(f"{state['folder']} endpoints named a folder of this machine and were not recorded", force=True)
             if state["escaped"]:
                 em.note(f"{state['escaped']} literals with an escape were not read as endpoints", force=True)
             if state["strings"] is not None:
@@ -877,6 +879,11 @@ class _Android(_Lane):
             k = bisect.bisect_right(starts, start) - 1
             commented = k >= 0 and start < comments[k][1]
             if value not in found or found[value][2] and not commented:
+                _, sep, rest = value.partition("://")
+                route = "/" + rest.partition("/")[2] if sep else value
+                if evidence.machine_path(em.target.root, unquote(route), em.target.folders):
+                    state["folder"] += 1
+                    continue
                 appended = wanted is None and _APPEND.match(text, end) is not None
                 found[value] = (start, end, commented, appended, decoded)
             keyed[raw] = value
