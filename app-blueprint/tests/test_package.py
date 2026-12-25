@@ -1364,7 +1364,7 @@ class PlantedProgramBase(unittest.TestCase):
     """A harmless program under the name of a real one, in a temp folder: it only writes a file MARKER next to itself."""
 
     def setUp(self):
-        # The space is meant: a temp folder can have one in its long name (C:\\Users\\Ann Lee, TEMP=C:\\Users\\ANNLEE~1).
+        # The space is meant: a temp folder can have one in its long name, also when TEMP gives the 8.3 name (ANNLEE~1).
         self.base = Path(tempfile.mkdtemp(prefix="bp planted ")).resolve()
         self.addCleanup(self.clean, os.getcwd())
         env = mock.patch.dict(os.environ)
@@ -1581,7 +1581,7 @@ class PlantedProgramTest(PlantedProgramBase):
 
     @unittest.skipUnless(os.name == "nt", "8.3 names are a Windows matter")
     def test_everything_given_by_its_8_3_name(self):
-        """As with TEMP=C:\\Users\\ANNLEE~1\\...: the project, the current folder and PATH, each short or long."""
+        """As when TEMP itself is short: the project, the current folder and PATH, each short or long."""
         import ctypes
         from bp import core
 
