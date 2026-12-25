@@ -663,11 +663,22 @@ class PackageTest(Project):
 
     def test_main(self):
         cases = [("main.js", "main.js", True), ("./dist/main.js", "dist/main.js", True), ("dist/main", "dist/main.js", True),
-                 ("lib", "lib/index.js", True), ("a/../main.js", "main.js", True), ("esm", "esm.mjs", True),
-                 ("com", "com.cjs", True), ("gone.js", "gone.js", False), (".", None, None), ("../x.js", None, None),
+                 ("lib", "lib/index.js", True), ("a/../main.js", "main.js", True), ("esm", "esm", False),
+                 ("com", "com", False), ("gone.js", "gone.js", False), ("..", None, None), ("../x.js", None, None),
                  ("/abs/x.js", None, None), ("C:/x/main.js", None, None), ("..\\x.js", None, None),
-                 ("file:///x.js", None, None)]
-        files = dict.fromkeys(("main.js", "dist/main.js", "lib/index.js", "esm.mjs", "com.cjs"), "")
+                 ("file:///x.js", None, None), ("dist\\main.js", "dist/main.js", True), ("C:\\x.js", None, None),
+                 ("\\\\host\\x.js", None, None), ("data", "data.json", True), ("bin", "bin.node", True),
+                 ("both", "both.js", True), ("main.js/", "main.js", True), ("pkg", "pkg/x.js", True),
+                 ("pkg2/", "pkg2/sub/index.js", True), ("pkg3", "pkg3/index.js", True), ("pkg4", "pkg4", False),
+                 ("pkg5", "pkg5/index.js", True), ("pkg6", "pkg6/index.js", True), ("pkg7", "pkg7/a.json", True)]
+        files = dict.fromkeys(("main.js", "dist/main.js", "lib/index.js", "esm.mjs", "com.cjs", "data.json", "bin.node",
+                               "both.js", "both/index.js", "pkg/x.js", "pkg/index.js", "pkg2/sub/index.js",
+                               "pkg3/index.js", "pkg4/inner/deep.js", "pkg5/index.js", "pkg6/index.js",
+                               "pkg7/a.json"), "")
+        for folder, text in (("pkg", '{"main": "x.js"}'), ("pkg2", '{"main": ".\\\\sub"}'), ("pkg3", '{"main": "gone"}'),
+                             ("pkg4", '{"main": "inner"}'), ("pkg4/inner", '{"main": "deep.js"}'), ("pkg5", '{"main": 1}'),
+                             ("pkg6", "[" * 100000), ("pkg7", '{"main": "a"}')):
+            files[folder + "/package.json"] = text
         for main, path, there in cases:
             with self.subTest(main=main):
                 cov, records = self.pack({"name": "a", "version": "1", "main": main}, **files)
@@ -676,8 +687,28 @@ class PackageTest(Project):
                     r = one(records, "desktop.process")
                     self.assertEqual((r["limitations"], r["claim"]),
                                      ([] if there else [desktop.NOT_IN_APP], f"The main process runs {path}."))
+                    self.assertEqual(one(records, "desktop.package")["data"]["main"], main.replace("\\", "/"))
                 else:
                     self.assertTrue(cov["notes"])
+
+    def test_main_is_the_folder_of_the_app(self):
+        for main in (".", "./", ".\\"):
+            cov, records = self.pack({"name": "a", "version": "1", "main": main}, **{"index.js": ""})
+            self.assertEqual((keys(records, "desktop.process"), cov["notes"]), (["main:index.js"], []))
+            cov, records = self.pack({"name": "a", "version": "1", "main": main})
+            self.assertEqual((keys(records, "desktop.process"), cov["notes"]), ([], [desktop.LEFT["built"].format(1)]))
+
+    def test_the_package_of_a_folder_counts_against_the_bytes_of_the_archive(self):
+        shared = json.dumps({"main": "x.js", "pad": " " * 200000}).encode()
+        size = len(shared)
+        tree = {"files": dict({f"d{i}": {"files": {"package.json": entry(size), "x.js": entry(0)}} for i in range(30)},
+                              **{"m.js": entry(2000, str(size))})}
+        text = "".join(window(f"preload: 'd{i}'") for i in range(30)).ljust(2000)
+        tree["files"]["m.js"]["size"] = len(text)
+        _, records, _ = run_lane(self.put("room.asar", raw_asar(tree, shared + text.encode())))
+        found = [r for r in records if r["kind"] == "desktop.process"]
+        self.assertEqual(len(found), 30)
+        self.assertEqual(sum(not r["limitations"] for r in found), desktop.SHARE)
 
     def test_the_updater_dependency(self):
         _, records = self.pack({"name": "a", "dependencies": {"electron-updater": "1"}})
@@ -867,18 +898,54 @@ class ScriptTest(Project):
                  ("dev ? 'dist/pre.js' : path.join(__dirname, 'pre.js')", ["dist/pre.js", "src/pre.js"]),
                  ("path.join(__dirname, 'gone.js')", ["src/gone.js"]), ("require('path').join(__dirname, 'pre.js')",
                                                                        ["src/pre.js"]),
-                 ("path.join(__dirname, '../a')", ["a/index.js"]),
-                 ("PRELOAD_ENTRY", []), ("path.join(x, `${y}.js`)", None), ("'../../x.js'", None),
-                 ("'/opt/x/pre.js'", None), ("'C:/x/pre.js'", None), ("dev ? 'q.js' : 'r.js'", None), ("'..'", None),
-                 ("dev || 'pre.js'", ["src/pre.js"]), ("'./'", None), ("x ? '../../q.js' : 'dist/pre.js'", ["dist/pre.js"]),
-                 ("x || 'dist/pre.js' || 'pre.js'", ["dist/pre.js", "src/pre.js"]),
-                 (f"'{EMAIL}/p.js'", None), ("'a\tb.js'", None)]
-        for value, want in cases:
+                 ("path.join(__dirname, '../a')", ["a/index.js"]), ("path.join(__dirname, '../a/../pre')", ["pre.js"]),
+                 ("path.resolve(/* here */ __dirname, './pre.js', )", ["src/pre.js"]), ("(0, p.join)(__dirname, 'pre.js')",
+                                                                                      ["src/pre.js"]),
+                 ("e.app.getAppPath() + '/pre.js'", None), ("e.join(r.app.getAppPath(), 'pre.js')", ["pre.js"]),
+                 ("__dirname + /* x */ '/../pre.js'", ["pre.js"]), ("(dev ? ('pre.js') : (__dirname + '/../pre.js'))",
+                                                                 ["pre.js", "src/pre.js"]),
+                 ("join('dist', 'pre.js')", ["dist/pre.js"]), ("join('pre.js')", ["src/pre.js"]),
+                 ("require.resolve('../dist/pre')", ["dist/pre.js"]), ("a ? 'pre.js' : b ? '../pre.js' : 'dist/pre.js'",
+                                                                       ["dist/pre.js", "pre.js", "src/pre.js"]),
+                 ("a ? b ? 'pre.js' : '../pre.js' : 'dist/pre.js'", ["dist/pre.js", "pre.js", "src/pre.js"]),
+                 ("a?.b ? 'pre.js' : __dirname + '/../pre.js'", ["pre.js", "src/pre.js"]),
+                 ("a?.5:'pre.js'", ["src/pre.js"], 1), ("f(a ? 1 : 2, '?') ? 'pre.js' : '../pre.js'", ["pre.js", "src/pre.js"]),
+                 # what code builds: counted, no record
+                 ("PRELOAD_ENTRY", [], 1), ("path.join(x, `${y}.js`)", [], 1), ("path.join(__dirname, x, 'pre.js')", [], 1),
+                 ("path.join(__dirname, 'preload-' + mode + '.js')", [], 1), ("path.join(__dirname, 'pre' + '.js')", [], 1),
+                 ("getPath('userData')", [], 1), ("cfg.get('theme') && path.join(__dirname, 'pre.js')", [], 1),
+                 ("path.join(process.resourcesPath, 'pre.js')", [], 1), ("__dirname + 'pre.js'", [], 1),
+                 ("__dirname + '/pre' + '.js'", [], 1), ("`${__dirname}/${x}.js`", [], 1), ("`${__dirname}pre.js`", [], 1),
+                 ("`x${__dirname}/pre.js`", [], 1), ("path.join(`${__dirname}`, 'pre.js')", [], 1), ("__dirname", [], 1),
+                 ("path.join(__dirname)", [], 1), ("path.join('x', __dirname, 'pre.js')", [], 1), ("join()", [], 1),
+                 ("path.join(__dirname, 'pre.js').replace('a', 'b')", [], 1), ("'pre.js'.replace('a', 'b')", [], 1),
+                 ("['pre.js'].join('gone')", [], 1), ("parts.join('-')", [], 1), ("path.join(__dirname, 'pre.js')[0]", [], 1),
+                 ("path.dirname(__dirname, 'pre.js')", [], 1), ("(a, 'pre.js')", [], 1), ("a ?? 'pre.js'", [], 1),
+                 ("path.join(__dirname, ...['pre.js'])", [], 1), ("require('./pre.js')", [], 1), ("a ? 'pre.js'", [], 1),
+                 ("new path.join(__dirname, 'pre.js')", [], 1), ("fjoin(__dirname, 'pre.js')", [], 1),
+                 ("path.join(__dirname, 'a\\u0062.js')", [], 1), ("'" + "x/" * 1100 + "pre.js'", [], 1),
+                 ("dev || 'pre.js'", ["src/pre.js"], 1), ("x || 'dist/pre.js' || 'pre.js'", ["dist/pre.js", "src/pre.js"], 1),
+                 ("dev && 'a.js' || 'pre.js'", ["src/pre.js"], 1),
+                 ("isDev ? path.join(__dirname, '..', 'dist', 'pre.js') : path.join(process.resourcesPath, 'm.js')",
+                  ["dist/pre.js"], 1), ("x ? '../../q.js' : 'dist/pre.js'", ["dist/pre.js"], 1),
+                 ("'../../x.js'", [], 1), ("'..'", [], 1), ("'./'", [], 1), ("''", [], 1),
+                 (f"'{EMAIL}/p.js'", [], 1), ("'a\tb.js'", [], 1),
+                 # a place on a computer
+                 ("'/opt/x/pre.js'", [], "local"), ("'C:/x/pre.js'", [], "local"), ("'file:///x/pre.js'", [], "local"),
+                 ("path.join('/Users/jane.doe/proj', 'pre.js')", [], "local"), ("path.join('/', 'pre.js')", [], "local"),
+                 ("path.resolve(__dirname, '/pre.js')", [], "local"), ("path.join(__dirname, 'C:/pre.js')", [], "local"),
+                 ("path.join(__dirname, '/pre.js')", ["src/pre.js"]),
+                 ("dev ? '/opt/x/pre.js' : 'pre.js'", ["src/pre.js"], "local"),
+                 # files that are not there
+                 ("dev ? 'gone1.js' : 'gone2.js'", ["src/gone1.js", "src/gone2.js"])]
+        for value, want, *left in cases:
             with self.subTest(value=value):
                 cov, records = self.app(dict(files, **{"package.json": package(),
                                                        "src/m.js": window(f"preload: {value}, x: 1")}))
                 self.assertEqual(keys(records, "desktop.process"), ["preload:" + w for w in want or ()])
-                self.assertEqual(bool(cov["notes"]), want is None)
+                left = left[0] if want is not None and left else want is None
+                self.assertEqual(cov["notes"], [desktop.LEFT["local" if left == "local" else "built"].format(1)]
+                                 if left else [])
                 for r in records:
                     if r["kind"] == "desktop.process":
                         self.assertEqual((r["source"]["path"], r["limitations"]),
@@ -889,13 +956,28 @@ class ScriptTest(Project):
         self.assertEqual((keys(records, "desktop.process"), cov["notes"]),
                          (["preload:pre.js"], [desktop.LEFT["cut"].format(1)]))
 
+    def test_a_choice_of_very_many_branches_is_not_read(self):
+        cov, records = self.js(window("preload: " + "(" * 40 + "'p.js'" + ")" * 40), **{"p.js": ""})
+        self.assertEqual((facts(records), cov["notes"]), ([], [desktop.LEFT["built"].format(1)]))
+        cov, records = self.js(window("preload: " + "a || " * 100 + "'p.js'"), **{"p.js": ""})
+        self.assertEqual(facts(records), [])
+
+    def test_the_real_preload_script_gives_the_side(self):
+        _, records = self.app({
+            "package.json": package(main="dist/main/index.js"), "dist/preload/index.js": "ipcRenderer.send('x')",
+            "dist/main/index.js": window("preload: isDev ? path.join(__dirname, '..', 'preload', 'index.js') : "
+                                         "path.join(process.resourcesPath, 'index.js')") + "ipcRenderer.send('y')"})
+        self.assertEqual(keys(records, "desktop.process"), ["main:dist/main/index.js", "preload:dist/preload/index.js"])
+        self.assertEqual([one(records, "desktop.ipc", k)["data"]["side"] for k in "xy"], ["preload", "renderer"])
+
     def test_a_file_of_the_app_may_have_any_name(self):
         _, records = self.js(window(f"preload: '{EMAIL}.js'"), **{f"{EMAIL}.js": ""})
         self.assertEqual(keys(records, "desktop.process"), [f"preload:{EMAIL}.js"])
 
     def test_a_choice_shows_the_literal_that_was_used(self):
-        _, records = self.js(window("preload: dev ? 'other-canary' : 'p.js'"), **{"p.js": ""})
+        _, records = self.js(window("preload: dev ? canary('other-canary') : 'p.js'"), **{"p.js": ""})
         self.assertEqual(one(records, "desktop.process")["source"]["excerpt"], "preload 'p.js'")
+        self.assertNotIn("canary", self.stored())
 
     def test_the_side_of_ipc_renderer(self):
         send = "ipcRenderer.send('x')"
@@ -975,11 +1057,17 @@ class PageTest(Project):
         return self.app(dict({"package.json": package(), "ui/p.html": html}, **files))
 
     def test_the_scripts_a_page_loads(self):
-        files = {"ui/a.js": "", "root.js": "", "ui/b/c.js": ""}
+        files = {"ui/a.js": "", "root.js": "", "ui/b/c.js": "", "ui/noext.js": "", "ui/fold/index.js": "",
+                 "ui/a b.js": "", "ui/é.js": "", "ui/a%20c.js": "", "ui/bare": ""}
         cases = [('src="a.js"', "ui/a.js", True), ("src='./a.js?v=1#x'", "ui/a.js", True), ("src=b/c.js", "ui/b/c.js", True),
                  ('src="../root.js"', "root.js", True), ('src="/root.js"', "root.js", True), ('defer src="g.js"', "ui/g.js",
                                                                                               False),
                  ('src="https://cdn.example.test/x.js"', None, None), ('src="//cdn.example.test/x.js"', None, None),
+                 ('src="noext"', "ui/noext", False), ('src="fold"', "ui/fold", False), ('src="bare"', "ui/bare", True),
+                 ('src="a%20b.js"', "ui/a b.js", True), ('src="%c3%A9.js"', "ui/é.js", True), ('src="%2e%2E/root.js"',
+                                                                                               "root.js", True),
+                 ('src="a%2520c.js"', "ui/a%20c.js", True), ('src="a%20c.js"', "ui/a c.js", False),
+                 ('src="a%zz.js"', "ui/a%zz.js", False), ('src="a%0Ab.js"', None, "note"),
                  ('src=""', None, None), ('a="b"src="a.js"', "ui/a.js", True), ('src="app://x/y.js"', None, None), ('data-src="a.js"', None, None),
                  ('src="../../x.js"', None, "note"), (f'src="{EMAIL}/x.js"', None, "note"),
                   ('src="file:///x/a.js"', None, "note"), ('src="C:/x/a.js"', None, "note")]
@@ -1284,13 +1372,13 @@ class PrivacyTest(Project):
     def test_excerpts_hold_the_match_only(self):
         _, records = self.js("/* Jane Roe */ ipcMain.on('x', () => { token = 'canary1'; }); y = 'canary2';\n"
                              "contextBridge.exposeInMainWorld('w', { a: 'canary3' /* canary4 */ });\n"
-                             + window("preload: join('canary5' ? __dirname : 1, 'p.js'), sandbox: false, u: 'canary6'")
+                             + window("preload: 'canary5' ? join(__dirname, 'p.js') : 1, sandbox: false, u: 'canary6'")
                              + "autoUpdater.setFeedURL('https://x.test/canary7');\n"
                              "protocol.registerSchemesAsPrivileged([{ x: 'canary8', scheme: 's' }]);"
                              " ipcMain.on(`k:${canary9()}`)", **{"p.js": ""})
         self.assertEqual(len([r for r in records if r["source"]["path"] == "m.js"]), 7)
         text = "\n".join(str(r["source"]["excerpt"]) for r in records)
-        for word in ("Jane", "canary1", "canary2", "canary3", "canary4", "canary6", "canary7", "canary8", "canary9"):
+        for word in ("Jane", "canary1", "canary2", "canary3", "canary4", "canary5", "canary6", "canary7", "canary8", "canary9"):
             self.assertNotIn(word, text)
 
     def test_addresses_and_paths_are_not_names(self):

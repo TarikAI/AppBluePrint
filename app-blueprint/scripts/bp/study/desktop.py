@@ -87,11 +87,16 @@ _TEMPLATE = re.compile(r"[`\\$]")
 _PATTERN = re.compile(r"[\\\n\r\u2028\u2029/\[\]]")  # what matters inside a regular expression
 _QUOTED = re.compile(r'''["'\\\n\r]''')
 _JUMP = re.compile(r"[(){}\[\],]")                # ... while a value of an object is skipped
+_CHOICE = re.compile(r"\|\||[?:(){}\[\]]")          # what matters while a value is split at ?: and ||
 _SCRIPT_OPEN = re.compile(r"(?i)<(?:!--|script(?=[\s/>]))")
 _SCRIPT_CLOSE = re.compile(r"(?i)</script(?=[\s/>])")
 _SCRIPT_TYPE = re.compile(r'''(?i)type\s{0,8}=\s{0,8}["']?([A-Za-z0-9.+/-]{0,80})''')
 _SCRIPT_SRC = re.compile(r'''(?i)src\s{0,8}=\s{0,8}(?:"([^"\n]{0,2048})"|'([^'\n]{0,2048})'|([^\s"'<>]{1,2048}))''')
 _TAG_MAX = 8192
+_VALUE_MAX = 2048        # characters of the value of preload
+_BRANCHES = 32           # steps while it is split
+_ENDINGS = ("", ".js", ".json", ".node")            # what Node tries behind a name
+_PATH_MODULES = tuple(f"require({q}{name}{q})" for q in "\"'" for name in ("path", "node:path"))
 
 _PAIRS = {("ipcMain", "handle"), ("ipcMain", "on"), ("ipcRenderer", "invoke"), ("ipcRenderer", "send"),
           ("webContents", "send")}
@@ -151,6 +156,7 @@ class _App:
         self.data = b""
         self.whole = False       # everything it holds was listed, so what is not there is missing
         self.room = 0            # bytes of members that may still be read
+        self.mains = {}          # folder -> the main of its package.json, or ""
 
 
 def run(target, em, opts):
@@ -291,22 +297,41 @@ class _Lane:
         for _ in app.named:
             budget.file()
 
-    def file(self, app, path, scan, preloads=(), waiting=None, stored=None):
-        entry = None if stored else app.members.get(path)
-        stored = stored or app.stored[path]
-        cap = self.em.budget.limits["textBytes"]
+    def read(self, app, path, stored=None):
+        """The bytes of a file of the app; Skip when it can not be read. stored: that of the folder beside an archive."""
+        entry, cap = None if stored else app.members.get(path), self.em.budget.limits["textBytes"]
         self.em.budget.check_time()
+        if entry is None:
+            return self.target.read(stored or app.stored[path], cap)
+        if min(entry[1], cap) > app.room:
+            raise safety.Skip("limit", SHARED)
+        data = asar.read_file(app.data, entry, cap)
+        app.room -= len(data)
+        return data
+
+    def main_of(self, app, folder):
+        """The main its package.json gives to a folder of the app, or "" when it gives none that can be read."""
+        if folder not in app.mains:
+            app.mains[folder] = ""
+            path = folder + "/package.json"
+            if path in app.stored:
+                try:
+                    doc = json.loads(safety.decode_text(self.read(app, path))[0], parse_int=_no_number,
+                                     parse_float=_no_number)
+                    main = doc.get("main") if isinstance(doc, dict) else None
+                    app.mains[folder] = main.replace("\\", "/")[:1024] if isinstance(main, str) else ""
+                except (safety.Skip, RecursionError) + safety.PARSE_ERRORS:
+                    pass  # the file is not one the lane reports on; index.js is what is left
+        return app.mains[folder]
+
+    def file(self, app, path, scan, preloads=(), waiting=None, stored=None):
         try:
-            if entry is None:
-                data = self.target.read(stored, cap)
-            else:
-                if min(entry[1], cap) > app.room:
-                    raise safety.Skip("limit", SHARED)
-                data = asar.read_file(app.data, entry, cap)
-                app.room -= len(data)
+            data = self.read(app, path, stored)
+            stored = stored or app.stored[path]
+            if path in app.members and stored == app.stored[path]:
                 self.em.budget.scanned()
         except safety.Skip as e:
-            self.skip(stored, e.reason, e.note)
+            self.skip(stored or app.stored[path], e.reason, e.note)
             return
         self.text(app, path, stored, data, scan, preloads, waiting)
 
@@ -499,20 +524,33 @@ class _File:
 
     # ---- the files a file names
 
-    def resolve(self, bases, value):
-        """(stored path, is it in the app) of a file named by value, tried below each folder of bases, then with .js
-        and as a folder's index.js, as Node does; None when it lies outside the app."""
+    def resolve(self, bases, value, exact=False):
+        """(stored path, is it in the app) of a file named by value, tried below each folder of bases; None when it
+        lies outside the app or names no file. exact: only as written (a script of a page); else as Node reads a name:
+        the file, with .js, .json or .node, then the folder: the main of its package.json (one level), its index.js."""
         first = None
         for base in bases:
             path = _join(base, value)
             if path is None:
                 continue
             first = first or path
-            for name in (path, path + ".js", path + ".cjs", path + ".mjs", path + "/index.js"):
-                for known in (self.app.stored, self.app.named):
-                    if name in known:
-                        return known[name], True
-        return None if first is None else (self.app.prefix + first, False)
+            found = self.known(path, ("",) if exact else _ENDINGS)
+            if found is None and not exact:
+                main = self.lane.main_of(self.app, path) if path else ""
+                inner = _join(path, main) if main else None
+                found = (inner and (self.known(inner, _ENDINGS) or self.known(inner + "/index.js"))) \
+                    or self.known(path + "/index.js" if path else "index.js")
+            if found:
+                return found, True
+        return (self.app.prefix + first, False) if first and value.strip("./") else None
+
+    def known(self, path, endings=("",)):
+        """The stored path of the first of path + ending that is a file of the app, or None."""
+        for ending in endings if path else ():
+            found = self.app.stored.get(path + ending) or self.app.named.get(path + ending)
+            if found:
+                return found
+        return None
 
     def process(self, role, stored, there, claim, offset, spans):
         if not there and (jsscan.hide_emails(stored) != stored or stored != safety.one_line(stored)):
@@ -523,7 +561,7 @@ class _File:
 
     def preloads(self):
         """(stored path, is it in the app, offset, spans) of every preload script named in a webPreferences object."""
-        text, out, end = self.code.text, [], 0
+        text, end = self.code.text, 0
         self.work = 4 * len(text) + 4096
         for g, m in self.matches(_PREFERENCES, text):
             start = g + len(m.group(0))
@@ -536,46 +574,139 @@ class _File:
                 self.leave("cut")
             for name, ks, ke, vs, ve in members:
                 if name == "preload":
-                    out += self.preload(text, ks, ke, vs, min(ve, vs + 2048))
-        return out
+                    yield from self.preload(ks, ke, vs, ve)
 
-    def preload(self, text, ks, ke, vs, ve):
-        found = [(vs + m.start(), vs + m.end(), next(x for x in m.groups() if x is not None))
-                 for m in _LITERAL.finditer(text[vs:ve])
-                 if self.code.mask[vs + m.start()] == _OPEN and not text[max(0, vs + m.start() - 12):vs + m.start()].rstrip("( ").endswith(("require", "["))]
-        if not found:
-            return []
-        if any(self.secret(s, e) for s, e, _ in found):
-            self.leave("secret")
-            return []
-        raw = text[vs:ve]
-        here = self.stored_folder()
-        plain = []
-        for _, _, value in found:  # `${__dirname}/preload.js`: the folder of this file
-            if value.startswith("${__dirname}"):
-                value = value[len("${__dirname}"):]
-            elif "${" in value:
+    def preload(self, ks, ke, vs, ve):
+        """(stored path, is it in the app, offset, spans) of each file the value of preload at [vs, ve) names."""
+        for s, e in self.branches(vs, ve):
+            self.em.budget.check_time()
+            found = self.names(s, e)
+            if isinstance(found, str):
+                self.leave(found)
+                continue
+            bases, value, spans, sure = found
+            place = self.resolve(bases, value)
+            if place is None or not (sure or place[1]):
                 self.leave("built")
-                return []
-            plain.append(value)
-        alone = raw.strip() == text[found[0][0]:found[0][1]] and "${" not in raw
-        if any(self.local(v) for v in plain) or (alone and plain[0].startswith("/")):
-            self.leave("local")
-            return []
-        spans = [(ks, ke)] + [(s, e) for s, e, _ in found]
-        whole = self.resolve((here, ""), "/".join(plain))
-        if whole is not None and whole[1]:
-            return [whole + (ks, spans)]
-        chosen = "?" in raw or "||" in raw
-        if chosen:
-            each = [(self.resolve((here, ""), v), s, e) for v, (s, e, _) in zip(plain, found)]
-            each = [place + (ks, [(ks, ke), (s, e)]) for place, s, e in each if place is not None and place[1]]
-            if each:
-                return each
-        if whole is None or chosen or not plain[-1].strip("./"):
+                continue
+            yield place + (ks, [(ks, ke)] + spans)
+
+    def branches(self, s, e):
+        """The values a choice (?: and ||) can give, each as (start, end); one of too many characters or steps is left
+        out."""
+        text, todo, steps = self.code.text, [(s, e)], 0
+        if e - s > _VALUE_MAX:
             self.leave("built")
-            return []
-        return [whole + (ks, spans)]
+            return
+        while todo:
+            steps += 1
+            if steps > _BRANCHES:
+                self.leave("built", len(todo))
+                return
+            s, e = todo.pop()
+            s, e = self.code.blank(s, e), self.code.back(e) + 1
+            marks, groups = self.split(s, e)
+            choice = next((k for k, (_, c) in enumerate(marks) if c == "?"), None)
+            if choice is not None:
+                colon, open_ = None, 0
+                for at, c in marks[choice:]:
+                    open_ += {"?": 1, ":": -1}.get(c, 0)
+                    if not open_:
+                        colon = at
+                        break
+                if colon is not None:
+                    todo += [(colon + 1, e), (marks[choice][0] + 1, colon)]
+                    continue
+            elif marks and marks[0][1] == "||":
+                ends = [at for at, _ in marks] + [e]
+                todo += reversed(list(zip([s] + [at + 2 for at in ends[:-1]], ends)))
+                continue
+            elif len(groups) == 1 and groups[0] == (s, e - 1) and text[s] == "(":
+                todo.append((s + 1, e - 1))
+                continue
+            yield s, e
+
+    def split(self, s, e):
+        """(the '?', ':' and '||' outside every bracket as (place, sign), the outermost brackets as (open, close))."""
+        text, mask, marks, groups, depth, skip = self.code.text, self.code.mask, [], [], 0, -1
+        for m in _CHOICE.finditer(text, s, e):
+            i, c = m.start(), m.group()
+            if mask[i] or i < skip:
+                continue
+            if c in "([{":
+                if not depth:
+                    groups.append((i, None))
+                depth += 1
+            elif c in ")]}":
+                depth -= 1
+                if not depth:
+                    groups[-1] = (groups[-1][0], i)
+                if depth < 0:
+                    break  # it does not fit together
+            elif c == "?" and (text[i + 1] == "?" or (text[i + 1] == "." and not text[i + 2:i + 3].isdigit())):
+                skip = i + 2  # a ?? b, a?.b
+            elif not depth:
+                marks.append((i, c))
+        return marks, groups
+
+    def literal(self, s, e):
+        """The text of the literal that is all of [s, e), or None; one of a template with code in it as written."""
+        m = _LITERAL.fullmatch(self.code.text, s, e) if s < e and self.code.mask[s] == _OPEN else None
+        return None if m is None else next(x for x in m.groups() if x is not None)
+
+    def names(self, s, e):
+        """(folders it can lie below, path, literal spans, may it be said to be missing) of the file [s, e) names: one
+        literal, __dirname + "/x", `${__dirname}/x`, or one join() or resolve() of literals behind an optional
+        __dirname or app.getAppPath(); else why it is left out."""
+        text, code, here = self.code.text, self.code, self.stored_folder()
+        value = self.literal(s, e)
+        if value is not None:
+            if not value.startswith("${__dirname}/"):
+                return self.checked((here, ""), [(value, s, e)], 1)
+            return self.checked((here,), [(value[len("${__dirname}"):], s, e)])
+        if text.startswith("__dirname", s, e):
+            plus = code.blank(s + len("__dirname"), e)
+            i = code.blank(plus + 1, e)
+            value = self.literal(i, e) if text[plus:plus + 1] == "+" else None
+            return self.checked((here,), [(value, i, e)]) if value and value.startswith("/") else "built"
+        _, groups = self.split(s, e)
+        if not groups or groups[-1][1] != e - 1 or text[groups[-1][0]] != "(":
+            return "built"
+        i, name = groups[-1][0] + 1, _joins(text[s:groups[-1][0]])
+        bases, values = (here, ""), []
+        while name and i < e - 1:
+            end, _ = self.value_end(i, e - 1)
+            a, b = code.blank(i, end), code.back(end) + 1
+            value = self.literal(a, b)
+            if a >= end == e - 1:  # a comma behind the last one
+                break
+            if value is not None:
+                values.append((value, a, b))
+            elif values or len(bases) == 1:
+                return "built"
+            elif text[a:b] == "__dirname":
+                bases = (here,)
+            elif _names(text[a:b].removesuffix("()"))[-2:] == ["app", "getAppPath"] and text[a:b].endswith("()"):
+                bases = ("",)
+            else:
+                return "built"
+            i = end + 1
+        if not values:
+            return "built"
+        free = len(values) if name == "resolve" else len(bases) - 1
+        return self.checked(bases, values, free,
+                            len(values) > 1 or len(bases) == 1)  # x.join("-") may be anything
+
+    def checked(self, bases, values, free=0, sure=True):
+        """What names() gives for these literals (value, start, end). free: how many of them, from the first, are
+        absolute when they begin with '/'."""
+        if any(self.secret(s, e) for _, s, e in values):
+            return "secret"
+        if any(self.local(v) for v, _, _ in values) or any(v.startswith("/") for v, _, _ in values[:free]):
+            return "local"
+        if any("${" in v for v, _, _ in values):
+            return "built"
+        return bases, "/".join(v for v, _, _ in values), [(s, e) for _, s, e in values], sure
 
     def stored_folder(self):
         """The folder of this file in the app."""
@@ -650,8 +781,41 @@ def _last_name(expression):
     return expression.strip().rsplit(".", 1)[-1] if _dotted(expression) else "param"
 
 
+def _names(expression):
+    """The names of a dotted expression (a.b, a?.b), or [] when it is anything else."""
+    names = [p.strip() for p in expression.replace("?.", ".").split(".")]
+    return names if all(n.isidentifier() for n in names) else []
+
+
+def _joins(callee):
+    """"join" or "resolve" when callee is that function of the path module as code writes it: join, path.join,
+    require("path").join, (0, path.join); else ""."""
+    callee = callee.strip()
+    if callee.startswith("(") and callee.endswith(")"):
+        zero, _, callee = callee[1:-1].partition(",")
+        if zero.strip() != "0":
+            return ""
+    head, _, last = callee.rpartition(".")
+    known = "".join(head.split()) in _PATH_MODULES and last.strip() or (_names(callee) or [""])[-1]
+    return known if known in ("join", "resolve") else ""
+
+
+def _decoded(value):
+    """value with every %XX decoded once, as a browser does with the address of a file."""
+    head, *rest = value.split("%")
+    out = head.encode("utf-8", "replace")
+    for piece in rest:
+        code = piece[:2]
+        if len(code) == 2 and all(c in "0123456789abcdefABCDEF" for c in code):
+            out += bytes((int(code, 16),)) + piece[2:].encode("utf-8", "replace")
+        else:
+            out += b"%" + piece.encode("utf-8", "replace")
+    return out.decode("utf-8", "replace")
+
+
 def _join(base, value):
-    """value read as a path below the folder base, '.' and '..' resolved; None when it leaves the app or is empty."""
+    """value read as a path below the folder base, '.' and '..' resolved ("" is the app's own folder); None when it
+    leaves the app."""
     out = [p for p in base.split("/") if p]
     for part in value.split("/"):
         if part == "..":
@@ -660,7 +824,7 @@ def _join(base, value):
             out.pop()
         elif part not in ("", "."):
             out.append(part)
-    return "/".join(out) or None
+    return "/".join(out)
 
 
 # ------------------------------------------------------------------------------------------------ what is code
@@ -943,11 +1107,11 @@ def _package(f, preloads):
             return value
         return None
 
-    def text(key):
-        value = doc.get(key)
+    def text(value):
         return clean(safety.clean_text(value)) if isinstance(value, str) and value else None
 
-    name, version, main = text("name"), text("version"), text("main")
+    raw = doc.get("main") if isinstance(doc.get("main"), str) else ""
+    name, version, main = text(doc.get("name")), text(doc.get("version")), text(raw.replace("\\", "/"))
     listed = doc.get("dependencies")
     names, size, over = [], 0, 0
     for i, dependency in enumerate(sorted(listed) if isinstance(listed, dict) else ()):
@@ -980,7 +1144,7 @@ def _package(f, preloads):
             f.leave("secret")
         else:
             f.emit("desktop.process", f"main:{place[0]}", f"The main process runs {place[0]}.", {},
-                   () if place[1] else (NOT_IN_APP,), excerpt=main)
+                   () if place[1] else (NOT_IN_APP,), excerpt=safety.clean_text(raw))
     if isinstance(listed, dict) and "electron-updater" in listed:
         f.emit("desktop.updater", "electron-updater", "The app updates itself with electron-updater.", {},
                excerpt="electron-updater")
@@ -1186,8 +1350,8 @@ def _loads(f, tag, offset):
     if f.local(path):
         f.leave("local")
         return
-    here = f.stored_folder()
-    place = f.resolve(("", here) if path.startswith("/") else (here,), path)
+    here, name = f.stored_folder(), _decoded(path)
+    place = f.resolve(("", here) if path.startswith("/") else (here,), name, exact=True)
     if place is None:
         f.leave("built")
         return
