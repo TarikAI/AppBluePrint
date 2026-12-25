@@ -2953,5 +2953,61 @@ class SurvivorTest(Project):
         self.assertNotIn("Zz91", self.stored())
 
 
+class RoundTwoMutantTest(Project):
+    """Guards of the second round that single-line mutants showed to be untested."""
+
+    def test_the_free_text_rules_with_a_password_that_is_no_token(self):
+        pw = "hunter" + "2x"
+        lines = {"tool --password " + pw + " now": "tool --password <redacted>",
+                 "curl -u bob:" + pw + " url": "curl -u <redacted>",
+                 "mysql -p" + pw + " db": "mysql -p<redacted>",
+                 "mysql -p " + pw: "mysql -p <redacted>",
+                 "send Bearer " + pw + " along": "send Bearer <redacted>",
+                 "the password is " + pw: "the password is <redacted>",
+                 "password\n" + pw + "\nrest": "password <redacted> rest",
+                 "a password was asked": "a password was asked",
+                 "run -u now": "run -u now", "password:": "password:"}
+        _, records = self.rea([rec(i, limitations=[x]) for i, x in enumerate(lines)])
+        got = {r["key"]: r["limitations"][0] for r in records}
+        self.assertEqual([got[f"list_strings:{i}"] for i in range(len(lines))], list(lines.values()))
+
+    def test_a_very_long_text_is_not_read(self):
+        long = "word " * 20000
+        _, records = self.rea([rec(1, [long], limitations=[long], evidence_id=long)],
+                              [{"unknown_id": "u", "question": long}])
+        got = by_kind(records)
+        record = got["rea.list-strings"]["list_strings:1"]
+        self.assertEqual((record["data"]["result"], record["limitations"][0]),
+                         (["<long text not stored>"], "<long text not stored>"))
+        self.assertEqual(got["rea.unknown"]["u"]["claim"], "<long text not stored>")
+
+    def test_a_hidden_value_is_said(self):
+        for result in (["--password", "x1"], {"headers": {"a": "x1"}}, {"n": int("9" * 40)}, {"token": "x1"}):
+            with self.subTest(result=str(result)[:30]):
+                _, records = self.rea([rec(1, result)])
+                self.assertIn(importers.REPLACED, records[0]["limitations"])
+
+    def test_a_refused_record_is_noted_by_every_lane(self):
+        def only(value, forms):
+            return "zzfolder" in value
+
+        with mock.patch.object(importers, "names_machine", only), mock.patch.object(capture, "names_machine", only):
+            studies = [self.rea([rec(1, subject={"name": "zzfolder"}, locations=[])])[0],
+                       self.tree("jadx", {"resources/AndroidManifest.xml": manifest(
+                           '<uses-permission android:name="a.zzfolder"/>')})[0],
+                       self.cap([step(1, "click", target="a", requests=[request("https://a.test/x?zzfolder=1")])])[0]]
+        for study in studies:
+            self.assertIn("not stored: a value names a folder", " ".join(study["coverage"]["notes"]))
+
+    def test_six_letters_and_digits_are_enough_to_look_without_separators(self):
+        _, records = self.cap([step(1, "type", value="ab-cd-ef"), step(2, "click", target="see abcdef")])
+        self.assertNotIn("abcdef", self.stored())
+
+    def test_joined_pairs_do_not_count_as_typed_values(self):
+        steps = [step(i, "type", target=f"f{i}", value=f"value{i:04d}") for i in range(400)]
+        _, records = self.cap(steps + [step(900, "click", target="kept label")])
+        self.assertIn("900 click kept label", by_kind(records)["flow.step"])
+
+
 if __name__ == "__main__":
     unittest.main()

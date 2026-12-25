@@ -748,7 +748,6 @@ class _Flow:
                         name = "{id}"
                     elif self.holds_typed(name):
                         self.counts["typed"] += 1
-                        self.swapped += 1
                         swapped[0] = True
                         name = "{id}"
                     sub = clean(raw.get(key), sub)
