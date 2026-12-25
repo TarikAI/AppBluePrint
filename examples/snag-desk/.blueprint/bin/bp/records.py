@@ -646,8 +646,10 @@ def _kill_tree(proc):
     recorded as a timeout: the process group on POSIX, taskkill /T on Windows."""
     try:
         if os.name == "nt":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            taskkill = core.program("taskkill")
+            if taskkill:
+                subprocess.run([taskkill, "/F", "/T", "/PID", str(proc.pid)], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
         else:
             import signal
             os.killpg(proc.pid, signal.SIGKILL)

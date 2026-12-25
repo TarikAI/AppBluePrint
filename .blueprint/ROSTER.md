@@ -315,17 +315,17 @@ Ownership follows the rules below in order; **the last matching rule wins**, as 
 
 **W2 Evidence and study**
 
-- ○ `app-blueprint/scripts/bp/study/source.py`
-- ○ `app-blueprint/scripts/bp/study/trace.py`
-- ○ `app-blueprint/tests/test_study_source.py`
+- ◑ `app-blueprint/scripts/bp/study/source.py`
+- ◑ `app-blueprint/scripts/bp/study/trace.py`
+- ◑ `app-blueprint/tests/test_study_source.py`
 
 ### W2-W
 
 **W2 Evidence and study**
 
-- ○ `app-blueprint/scripts/bp/study/web.py`
-- ○ `app-blueprint/scripts/bp/study/jsscan.py`
-- ○ `app-blueprint/tests/test_study_web.py`
+- ◑ `app-blueprint/scripts/bp/study/web.py`
+- ◑ `app-blueprint/scripts/bp/study/jsscan.py`
+- ◑ `app-blueprint/tests/test_study_web.py`
 
 ### W2-D
 
@@ -339,11 +339,11 @@ Ownership follows the rules below in order; **the last matching rule wins**, as 
 
 **W2 Evidence and study**
 
-- ○ `app-blueprint/scripts/bp/study/axml.py`
-- ○ `app-blueprint/scripts/bp/study/aabproto.py`
-- ○ `app-blueprint/scripts/bp/study/dex.py`
-- ○ `app-blueprint/scripts/bp/study/mobile.py`
-- ○ `app-blueprint/tests/test_study_mobile.py`
+- ◑ `app-blueprint/scripts/bp/study/axml.py`
+- ◑ `app-blueprint/scripts/bp/study/aabproto.py`
+- ◑ `app-blueprint/scripts/bp/study/dex.py`
+- ◑ `app-blueprint/scripts/bp/study/mobile.py`
+- ◑ `app-blueprint/tests/test_study_mobile.py`
 
 ### W2-DA
 

@@ -1,4 +1,4 @@
-# app-blueprint tool 1.9.3
+# app-blueprint tool 1.9.4
 blueprint.py
 bp/__init__.py
 bp/api.py
@@ -30,9 +30,17 @@ bp/rules.py
 bp/signals.py
 bp/status.py
 bp/study/__init__.py
+bp/study/aabproto.py
+bp/study/axml.py
+bp/study/dex.py
 bp/study/engine.py
+bp/study/jsscan.py
 bp/study/keys.py
+bp/study/mobile.py
 bp/study/safety.py
+bp/study/source.py
+bp/study/trace.py
+bp/study/web.py
 bp/unknowns.py
 bp/validate.py
 bp/verify.py
