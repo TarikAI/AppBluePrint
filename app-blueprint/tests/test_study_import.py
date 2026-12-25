@@ -1671,7 +1671,8 @@ class CredentialTest(Project):
         got = r["data"]["result"]
         self.assertEqual(got["v"], [f"<text:{len(v)} chars>" for v in values])
         first, second = f"<text:{len('curl -u bob:' + PW)} chars>", f"<text:{len('mysql -p' + PW)} chars>"
-        self.assertEqual((got[first], got[second]), (1, 2))
+        # both keys hold the word "pw" (in the password itself): a credential name, so the values go
+        self.assertEqual((got[first], got[second]), ("<redacted>", "<redacted>"))
         self.assertEqual((got["keep"], got["digest"], got["address"], got["url"]),
                          ("a.b$c:<d>-e_1", "sha256:" + SHA, "0x1000", "https://h.test/u/{id}"))
         self.assertIn(importers.REPLACED, r["limitations"])
