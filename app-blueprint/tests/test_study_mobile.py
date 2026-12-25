@@ -1763,6 +1763,12 @@ class LimitsTest(Project):
             self.assertLess(mib, 40)
             self.assertEqual(len(coverage["notes"]), notes)
 
+    def test_a_raised_member_limit_counts(self):
+        with mock.patch.dict(safety.LIMITS, memberBytes=100):  # the default; this study was given more
+            data = stored_zip({AXML: A.make_axml(A.SNAGDESK_MANIFEST), BUNDLE: "x" * 200, "assets/b.jsbundle": "x" * 9001})
+            _, coverage, _ = run_lane(self.put("a.apk", data), memberBytes=9000)
+        self.assertEqual(coverage["skipped"], {"too-large": 1})
+
     def test_the_caps_at_their_boundary(self):
         lane = mobile._Lane(mock.Mock(), mock.Mock())
         with mock.patch.object(mobile, "HINTS_MAX", 3), mock.patch.object(mobile, "TOKENS_MAX", 100):

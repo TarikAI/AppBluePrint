@@ -268,7 +268,9 @@ class _Lane:
 
     def read(self, z, name, prefix, cap="memberBytes", most=None):
         """The bytes of a member, or None when it cannot be read (reported). most: a smaller limit, for JavaScript."""
-        cap = min(self.em.budget.limits[cap], most or safety.LIMITS["memberBytes"])
+        cap = self.em.budget.limits[cap]
+        if most:
+            cap = min(cap, most)
         try:
             return z.read(name, cap)
         except safety.Skip as e:
