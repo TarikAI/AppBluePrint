@@ -1323,7 +1323,7 @@ class SecondRoundTest(Project):
 
     def test_names_and_link_parts_that_are_fine_are_kept(self):
         body = ('<uses-permission android:name="com.x.permission.GO-2"/><application>'
-                '<activity android:name=".A$B">%s</activity><service android:name="@string/name"/></application>'
+                '<activity android:name=".A$B">%s</activity><service android:name="${serviceName}"/></application>'
                 % intent('<data android:scheme="${appScheme}" android:host="*.h.test"/>'))
         _, records = self.tree("jadx", {"resources/AndroidManifest.xml": manifest(body)})
         got = by_kind(records)
@@ -1349,9 +1349,29 @@ class SecondRoundTest(Project):
         _, records = self.tree("jadx", files)
         self.assertEqual(sorted(by_kind(records)["mobile.endpoint"]), ["/api/in", "/api/kt", "/api/plain"])
 
+    def folders(self):
+        return [self.root, self.tmp / "in", Path(tempfile.gettempdir()), Path.home()]
+
+    def spellings(self, folder):
+        """The folder as a URL, a tool or a system may write it."""
+        path = str(folder).replace("\\", "/").rstrip("/")
+        out = {path, str(folder)}
+        if path[1:2] == ":":
+            out.add("/" + path[0] + path[2:])
+        return out | {p.replace(" ", "%20") for p in out}
+
+    def assertNoFolder(self):
+        """The folder as plain text, in any spelling, in anything stored (not through the rule that refuses it)."""
+        stored = self.stored().lower()
+        for folder in self.folders():
+            for form in evidence.path_forms(str(folder)) | self.spellings(folder):
+                form = form.rstrip("/\\").lower()
+                for text in (form, json.dumps(form)[1:-1]):
+                    self.assertNotIn(text, stored, str(folder))
+
     def test_no_known_folder_of_this_machine_is_stored(self):
         forms = []
-        for folder in (self.root, self.tmp / "in", Path(tempfile.gettempdir()), Path.home()):
+        for folder in self.folders():
             forms += sorted(evidence.path_forms(str(folder)))
         for i, form in enumerate(forms):
             where = form.rstrip("/\\") + "/file.txt"
@@ -1361,17 +1381,47 @@ class SecondRoundTest(Project):
             self.rea([rec(i, {where: where, "a": "see " + where}, limitations=[where], authority=where,
                           locations=[{"kind": "address", "address": where}])], [{"unknown_id": "u", "question": where}])
             xml = where.replace("&", "&amp;").replace('"', "&quot;")
-            self.tree("jadx", {"sources/a.java": 'x = "/api%s"; y = "%s";\n' % (where.replace("\\", "/"), url),
+            self.tree("jadx", {"sources/a.java": 'y = "%s";\n' % url,
                                "resources/AndroidManifest.xml": manifest(
                                    '<uses-permission android:name="%s"/>' % xml, 'package="com.x" '
                                    'android:versionName="%s"' % xml)})
-        folders = [str(self.root), str(self.tmp / "in"), tempfile.gettempdir(), str(Path.home())]
-        known = evidence.known_folders(self.root)  # the engine knows the project, the temp and the home folder
-        for path in sorted((self.root / ".blueprint" / "studies").rglob("evidence.jsonl")):
-            for line in path.read_text(encoding="utf-8").splitlines():
-                record = json.loads(line)
-                for text in _texts(record):
-                    self.assertFalse(evidence.names_folder(text, known), (folders, text))
+        self.assertNoFolder()
+
+    def test_no_folder_is_composed_into_a_key(self):
+        for folder in self.folders():
+            for form in sorted(self.spellings(folder)):
+                bare = form.rstrip("/\\").replace("\\", "/").lstrip("/").replace(" ", "%20")
+                if not bare:
+                    continue
+                self.cap([step(1, "navigate", url="http://h.test/%s/a.js" % bare,
+                               requests=[request("http://h.test/%s/a.js" % bare)])],
+                         har={"log": {"entries": [{"request": {"method": "GET", "url": "http://h.test/%s/a.js" % bare},
+                                                   "response": {"status": 200}}]}})
+                for package, name in (("ok.app", "@string/%s/x" % bare), ("ok.app", "@/%s/x" % bare),
+                                      ("@/%s" % bare, ".M"), ("@string/%s" % bare, ".M")):
+                    body = ('<application><activity android:name="%s">%s</activity><service android:name="%s"/>'
+                            '</application>' % (name, intent('<data android:scheme="s" android:host="@/%s"/>' % bare),
+                                                name))
+                    self.tree("jadx", {"resources/AndroidManifest.xml": manifest(body, 'package="%s"' % package)})
+        self.assertNoFolder()
+
+    def test_a_request_that_names_a_folder_is_left_out_and_counted(self):
+        url = "http://h.test/" + str(Path.home()).replace("\\", "/").replace(" ", "%20").lstrip("/") + "/a.js"
+        study, records = self.cap([step(1, "navigate", url=url, requests=[request(url), request("http://h.test/ok")])])
+        got = by_kind(records)
+        self.assertEqual(list(got["web.endpoint"]), ["GET h.test/ok"])
+        self.assertIn("2 requests or navigate URLs named a folder of this machine and were left out",
+                      study["coverage"]["notes"])
+        self.assertIn("1 navigate", got["flow.step"])
+
+    def test_a_placeholder_and_a_resource_reference_as_a_host_stay(self):
+        body = ('<application><activity android:name="${applicationId}">%s</activity></application>'
+                % intent('<data android:scheme="@string/scheme" android:host="h.test"/>'))
+        _, records = self.tree("jadx", {"resources/AndroidManifest.xml": manifest(body)})
+        got = by_kind(records)
+        self.assertEqual(list(got["mobile.deeplink"]), ["@string/scheme://h.test"])
+        self.assertIn("mobile.screen", got)
+        self.assertEqual(got["mobile.package"]["com.x"]["coverage"], "complete")
 
 
 class TypedValueTest(Project):
@@ -1986,7 +2036,8 @@ REGEX_CASES = {  # pattern -> (prefix, filler, terminator)
     importers._IDENTIFIER.pattern: [("a", "a", "!")],
     importers._SCHEME.pattern: [("a", "a", "!")],
     importers._HOST.pattern: [("a", "a", "!"), ("[", ":", "!")],
-    importers._REFERENCE.pattern: [("@", "a", "!"), ("${", "a", "!")],
+    importers._PLACEHOLDER.pattern: [("${", "a", "!")],
+    importers._RESOURCE.pattern: [("@", "a", "!"), ("@", "a.", ":"), ("@a/", "a", "!")],
     importers._ASSIGNED.pattern: [("a", "a", "!"), ("a=", "a", "/"), ("password", " ", "!"), ("a", "=", "a"),
                                   ("a", "\"", "!"), ("a", "]", "!")],
     importers._CAMEL.pattern: [("A", "A", "a"), ("a", "a", "!"), ("1", "1", "a")],

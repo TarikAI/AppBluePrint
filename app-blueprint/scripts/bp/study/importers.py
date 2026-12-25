@@ -57,7 +57,8 @@ _EMBEDDED = re.compile(r"(?<![A-Za-z])(?:https?|wss?)://[^\s\"'<>`]{1,4096}")  #
 _IDENTIFIER = re.compile(r"[\w.$-]{1,512}")
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,63}")
 _HOST = re.compile(r"[\w.*-]{1,255}|\[[0-9A-Fa-f:.]{2,45}\]")
-_REFERENCE = re.compile(r"@[\w./-]{1,255}|\$\{[\w.]{1,255}\}")  # a resource or a build placeholder
+_PLACEHOLDER = re.compile(r"\$\{[\w.]{1,255}\}")  # a build placeholder
+_RESOURCE = re.compile(r"@(?:[\w.]{1,100}:)?[A-Za-z_]{1,64}/[\w.]{1,255}")  # @type/name: one '/', never a folder
 _PARTS = {"name": _IDENTIFIER, "package": _IDENTIFIER, "scheme": _SCHEME, "host": _HOST}
 _LINK = ("scheme", "host", "path", "pathPrefix", "pathPattern")
 _YML = re.compile(r"(minSdkVersion|targetSdkVersion|versionCode|versionName):")
@@ -909,7 +910,9 @@ def _value(name, value, left):
         value = jsscan.path_of(value.split("#", 1)[0].split("?", 1)[0])
     value = safety.clean_text(value)
     rule = _PARTS.get(name)
-    if rule is not None and value and not (rule.fullmatch(value) or _REFERENCE.fullmatch(value)):
+    # a component or package name is never a resource reference: the engine writes it into a longer key
+    also = (_PLACEHOLDER,) if name in ("name", "package") else (_PLACEHOLDER, _RESOURCE)
+    if rule is not None and value and not (rule.fullmatch(value) or any(r.fullmatch(value) for r in also)):
         left["url"] += 1  # a URL, an address or a password where a name belongs
         return None
     value = jsscan.hide_emails(value, "{id}")
