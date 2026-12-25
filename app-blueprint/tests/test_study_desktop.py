@@ -76,6 +76,7 @@ class Project(unittest.TestCase):
         root = root or self.root
         record = engine.run_study(root, "desktop", target, study_id=sid or f"S-t{self.n}", own=True, lanes=[desktop],
                                   **kw)
+        without_scan(record["coverage"])
         return record, evidence.load(root, record["id"])
 
     def app(self, files, **kw):
@@ -93,6 +94,13 @@ class Project(unittest.TestCase):
                          if p.is_file())
 
 
+def without_scan(coverage):
+    """The coverage without the note that every study with a script, a page or a package.json has."""
+    if desktop.SCAN in coverage["notes"]:
+        coverage["notes"].remove(desktop.SCAN)
+    return coverage
+
+
 def run_lane(path, limits=None, root=None):
     """The lane alone, with the engine's Target and Emitter and nothing written: (coverage, records, budget)."""
     budget = safety.Budget(limits)
@@ -104,7 +112,7 @@ def run_lane(path, limits=None, root=None):
     except safety.Stop as e:
         em.coverage["stoppedBy"] = e.stoppedBy
     records, coverage = em.finish()
-    return coverage, records, budget
+    return without_scan(coverage), records, budget
 
 
 def keys(records, kind):
@@ -353,8 +361,9 @@ class FixtureTest(Project):
                          {"desktop.ipc", "desktop.process", "desktop.updater"})
         for r in records:
             self.assertIn(r["kind"], desktop.KINDS)
+            side = [desktop.SIDE_NAMED] if r["data"].get("side") == "preload" else []
             self.assertEqual((r["coverage"], r["limitations"], r["basis"], r["by"].split("@")[0]),
-                             ("complete", [], "observed", "tool:desktop"))
+                             ("complete", side, "observed", "tool:desktop"))
 
     def test_an_archive_and_the_three_folder_layouts(self):
         archive = FA.make_asar(self.tmp / "in/one/app.asar", FA.ELECTRON_FILES)
@@ -986,14 +995,52 @@ class ScriptTest(Project):
         files = {"package.json": package(), "a-pre.js": send, "b.js": send, "node_modules/p/z.js": send,
                  "c.js": send + ";contextBridge.exposeInMainWorld('w', api)",
                  "z.js": window("preload: 'a-pre.js'") + window("preload: 'node_modules/p/z.js'")}
+        files["loaded.js"] = files["d.js"] = send
+        files["d.js"] += "; contextBridge.exposeInMainWorld(name, api)"
+        files["comment.js"] = send + "; // contextBridge.exposeInMainWorld(name, api)"
+        files["m.js"] = "ipcMain.on('x')"
+        files["p.html"] = f"<script src='loaded.js'></script><script>{send}</script>"
         _, records = self.app(files)
-        self.assertEqual({r["source"]["path"]: r["data"]["side"] for r in records if r["kind"] == "desktop.ipc"},
-                         {"a-pre.js": "preload", "b.js": "renderer", "c.js": "preload", "node_modules/p/z.js": "preload"})
+        self.assertEqual({r["source"]["path"]: (r["data"]["side"], r["limitations"]) for r in records
+                          if r["kind"] == "desktop.ipc"},
+                         {"a-pre.js": ("preload", [desktop.SIDE_NAMED]), "b.js": ("renderer", [desktop.SIDE_GUESS]),
+                          "c.js": ("preload", [desktop.SIDE_BRIDGE]), "d.js": ("preload", [desktop.SIDE_BRIDGE]),
+                          "comment.js": ("renderer", [desktop.SIDE_GUESS]), "loaded.js": ("renderer", []),
+                          "p.html": ("renderer", []), "m.js": ("main", []),
+                          "node_modules/p/z.js": ("preload", [desktop.SIDE_NAMED, desktop.DEPENDENCY])})
         files = {"package.json": package(), "a.js": send, "b.js": send + ";" + window("preload: 'a.js'"),
                  "p.html": "<script>" + window("preload: 'q.js'") + "</script>", "k.js": send, "q.js": send}
         _, records = self.app(files)
         self.assertEqual({r["source"]["path"]: r["data"]["side"] for r in records if r["kind"] == "desktop.ipc"},
                          {"a.js": "preload", "b.js": "renderer", "k.js": "renderer", "q.js": "preload"})
+
+    def test_what_a_dependency_holds(self):
+        _, records = self.app({"package.json": package(main="node_modules/x/m.js"), "node_modules/x/m.js":
+                               "x = {sandbox: false}", "node_modules/x/test/p.html": "<script src='a.js'></script>",
+                               "p.html": "<script src='node_modules/x/m.js'></script><script src='q.js'></script>"})
+        where = {r["key"]: (r["limitations"], r["claim"]) for r in records if r["kind"] != "desktop.package"}
+        self.assertEqual({k: v[0] for k, v in where.items()}, {
+            "main:node_modules/x/m.js": [desktop.DEPENDENCY], "sandbox": [desktop.DEPENDENCY],
+            "renderer:node_modules/x/test/p.html": [desktop.DEPENDENCY],
+            "renderer:node_modules/x/test/a.js": [desktop.NOT_IN_APP, desktop.DEPENDENCY], "renderer:p.html": [],
+            "renderer:node_modules/x/m.js": [desktop.DEPENDENCY], "renderer:q.js": [desktop.NOT_IN_APP]})
+        self.assertEqual(where["renderer:node_modules/x/test/p.html"][1],
+                         "A dependency of the app has the page node_modules/x/test/p.html.")
+
+    def test_one_note_says_what_the_scan_does_not_see(self):
+        self.assertLessEqual(len(desktop.SCAN), engine.NOTE_LEN)
+        for i, (files, noted) in enumerate((({"m.js": ""}, True), ({"p.html": ""}, True), ({"package.json": "{}"}, True),
+                             ({"a.txt": ""}, False), ({"a.js": "", "b.js": ""}, True))):
+            path = FA.make_asar(self.tmp / "in/n.asar", files)
+            record = engine.run_study(self.root, "desktop", path, study_id=f"S-n{i}", own=True,
+                                      lanes=[desktop])
+            self.assertEqual(record["coverage"]["notes"].count(desktop.SCAN), int(noted), files)
+        # what it names: not one of these is found, and nothing else says so
+        cov, records = self.js("const { handle } = ipcMain; handle('a'); ipcMain[\"handle\"]('b'); ipcMain.on(/* c */ 'c');"
+                               "ipcMain.on('d\\\\e'); x = {sandbox: /* f */ false}")
+        self.assertEqual((facts(records), cov["notes"]), ([], []))
+        cov, records = self.app({"package.json": '{"name": "a", "version": "1", "main": ["x.js"]}'})
+        self.assertEqual((facts(records), cov["notes"]), ([], []))
 
     def test_a_waiting_file_counts_what_it_leaves_out_once(self):
         cov, _ = self.js("ipcRenderer.send('x');" + window("preload: '/abs/x.js'"))
@@ -1533,6 +1580,7 @@ REGEX_CASES = {
     "desktop._EXPOSE": [("contextBridge", " ", "."), ("contextBridge.exposeInMainWorld(", " ", '"'),
                         ('contextBridge.exposeInMainWorld("', "a", '"')],
     "desktop._SETTING": [("sandbox", " ", ":"), ("sandbox:", " ", "false")],
+    "desktop._BRIDGE": [("contextBridge", " ", "."), ("contextBridge.exposeInMainWorld", " ", "(")],
     "desktop._CLIENT": [("setAsDefaultProtocolClient(", " ", '"'), ('setAsDefaultProtocolClient("', "a", '"')],
     "desktop._PRIVILEGED": [("registerSchemesAsPrivileged", " ", "(["), ("registerSchemesAsPrivileged(", " ", "[")],
     "desktop._SCHEME": [("scheme", " ", ":"), ('scheme:"', "a", '"')],
@@ -1544,6 +1592,7 @@ REGEX_CASES = {
     "desktop._TOKEN": _L + [("<!--", "a", "/"), ("(", " ", ")")],
     "desktop._EOL": [("a", "a", "\n")],
     "desktop._JUMP": [("(", "a", ")")],
+    "desktop._CHOICE": [("?", "a", ":"), ("|", "|", "|")],
     "desktop._TEMPLATE": _L,
     "desktop._PATTERN": [("[", "a", "]")],
     "desktop._QUOTED": _L,
@@ -1668,7 +1717,8 @@ class LinearTest(Project):
                     started = time.monotonic()
                     for _ in safety.finditer(rx, text):
                         if name in ("desktop._LITERAL", "desktop._JUMP", "desktop._TEMPLATE", "desktop._PATTERN",
-                                    "desktop._TOKEN", "desktop._EOL", "desktop._QUOTED", "asar._BAD_CHAR",
+                                    "desktop._TOKEN", "desktop._EOL", "desktop._QUOTED", "desktop._CHOICE",
+                                    "asar._BAD_CHAR",
                                     "asar._DRIVE"):
                             break
                     took = time.monotonic() - started

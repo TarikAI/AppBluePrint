@@ -4,11 +4,14 @@ The archive is read in memory through study.asar, nothing is extracted, run, loa
 its package.json, its JavaScript (.js, .mjs, .cjs) and its pages (.html, .htm); every other file is only counted. The
 app's own files come before node_modules, so a limit costs the dependencies first.
 
-What a scan of text can not see: a name built by code is left out and counted; a call through another name
-(const { handle } = ipcMain) is not found; text in a comment reads like code.
+A script is not parsed. One linear pass (_Code) tells code from comments, strings, templates and regular expressions, and
+only a match in code is a fact; where a '/' can be read in two ways the facts behind it are partial. A name counts when
+its literal is the whole argument or value; one that code builds is left out and counted. What the scan can not see is
+named in one study note (SCAN).
 
-Every excerpt holds matched expressions only (jsscan.excerpt_copy). A name that holds or touches a credential-like
-string of the whole text, or that is a path on a computer, is dropped, counted and told in one study note.
+Every excerpt holds matched expressions only (jsscan.excerpt_copy). A name that touches a credential-like string of the
+whole text, may hold a credential itself (_unfit), or is a path on a computer is dropped, counted and told in one study
+note per reason; what an excerpt hides is in no key, claim or data.
 
 Imports evidence (machine_path) and study.asar, study.jsscan and study.safety.
 """
@@ -43,6 +46,13 @@ SHARED = "members that ask for far more bytes than the archive holds were not re
 STOPPED = "the reading stopped inside a file; not all of its records are stored"
 DEEPER = "{} app.asar files lie deeper in the folder and were not read"
 NOT_IN_APP = "this file was not found in the app"
+DEPENDENCY = "this belongs to a dependency of the app (node_modules), not to the app itself"
+SIDE_NAMED = "the side is told by a webPreferences object that names this file as preload script"
+SIDE_BRIDGE = "the side is told by the call of contextBridge.exposeInMainWorld in this file"
+SIDE_GUESS = "the side is a guess: no page is known to load this file"
+SCAN = ("Scripts are read as text. Not seen: a call through another name or written ipcMain[\"handle\"], a comment "
+        "before the first argument or within a setting, a name with a backslash, a preload script that is not written "
+        "as a literal, a main that is not text.")
 MORE = "the file has more facts of this kind than are kept for one file; the rest were not stored"
 CUT_OBJECT = "the object could not be read to its end; more names are possible"
 UNSURE = "a '/' or a quote before this place can be read in two ways; what is code and what is text may be wrong here"
@@ -79,6 +89,7 @@ _IPC = re.compile(r"(ipcMain|ipcRenderer|webContents)\s{0,32}\??\.\s{0,32}(handl
 _EXPOSE = re.compile(r"contextBridge\s{0,32}\??\.\s{0,32}exposeInMainWorld\s{0,8}\(\s{0,64}" + _LIT)
 _SETTING = re.compile(r'''(nodeIntegration|contextIsolation|sandbox|webSecurity|allowRunningInsecureContent)["']?'''
                       r"\s{0,16}:\s{0,16}(true|false|!0|!1)")
+_BRIDGE = re.compile(r"contextBridge\s{0,32}\??\.\s{0,32}exposeInMainWorld\s{0,8}\(")
 _CLIENT = re.compile(r"setAsDefaultProtocolClient\s{0,8}\(\s{0,64}" + _LIT)
 _PRIVILEGED = re.compile(r"registerSchemesAsPrivileged\s{0,8}\(\s{0,64}\[")
 _SCHEME = re.compile(r'''scheme["']?\s{0,16}:\s{0,16}''' + _LIT)
@@ -166,6 +177,7 @@ class _App:
         self.data = b""
         self.whole = False       # everything it holds was listed, so what is not there is missing
         self.room = 0            # bytes of members that may still be read
+        self.loaded = set()      # stored paths of the scripts its pages load
         self.mains = {}          # folder -> the main of its package.json, or ""
 
 
@@ -185,6 +197,8 @@ def run(target, em, opts):
                 raise
             lane.folder(rels, True)
     finally:
+        if lane.scanned:
+            em.note(SCAN)
         for name, text in LEFT.items():
             if lane.left[name]:
                 em.note(text.format(lane.left[name]))
@@ -194,6 +208,7 @@ class _Lane:
     def __init__(self, target, em, root):
         self.target, self.em, self.root = target, em, root
         self.left = dict.fromkeys(LEFT, 0)
+        self.scanned = False     # a script, a page or a package.json was read
 
     def skip(self, rel, reason, note=None):
         self.em.skip(rel, reason, note or WHY.get(reason))
@@ -308,7 +323,7 @@ class _Lane:
             budget.file()
 
     def read(self, app, path, stored=None):
-        """The bytes of a file of the app; Skip when it can not be read. stored: that of the folder beside an archive."""
+        """The bytes of a file of the app; Skip when they can not be read. stored: the file beside an archive."""
         entry, cap = None if stored else app.members.get(path), self.em.budget.limits["textBytes"]
         self.em.budget.check_time()
         if entry is None:
@@ -351,6 +366,7 @@ class _Lane:
         except safety.Skip as e:
             self.skip(stored, e.reason, e.note)
             return
+        self.scanned = True
         f = _File(self, app, path, stored, data, text, replaced)
         if waiting is not None and b"ipcRenderer" in data:
             f.secrets()
@@ -391,6 +407,7 @@ class _File:
         self.digest = lane.target.digest_of(stored, data)
         self.facts = {}          # kind -> {parts: (offset, spans, limitations)}; _record() makes the texts of parts
         self.over = set()        # the kinds that have more facts than are kept
+        self.html = path.lower().endswith(PAGES)
         self.code = None         # the _Code of its JavaScript
         self.work = 0            # characters of object literals that may still be read
         self._spans = self._ends = None
@@ -422,7 +439,7 @@ class _File:
             self.leave("secret")
             return None
         if quote == "`":
-            value = _INTERPOLATION.sub(lambda m: "{" + _last_name(m.group(1)) + "}", value)
+            value = _INTERPOLATION.sub(lambda m: "{" + (_names(m.group(1)) or ["param"])[-1] + "}", value)
         if len(value) <= 4096 and self.local(value):
             self.leave("local")
             return None
@@ -484,7 +501,7 @@ class _File:
         self.facts = {}
         return sorted(out, key=lambda x: x[0])
 
-    def flush(self, html=False):
+    def flush(self):
         """Register the copy that holds the matched expressions, then emit the records in text order. A name the copy
         hides, for what it is or for what stands before it, is in no record."""
         self.em.budget.check_time()
@@ -494,8 +511,8 @@ class _File:
         for s, e in keep:
             if self.text[s] == "`":
                 hidden.update((s + m.start(1), s + m.end(1)) for m in _INTERPOLATION.finditer(self.text[s:e])
-                              if not _dotted(m.group(1)))
-        copy = jsscan.excerpt_copy(self.text, keep, hide=hidden.items(), html=html)
+                              if not _names(m.group(1)))
+        copy = jsscan.excerpt_copy(self.text, keep, hide=hidden.items(), html=self.html)
         self.em.text(self.stored, copy)
         line, at, size = 1, 0, 3 if self.data.startswith(b"\xef\xbb\xbf") else 0
         placed = set()
@@ -531,6 +548,8 @@ class _File:
         return True
 
     def emit(self, kind, key, claim, data, limitations=(), **place):
+        if _dependency(self.path) or (kind == "desktop.process" and _dependency(key.partition(":")[2])):
+            limitations = (*limitations, DEPENDENCY)
         partial = self.replaced or not {CUT_OBJECT, UNSURE, MORE}.isdisjoint(limitations)
         self.em.emit(kind, key, claim, path=self.stored, digest=self.digest, data=data,
                      limitations=tuple(limitations) + ((safety.UTF8_NOTE,) if self.replaced else ()),
@@ -564,16 +583,16 @@ class _File:
         if self.code.unsure(offset):
             self.leave("unsure")
 
-    def calls(self, rx):
+    def calls(self, rx, count=True):
         """The matches of rx whose first character is code and does not go on a longer word."""
         text, mask = self.code.text, self.code.mask
         for g, m in self.matches(rx, text):
             if g and text[g - 1] in _WORD:
                 continue
-            if mask[g]:
+            if not mask[g]:
+                yield g, m
+            elif count:
                 self.dead(g)
-                continue
-            yield g, m
 
     def is_key(self, start, size):
         """True when the word at start is the whole name of a member: a quoted one from quote to quote, and '{' or ','
@@ -903,14 +922,6 @@ def _unfit(value):
             break
     return None
 
-
-def _dotted(expression):
-    parts = expression.strip().replace("?.", ".").split(".")
-    return all(p.isidentifier() for p in parts)
-
-
-def _last_name(expression):
-    return expression.strip().rsplit(".", 1)[-1] if _dotted(expression) else "param"
 
 
 def _names(expression):
@@ -1251,7 +1262,8 @@ def _package(f, preloads):
         return clean(safety.clean_text(value)) if isinstance(value, str) and value else None
 
     raw = doc.get("main") if isinstance(doc.get("main"), str) else ""
-    name, version, main = text(doc.get("name")), text(doc.get("version")), None if address(raw) else text(raw.replace("\\", "/"))
+    name, version = text(doc.get("name")), text(doc.get("version"))
+    main = None if address(raw) else text(raw.replace("\\", "/"))
     listed = doc.get("dependencies")
     names, size, over = [], 0, 0
     for i, dependency in enumerate(sorted(listed) if isinstance(listed, dict) else ()):
@@ -1346,11 +1358,9 @@ def _facts(f, text, parts, preloads):
         if there:
             preloads.add(stored)
         f.process("preload", stored, there, offset, spans)
-    bridge = False
     f.work = 4 * len(text) + 4096
     end = 0
     for g, m, spans, world in call(_EXPOSE):
-        bridge = True
         world = f.name(*world) if g >= end else None
         if world is None:
             continue
@@ -1379,14 +1389,19 @@ def _facts(f, text, parts, preloads):
             if name is not None:
                 f.add("desktop.exposed-api", (world, name), s, spans + [(s, e)], limits)
         f.more("desktop.exposed-api", more)
-    side = "preload" if bridge or f.stored in preloads else "renderer"
+    if f.stored in preloads:
+        side, how = "preload", (SIDE_NAMED,)
+    elif any(True for _ in f.calls(_BRIDGE, count=False)):
+        side, how = "preload", (SIDE_BRIDGE,)
+    else:
+        side, how = "renderer", () if f.html or f.stored in f.app.loaded else (SIDE_GUESS,)
     for g, m, spans, channel in call(_IPC, 3, lambda m: m.groups()[:2] in _PAIRS):
         where, style = side if m.group(1) == "ipcRenderer" else "main", m.group(2)
         if (channel[0], where, style) in f.facts.get("desktop.ipc", ()) or f.full("desktop.ipc"):
             continue
         channel = f.name(*channel)
         if channel is not None:
-            f.add("desktop.ipc", (channel, where, style), g, spans)
+            f.add("desktop.ipc", (channel, where, style), g, spans, () if where == "main" else how)
     for g, m in f.matches(_SETTING, text):
         name, value, stop = m.group(1), m.group(2), g + len(m.group(0))
         if _VALUES[value] != _UNSAFE[name] or not f.is_key(g, len(name)):
@@ -1450,7 +1465,8 @@ def _page(f, preloads):
     elif len("renderer:") + len(f.stored) > NAME_MAX:
         f.leave("long")
     else:
-        f.emit("desktop.process", f"renderer:{f.stored}", f"The app has the page {f.stored}.", {})
+        owner = "A dependency of the app" if _dependency(f.path) else "The app"
+        f.emit("desktop.process", f"renderer:{f.stored}", f"{owner} has the page {f.stored}.", {})
     jsscan.framework_markers(f.text, f.stored, f.digest, f.em, source="html", replaced=f.replaced)
     text, code, pos, inline = f.text, [], 0, []
     end = 0
@@ -1478,7 +1494,7 @@ def _page(f, preloads):
             inline.append((close + 1, end))
     if inline:
         _facts(f, "".join(code) + _spaces(text[pos:]), inline, preloads)
-    f.flush(html=True)
+    f.flush()
     for start, end in inline:
         f.em.budget.check_time()
         f.leave("route", jsscan.analyze(text[start:end], f.stored, f.digest, f.em, embedded=True, replaced=f.replaced,
@@ -1518,5 +1534,7 @@ def _loads(f, tag, offset):
     if place is None:
         f.leave("built")
         return
+    if place[1]:
+        f.app.loaded.add(place[0])
     f.process("renderer", place[0], place[1], offset,
               [(offset, offset + len("<script")), (offset + m.start(), s), (s, s + len(path))])
