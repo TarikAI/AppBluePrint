@@ -2081,7 +2081,7 @@ class ShouldFixTest(Project):
 
     def test_paths_of_the_producing_computer(self):
         paths = ["/usr/home/jane/x", "/export/home/jane/x", "Users\\Jane\\proj", "file:///D%3A/Users/Jane/x",
-                 "C:\\Users\\Jane Doe\\x", "C%3A%5CUsers%5CJane"]
+                 "C:\\Users\\Jane Doe\\x", "C%3A%5CUsers%5CJane"]  # scan-private: allow
         for i, path in enumerate(paths):
             _, records = self.cap([step(1, "click", target="open " + path, screen=path)])
             flow = by_kind(records)["flow.step"]["1 click open <path>"]
