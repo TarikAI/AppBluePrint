@@ -2846,8 +2846,8 @@ class FreeKeyTest(Project):
     """A numbered key never takes one that is taken (S6)."""
 
     def test_every_record_keeps_its_own_key(self):
-        def at(n, address):
-            return rec(n, locations=[{"kind": "address", "address": address}])
+        def at(n, name):
+            return rec(n, subject={"name": name}, locations=[])
 
         _, records = self.rea([at(1, "x"), at(2, "x"), at(3, "x#2"), at(4, "x")],
                               [{"unknown_id": u, "question": "q"} for u in ("u", "u", "u#2", "u")])
