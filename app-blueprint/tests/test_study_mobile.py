@@ -1485,6 +1485,30 @@ class LeakTest(Project):
         self.assertIn("2 path literals that name a file on a computer", text)
         self.assertTrue(leaks(text + str(self.tmp), machine_strings(self.tmp)))
 
+    def test_the_folders_of_this_machine_are_not_stored(self):
+        for folder in (str(self.tmp), str(self.root), str(Path.home() / "planted")):
+            for f in (folder, folder.replace("\\", "/")):
+                with self.subTest(form=f == folder):
+                    manifest = [(0, "manifest", {"package": "ok.app", "android:versionName": f}), (1, "uses-permission", {
+                        "android:name": f}), (1, "application", {"android:networkSecurityConfig": f}), (2, "activity", {
+                            "android:name": f}), (2, "activity", {"android:name": ".Ok"})] + filters(
+                                {"scheme": "ok", "host": "h.test", "path": f}) + filters({"scheme": "fine"})
+                    js = json.dumps(f + "/x")
+                    A.make_apk(self.tmp / "a.apk", manifest, [f"https://h.test/{f}/x", "/api/ok"], [], {
+                        BUNDLE: f"r=[{{path:{js}}}];fetch({js});y='/api/two'", "assets/www/a.js": f"fetch({js});z='/api/three'"})
+                    _, records = self.study(self.tmp / "a.apk")
+                    self.assertLessEqual({"/api/ok", "/api/two", "/api/three"}, set(facts(records)["mobile.endpoint"]))
+                    self.assertIn("ok.app.Ok", facts(records)["mobile.screen"])
+                    self.assertIn("fine://", facts(records)["mobile.deeplink"])
+                    info = dict(A.IPA_INFO, CFBundleVersion=f, UIBackgroundModes=[f, "ok"], NSAppTransportSecurity={
+                        "NSAllowsArbitraryLoads": f, "NSExceptionDomains": {f: {}, "ok.test": {}}})
+                    path = self.put("p/a.ipa", stored_zip({APP + "Info.plist": plistlib.dumps(info)}))
+                    _, records = self.study(path)
+                    self.assertIn("ok", facts(records)["mobile.permission"])
+                    text = self.stored()
+                    self.assertEqual(leaks(text, machine_strings(self.tmp, self.root)), [])
+                    self.assertTrue(leaks(text + f, machine_strings(self.tmp, self.root)))
+
 
 # ------------------------------------------------------------------------------------------------ hostile input
 
