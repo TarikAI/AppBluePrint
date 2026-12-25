@@ -71,6 +71,12 @@ def module_rank(modname):
     return IMPORT_RANK[key]
 
 
+def imported_module(package, name):
+    """What `from <package> import <name>` is ranked as: the module <package>.<name> when it has a rank of its own."""
+    full = f"{package}.{name}"
+    return full if package == "bp" or full[len("bp."):] in IMPORT_RANK else package
+
+
 def import_problems(scripts):
     """Every import under scripts/bp that breaks the order of contract 1.2, as "<module> imports <module>"."""
     problems = []
@@ -81,7 +87,7 @@ def import_problems(scripts):
         top = set(tree.body)
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("bp"):
-                targets = [node.module] if node.module != "bp" else ["bp." + a.name for a in node.names]
+                targets = sorted({imported_module(node.module, a.name) for a in node.names})
             elif isinstance(node, ast.Import):
                 targets = [a.name for a in node.names if a.name.startswith("bp")]
             else:
@@ -164,6 +170,13 @@ class NamesAndVersionTest(unittest.TestCase):
                 self.assertEqual(problems(synth, form.format(adopt)), [f"{synth} imports {adopt}"])
                 self.assertEqual(problems("bp.registry", form.format(adopt)), [])
                 self.assertEqual(problems(adopt, form.format("bp.registry")), [f"{adopt} imports bp.registry"])
+        # `from bp.study import <module>` counts as that module; any other name counts as bp.study
+        self.assertEqual(problems(adopt, "from bp.study import synth"), [])
+        self.assertEqual(problems(synth, "from bp.study import adopt"), [f"{synth} imports {adopt}"])
+        self.assertEqual(problems(synth, "from bp.study import safety, adopt"), [f"{synth} imports {adopt}"])
+        self.assertEqual(problems(synth, "from bp.study import NOT_A_MODULE"), [])
+        # modules of the same rank may not import each other
+        self.assertEqual(problems("bp.rules", "import bp.data"), ["bp.rules imports bp.data"])
 
 
 class GoldenViewsTest(unittest.TestCase):
