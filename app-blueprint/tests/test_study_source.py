@@ -1207,7 +1207,12 @@ class LeakTest(Base):
                 # data:
                 ("data:text/javascript;base64,QUJD", "data:text/javascript"), ("DATA:,x", "DATA:"), ("data:w", "data:"), ("data:text/w", "data:"), ("data:w/x,y", "data:"),
                 ("x!data:text/plain,w", "x!data:text/plain"), ("raw:data:,w", "raw:data:"), ("raw:DATA:image/svg+xml;utf8,w", "raw:DATA:image/svg+xml"),
-                ("data:text/home/w;base64,x", "data:"), ("data:text/,x", "data:"), ("data:text/a b,x", "data:"), ("data:text,x", "data:"), ("data:Text/HTML,x", "data:Text/HTML"),
+                ("data:text/home/w;base64,x", "data:text"), ("data:text/,x", "data:text"), ("data:text/w,x", "data:text"), ("raw:data:Image/w1;a=b,x", "raw:data:Image"), ("data:text,x", "data:"),
+                ("data:text/png,x", "data:text"), ("data:application/wasm;base64,x", "data:application/wasm"), ("data:/plain,x", "data:"), ("data:font/woff2,x", "data:font/woff2"),
+                # the picture for a denser screen, which reads as an e-mail address
+                *((x, x) for x in ("./gone§2x.png", "a/b.c_d-e§1.5x.webp", "https://h.test/i§3x.PNG", "/img/a§2x.svg", "gone§10x.jpg", "./a§2x.js", "./a§2x")),
+                ("./a§2x.test", "./{id}"), ("./a§b2x.png", "./{id}"), ("./a§2.png", "./{id}"), ("./a§2y.png", "./{id}"), ("./a§2x.png/b", "./a§2x.png/b"), ("./a§b§2x.png", "./{id}"),
+                ("./a§123x.png", "./{id}"), ("./a%40b.test§2x.png", "./{id}"), ("./a§.5x.png", "./{id}"), ("./a§1.x.png", "./{id}"), ("./a§1.5.2x.png", "./{id}"), ("bob:w§2x.png", None), ("data:Text/HTML,x", "data:Text/HTML"),
                 ("https://h.test/data:text/plain,w", None), ("/data:id", "/data:id"), ("metadata:w", "metadata:w"), ("metadata:w,x", "metadata:w,x"), ("raw:data:w", "raw:data:"), ("bob:w@localhost/x!data:,x", "localhost/x!data:"),
                 ("https://u:p/w@h!data:,x", None), ("a?b=w!./c", "a"), ("a/{id}/b", "a/{id}/b"), ("@localhost/x", "@localhost/x"), ("@w@localhost/x", "localhost/x"), ("b:w@data:,x", None), ("./x?u=data:,w", "./x")):
             self.assertEqual(source._clean(name.replace("§", at)), want and want.replace("§", at), name)   # no address in this file
@@ -1303,6 +1308,33 @@ class LeakTest(Base):
         with mock.patch.dict(safety.LIMITS, evidencePerKind=1):        # only a record that is kept counts
             self.lane({"a.js": "".join(f"process.env.K{n}; f('{key}');" for n in range(3)), "b.js": "", "c.py": ""})
         self.note("1 excerpt was left out: the line holds a credential-like string")
+        for limit in ({"evidencePerKind": 2}, {"evidence": 3}):       # counted as the engine cuts them, by their ids
+            with mock.patch.dict(safety.LIMITS, limit):
+                self.lane({"a.js": "\n".join(f"process.env.K{n}; {'' if n % 2 else key}" for n in range(9)), "b.js": "", "c.py": ""})
+            bare = len([r for r in self.recs if r["kind"] == "source.env" and r["source"]["excerpt"] is None])
+            said = [n for n in self.cov["notes"] if "credential-like" in n]
+            self.assertEqual(said, [f"{bare} excerpt{'s were' if bare > 1 else ' was'} left out: the line holds a credential-like string"] if bare else [])
+
+    def test_a_later_clean_place_gives_the_line_and_the_excerpt(self):
+        key, home = FT.SECRETS["aws-key"], self.person("x")
+        self.lane({"a.js": f"process.env.A // {key}\nprocess.env.A\nprocess.env['A']", "b.js": f"process.env.A // {home}\nprocess.env.A // {key}",
+                   "c.py": f"if __name__ == '__main__': '{key}'\nif __name__ == '__main__': 1\nif __name__ == \"__main__\": 1", "d.js": f"app.get('/d', h) // {key}\n\napp.get('/d', h)",
+                   "e.js": f"process.env.A\nprocess.env.A // {key}", "f.py": f"\"\"\"\nif __name__ == '__main__'\n\"\"\"\nif __name__ == '__main__': '{key}'",
+                   "package.json": '{"dependencies": {"next": "1"}}', "app/g/route.js": f"export const GET = '{key}'\nexport const GET = 1", "app/g/page.js": ""})
+        self.assertEqual(sorted((r["source"]["path"], r["source"]["line"], r["source"]["excerpt"]) for r in self.recs if r["source"]["line"]), [
+            ("a.js", 2, "process.env.A"), ("app/g/route.js", 2, "export const GET"), ("b.js", 1, None), ("c.py", 2, "if __name__ == '__main__'"), ("d.js", 3, "app.get('/d'"),
+            ("e.js", 1, "process.env.A"), ("f.py", 4, None)])
+        self.note("1 excerpt named a folder of this machine and was left out")
+        self.note("1 excerpt was left out: the line holds a credential-like string")
+
+    def test_an_expression_over_many_lines_gives_no_excerpt(self):
+        for gap, want in ((62, "app.get( '/x'"), (63, "app.get( '/x'"), (64, None)):
+            self.lane({"a.js": "app.get(" + "\n" * gap + "'/x', h)"})
+            self.assertEqual(self.one("source.route", "GET /x")["source"]["excerpt"], want, gap)
+            self.assertEqual([n for n in self.cov["notes"] if "excerpt" in n], [] if want else ["1 excerpt was left out: the expression spans more than 64 lines"])
+        # what lies between two parts of an expression is not followed, so it does not count
+        self.lane({"a.prisma": "model A {\n" + "  // x\n" * 99 + '  @@map("a1")\n}'})
+        self.assertEqual(self.one("source.table", "a1")["source"]["excerpt"], 'model A { @@map("a1")')
 
     def test_an_import_with_a_query_names_its_file(self):
         self.lane({"a.js": "import './b.svg?raw'; import './c?x=1'; import './no?x'", "b.svg": "", "c.js": ""})
@@ -2176,6 +2208,32 @@ class LinearTest(Base):
         name = "a ba b" * 800000
         self.lane({"a.js": "x", "s.prisma": f'model A {{\n  @@map("{name}")\n}}', "b.js": name}, time_limit=1)
         self.assertLess(time.monotonic() - started, self.BOUND)
+
+    def test_the_time_limit_holds_for_an_expression_over_millions_of_lines(self):
+        gap = "\n" * (5 * self.SHORT - 400)
+        names = ",".join(f"'{'m' * i}'" for i in range(1, 17))
+        for name, text, key in (("a.js", "app.get(" + gap + "'/x',h)", "GET /x"), ("a.rs", ".route(" + gap + '"/x",get(a))', "GET /x"),
+                                ("a.sql", "create" + gap + "table users (a int)", "users"), ("a.py", "@app.route('/x', methods=[" + gap + names + "])", "M /x")):
+            shutil.rmtree(self.repo)
+            looks, real = [], evidence.names_folder
+            with mock.patch.object(evidence, "names_folder", lambda *a, looks=looks: looks.append(1) or real(*a)), \
+                    mock.patch.object(safety.Prepared, "__init__", side_effect=AssertionError("a table of all lines")):
+                started = time.monotonic()
+                self.lane({name: text}, time_limit=5)
+                self.assertLess(time.monotonic() - started, self.BOUND, name)
+            self.assertLess(len(looks), 500, name)              # no line of the gap is judged, or kept in memory
+            if self.cov["stoppedBy"] is None:
+                self.assertIsNone(next(r for r in self.recs if r["key"] == key)["source"]["excerpt"])
+
+    def test_every_line_of_an_expression_looks_at_the_time(self):
+        budget = safety.Budget()
+        em = engine.Emitter(SID, ".", budget, "tool:source@0")
+        study = source._Study(types.SimpleNamespace(path=self.repo, folders=()), em, {"projectRoot": self.root})
+        text = "app.get(" + "\n" * 60 + "'/x', h)"
+        f, looks = source._File(study, "a.js", "a.js", text, 0, None), []
+        budget.check_time = lambda: looks.append(1)
+        f.excerpt([(0, len(text))])
+        self.assertGreaterEqual(len(looks), 61)
 
     def test_cleaning_is_linear(self):
         for part in ("data:", "/data:", "!", "a!", "a/", "a@", "a:b@", "/a:b@", "/x@", "://", "a://b/", "a:b@c://", "&", "&a=", ";a=b", "?", "#", "a.b" + "@" + "c.de/"):
