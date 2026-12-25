@@ -729,8 +729,6 @@ def _binary_plist(b, budget):
             size += 1
         elif kind in (4, 5, 6, 0xA, 0xB, 0xC, 0xD):
             if size == 0x0F:
-                if start >= table:
-                    raise ValueError("an object runs past the table")
                 width = 1 << (b[start] & 3)
                 size = int.from_bytes(b[start + 1:start + 1 + width], "big")
                 start += 1 + width

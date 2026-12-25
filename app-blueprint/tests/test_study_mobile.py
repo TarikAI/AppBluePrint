@@ -543,6 +543,15 @@ class FactsTest(Project):
         for text in ("Scan a tag", "Find nearby", "Example Team", "ABCDE12345", "keychain"):
             self.assertNotIn(text, self.stored())
 
+    def test_only_the_named_keys_are_read(self):
+        info = dict(A.IPA_INFO, XCameraUsageDescription="x", NSOther="x")
+        info["NS" + "a" * mobile.VALUE_MAX + "UsageDescription"] = "x"
+        profile = b"-" + plistlib.dumps({"Entitlements": {"com.apple.developer.associated-domains": [
+            "webcredentials:no.test", "applinks:*.ok.test"]}})
+        records, _ = self.ios(info, {"embedded.mobileprovision": profile})
+        self.assertEqual(facts(records)["mobile.permission"], IOS_FACTS["mobile.permission"])
+        self.assertEqual(sorted(facts(records)["mobile.deeplink"]), ["https://*.ok.test", "snagdesk://"])
+
     def test_an_xml_info_plist_gives_the_same_facts(self):
         info = plistlib.dumps(A.IPA_INFO)
         records, _ = self.ios(files={"Info.plist": info})
@@ -587,8 +596,8 @@ class FactsTest(Project):
                     records, _ = self.lane(apk(files={name: b"x", name + "2": b"x"}))
                     self.assertEqual(facts(records)["mobile.framework"], {key: {}})
                     r = by_key(records, "mobile.framework")[key]
-                    self.assertEqual((r["source"]["path"], r["source"]["digest"], r["limitations"]),
-                                     (name, None, [NAME_ONLY]))
+                    self.assertEqual((r["source"]["path"], r["source"]["digest"], r["limitations"], r["coverage"]),
+                                     (name, None, [NAME_ONLY], "complete"))
         files = dict.fromkeys(("lib/libflutter.so", "x/y/libflutter.so", "x/libflutter.so/y", "assets/flutter_assets", "assets/publicx/y",
                                "other/Mono.dll", "assemblies/a.txt", "libunity.so.txt", "a/assets/www/x"), b"x")
         self.assertNotIn("mobile.framework", facts(self.lane(apk(files=files))[0]))
@@ -606,6 +615,13 @@ class FactsTest(Project):
                          (None, [NAME_ONLY], {"binary": 1}))
         records, coverage = self.ios(files={"main.jsbundle": b"\0binary"})
         self.assertIsNone(by_key(records, "mobile.framework")["react-native"]["source"]["digest"])
+        records, _ = self.lane(stored_zip({APP + "Info.plist": plistlib.dumps(A.IPA_INFO),
+                                           APP + "other.jsbundle": b"\0binary"}))
+        self.assertNotIn("mobile.framework", facts(records))
+        records, _ = self.lane(stored_zip({AXML: A.make_axml(A.SNAGDESK_MANIFEST),
+                                           "assets/x.jsbundle": b'a="/api/x"'}))
+        self.assertIn("/api/x", facts(records)["mobile.endpoint"])
+        self.assertNotIn("mobile.framework", facts(records))
 
     def test_a_bundle_over_the_limit_and_a_file_named_payload(self):
         files = {AXML: A.make_axml(A.SNAGDESK_MANIFEST), BUNDLE: b"x" * 9000}
@@ -620,7 +636,8 @@ class FactsTest(Project):
                 "main.jsbundle": A.HERMES_BUNDLE})):
             got = by_key(records, "mobile.framework")
             self.assertEqual(sorted(got), ["hermes", "react-native"])
-            self.assertEqual(got["hermes"]["limitations"], [jsscan.HERMES_NOTE])
+            self.assertEqual((got["hermes"]["limitations"], got["hermes"]["coverage"]),
+                             ([jsscan.HERMES_NOTE], "complete"))
             self.assertEqual(got["hermes"]["source"]["digest"], evidence.sha256_bytes(A.HERMES_BUNDLE))
             self.assertNotIn("web.framework", facts(records))
         records, _ = self.ios(files={"other.jsbundle": A.HERMES_BUNDLE, "main.jsbundle": b""})
@@ -631,9 +648,12 @@ class FactsTest(Project):
                                "Frameworks/Sentry.framework/Info.plist", "Frameworks/libswift.dylib",
                                "Frameworks/.framework/x", "Base.lproj/Main.storyboardc/Info.plist",
                                "Base.lproj/Main.storyboardc/abc-view.nib", "Card.nib", "Old.nib/runtime.nib",
-                               "Other.framework/x"), b"x")
-        records, _ = self.ios(files=files)
+                               "Other.framework/x", "embedded.mobileprovision/x"), b"x")
+        files = {**{APP + k: v for k, v in files.items()}, APP + "Info.plist": plistlib.dumps(A.IPA_INFO),
+                 APP + "main.jsbundle": b"", "Other/Snag.app/No.nib": b"", "Payload/Snag/No2.nib": b"", "Payload/x": b""}
+        records, coverage = self.lane(stored_zip(files), "a.ipa")
         got = facts(records)
+        self.assertEqual((coverage["skipped"], coverage["notes"]), ({}, []))
         self.assertEqual(sorted(got["mobile.framework"]), ["flutter", "react-native", "unity"])
         self.assertEqual(got["mobile.sdk"], dict.fromkeys(("Flutter", "UnityFramework", "Sentry"), {"classes": None}))
         self.assertEqual(got["mobile.screen"], dict.fromkeys(("Main", "Card", "Old"),
@@ -659,6 +679,8 @@ class FactsTest(Project):
         records, coverage = self.lane(apk(manifest))
         self.assertEqual(facts(records)["mobile.setting"], {"networkSecurityConfig": {"value": "@0x7f0a0001"}})
         self.assertEqual(list(facts(records)["mobile.deeplink"]), ["https://@0x7f0b0002"])
+        self.assertEqual(coverage["notes"], [mobile.ARSC])
+        _, coverage = self.lane(apk(manifest[:2] + [(2, "activity", {"android:name": ".A"})]))  # plain values after it
         self.assertEqual(coverage["notes"], [mobile.ARSC])
 
     def test_endpoints_of_a_dex(self):
@@ -724,6 +746,10 @@ class FactsTest(Project):
                           "https://h.test/{param}": 4, "/v3/${k}": 4})
         self.assertNotIn("planted", json.dumps(records))
         self.assertTrue(got["/v1/x"]["source"]["excerpt"].startswith('"/v1/x"'))
+        self.assertEqual(coverage["notes"], [])
+        records, coverage = self.lane(apk(files={BUNDLE: 'a=`/api/${b+`${c}`}/x`;d="/api/d"'}))
+        self.assertEqual(list(facts(records)["mobile.endpoint"]), ["/api/d"])  # a template inside a template
+        self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["url"].format(1)])
 
     def test_coverage_of_what_was_not_read_completely(self):
         good = A.make_dex(A.SNAGDESK_STRINGS, A.SNAGDESK_TYPES)
@@ -754,7 +780,7 @@ class FactsTest(Project):
             return [(3, "intent-filter", {}), (4, "action", {"android:name": "android.intent.action.VIEW"}),
                     (4, "category", {"android:name": "android.intent.category.BROWSABLE"})] + [
                         (4, "data", {f"android:{k}": v for k, v in d.items()}) for d in datas]
-        manifest += links({"scheme": "ok"}) + links({"scheme": "bad", "host": long})
+        manifest += links({"scheme": "ok"}) + links({"scheme": "bad", "host": long}, {"scheme": "bad"})
         manifest += links(*[{"scheme": f"s{i}", "host": f"h{i}", "path": f"/p{i}"} for i in range(22)])
         records, coverage = self.lane(apk(manifest))
         got = facts(records)
@@ -796,9 +822,18 @@ class FactsTest(Project):
                     (2, "activity", {"android:name": ".A"}), (3, "intent-filter", {}),
                     (4, "action", {"android:name": "android.intent.action.VIEW"}), (5, "data", data),
                     (4, "category", {"android:name": "android.intent.category.BROWSABLE"}),
-                    (4, "data", {"android:scheme": "yes"})]
+                    (4, "data", {"android:scheme": "yes", "android:host": ""}), (3, "meta-data", {}),
+                    (4, "data", {"android:host": "b c"}), (4, "intent-filter", {})]
         records, _ = self.lane(apk(manifest))
         self.assertEqual(list(facts(records)["mobile.deeplink"]), ["yes://"])
+
+    def test_the_words_beside_a_token(self):
+        lane = mobile._Lane(mock.Mock(), mock.Mock())
+        with mock.patch.object(mobile, "TOKENS_MAX", 100):
+            self.assertTrue(lane.crowded("a" * 200 + ".eyJ"))
+            self.assertTrue(lane.crowded(".eyJ" + "a" * 200))
+            self.assertFalse(lane.crowded("a" * 200 + " b.eyJ"))
+            self.assertFalse(lane.crowded(("a" * 40 + ".eyJ ") * 9))
 
     def test_foreign_attributes_do_not_replace_androids(self):
         manifest = [(0, "manifest", {"package": "a.b"}),
@@ -896,6 +931,8 @@ class OutcomeTest(Project):
         for data in (b"", b"no plist", b"<?xml version='1.0'?><plist>", b"</plist><?xml ", b"<?xml ?><p></plist>"):
             records, coverage = self.ios(files={"embedded.mobileprovision": data})
             self.assertEqual(coverage["skipped"], {"malformed": 1})
+        _, coverage = self.ios(files={"embedded.mobileprovision": b"<?xml \0</plist>"})
+        self.assertEqual(coverage["skipped"], {"binary": 1})
 
     def test_a_plist_over_the_text_limit(self):
         records, coverage = self.ios(files={"Info.plist": plistlib.dumps({"a": "x" * 3000})}, textBytes=2500)
@@ -916,13 +953,18 @@ class OutcomeTest(Project):
         long = b"\x5f\x11\x01\x00" + b"x" * 256
         self.assertEqual(mobile._binary_plist(bplist([long]), budget), "x" * 256)
         self.assertEqual(mobile._binary_plist(bplist([b"\xa1\1", b"\x61\0a"]), budget), ["a"])
+        for n in (1, 8):
+            data = bplist([b"\xa1" + (1).to_bytes(n, "big"), b"\x51a"], offset_size=n, ref_size=n)
+            self.assertEqual(mobile._binary_plist(data, budget), ["a"])
         bad = {"offsets that repeat": bplist([long], offsets=[8] * 40), "past the table": bplist([b"\x5f\x11\xff\xff"]),
                "count": bplist([b"\x08"], count=9), "top": bplist([b"\x08"], top=1), "none": bplist([b"\x08"], count=0),
                "offset size": bplist([b"\x08"], offset_size=9), "ref size": bplist([b"\x08"], ref_size=0),
                "past the file": bplist([b"\x08"], offsets=[9999]),
                "a count without end": bplist([b"\x08"], count=1 << 40), "in the table": bplist([b"\x08"], offsets=[9]),
                "a huge int": bplist([b"\x1f" + b"a" * 9]), "refs past the table": bplist([b"\xa9\0"]),
-               "a size past the table": bplist([b"\x5f"])}
+               "a size past the table": bplist([b"\x5f"]),
+               "a wide string over another object": bplist([b"\x64\0a\0a\x51a\0a"], offsets=[8, 13]),
+               "a long string over another object": bplist([b"\x5f\x10\x10" + b"Q" * 16], offsets=[8, 20])}
         for name, data in bad.items():
             with self.subTest(name), self.assertRaises(ValueError):
                 mobile._binary_plist(data, budget)
@@ -1065,6 +1107,10 @@ class LeakTest(Project):
         records, coverage = self.ios(files={"Info.plist": f"<plist><{aws}".encode()})
         self.assertEqual(coverage["skipped"], {"malformed": 1})
         self.assertIn(f"aws-key@{APP}Info.plist", facts(records)["secret.embedded"])
+        for end, want in ((b"", ("complete", [])), (b"\xff", ("partial", [safety.UTF8_NOTE]))):
+            records, _ = self.lane(apk(files={BUNDLE: f'x="{aws}";'.encode() + end}))
+            r = by_key(records, "secret.embedded")[f"aws-key@{BUNDLE}"]
+            self.assertEqual((r["coverage"], r["limitations"]), want)
         path = self.put("s.apk", apk(files={BUNDLE: f'x="{aws} {aws}";fetch("/api/x")'}))
         with mock.patch.object(jsscan, "analyze", side_effect=safety.Stop("time-limit")):
             records, coverage, stopped = run_lane(path)
