@@ -1,0 +1,1353 @@
+"""W2-SY: study synth, study check and study adopt (contract 6.11 to 6.13): triggers to candidates, the merge that
+keeps edits, the judgement of behaviours, the copied-text check against attempts to get round it, the exact mapping
+into features and unknowns, every write under the state lock with injected failures, and damaged input of every shape.
+
+The records come from studies these tests make through the engine with a stand-in lane; no lane module is used.
+"""
+import argparse
+import ast
+import contextlib
+import copy
+import io
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import support as S
+
+import fixtures_text as FT
+import test_evidence as TE
+from bp import core, evidence, validate
+from bp import plan as bplan
+from bp.core import BlueprintError
+from bp.study import adopt, engine, safety, synth
+
+from test_study_core import FIVE_MIB, TempProject, leaks, machine_strings, project_text
+
+SOURCES = [S.PACKAGE / "study/synth.py", S.PACKAGE / "study/adopt.py"]
+LICENCE = "The vendor's licence allows analysis."
+COPY = "Tap the shutter to photograph a defect, then assign it to a trade"  # a line of the studied app
+OWN = "A snag gets a number"  # words of the author
+
+
+def roster(*ids):
+    return [{"id": i, "name": i, "kind": "human"} for i in ids]
+
+
+class Lane:
+    """A stand-in lane: emits the facts it is given, each about one file of the target."""
+    LANE, KINDS = "source", {}
+
+    def __init__(self, facts):
+        self.facts = facts
+
+    def detect(self, path):
+        return True
+
+    def run(self, target, em, opts):
+        for f in self.facts:
+            rel = f.get("path", "a.txt" if target.kind == "folder" else ".")
+            digest = target.digest_of(rel, target.read(rel, safety.LIMITS["textBytes"])) if rel else None
+            em.emit(f["kind"], f["key"], f.get("claim", "A fact."), path=rel, digest=digest, data=f.get("data"),
+                    excerpt=f.get("excerpt"))
+
+
+def fact(kind, key, **kw):
+    return dict(kw, kind=kind, key=key)
+
+
+class Base(TempProject):
+    def setUp(self):
+        super().setUp()
+        self.app = self.tmp / "vendor"
+        self.put("a.txt", "one\n", self.app)
+        self.put("b.txt", "two\n", self.app)
+        self.plan()
+
+    def plan(self, **kw):
+        """A plan that passes validate, with these sections replaced."""
+        plan = dict({"version": 2, "app": {"name": "T"}, "files": [], "roster": roster("lead", "dev"),
+                     "phases": [{"id": "P1", "name": "Skeleton", "goal": "g", "exit": "e"}]}, **kw)
+        self.plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+        return plan
+
+    @property
+    def plan_path(self):
+        return self.root / ".blueprint/blueprint.json"
+
+    def read_plan(self):
+        return json.loads(self.plan_path.read_text(encoding="utf-8"))
+
+    def make(self, facts, sid="S-app", own=False, target=None, replace=False):
+        """A study of the vendor's folder (or of the target given) with these facts; {(kind, key): id}."""
+        how = {"own": True} if own else {"authorization": LICENCE}
+        engine.run_study(self.root, "source", target or self.app, study_id=sid, lanes=[Lane(facts)], replace=replace,
+                         **how)
+        return {(r["kind"], r["key"]): r["id"] for r in evidence.load(self.root, sid)}
+
+    def beh_path(self, sid="S-app"):
+        return self.root / ".blueprint/studies" / sid / "behaviours.json"
+
+    def write(self, *items, sid="S-app"):
+        self.beh_path(sid).write_text(json.dumps({"study": sid, "behaviours": list(items)}), encoding="utf-8")
+
+    def read(self, sid="S-app"):
+        return json.loads(self.beh_path(sid).read_text(encoding="utf-8"))["behaviours"]
+
+    def beh(self, bid="B-one", **kw):
+        out = {"id": bid, "area": "snags", "title": "Log a snag", "when": "A user saves a snag", "then": OWN,
+               "trigger": {"kind": "endpoint", "key": "POST /snags"}, "basis": "observed", "uncertainty": "low",
+               "evidence": [self.ev], "status": "reviewed"}
+        out.update(kw)
+        return {k: v for k, v in out.items() if v is not None}
+
+    def seed(self, own=False, **kw):
+        """One study with one fact, its id in self.ev."""
+        self.ev = self.make([fact("source.route", "POST /snags", excerpt=COPY)], own=own, **kw)[
+            "source.route", "POST /snags"]
+
+    def run_cmd(self, sub, sid="S-app", **kw):
+        """(exit code, data) of the command run in this process with --json."""
+        args = argparse.Namespace(study=sid, json=True, cmd="study " + sub, resolvers={})
+        if sub == "adopt":
+            args.owner, args.milestone, args.behaviour, args.write = "lead", None, [], False
+        for k, v in kw.items():
+            setattr(args, k, v)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = (adopt if sub == "adopt" else synth).command(sub, args, self.root)
+        self.out = out.getvalue()
+        return code or 0, json.loads(self.out)["data"] if args.json else self.out
+
+    def check(self, *items, **kw):
+        if items:
+            self.write(*items)
+        code, data = self.run_cmd("check", **kw)
+        self.assertEqual(code, 1 if data["errors"] else 0)
+        return data
+
+    def codes(self, *items):
+        return [e["code"] for e in self.check(*items)["errors"]]
+
+    def adopt(self, *items, **kw):
+        if items:
+            self.write(*items)
+        return self.run_cmd("adopt", **kw)[1]
+
+    def refused(self, error, code, fn, *args, **kw):
+        with self.assertRaises(BlueprintError) as cm, contextlib.redirect_stderr(io.StringIO()):
+            fn(*args, **kw)
+        self.assertEqual((cm.exception.error, cm.exception.code), (error, code), cm.exception.message)
+        self.assertTrue(cm.exception.next)
+        return cm.exception
+
+    def snapshot(self):
+        base = self.root / ".blueprint"
+        return {p.relative_to(base).as_posix(): p.read_bytes() for p in sorted(base.rglob("*"))
+                if p.is_file() and p.name != "state.lock"}
+
+    def assert_valid(self):
+        found = validate.validate_findings(bplan.load_plan(self.root), root=self.root)
+        self.assertEqual([f["message"] for f in found if f["level"] == "error"], [])
+
+
+# ------------------------------------------------------------------------------------------------ synth
+
+TRIGGERS = [  # evidence kind, key, trigger kind, area, when (6.12 steps 1 to 3)
+    ("source.route", "GET /snags/{id}", "route", "snags", "A client sends GET /snags/{id}"),
+    ("source.route", "ANY /api/v2/{tenant}/orders", "route", "orders", "A client sends ANY /api/v2/{tenant}/orders"),
+    ("source.route", "GET /", "route", "root", "A client sends GET /"),
+    ("source.route", "GET /v1x/{id}", "route", "v1x", "A client sends GET /v1x/{id}"),
+    ("web.route", "/login", "route", "login", "The user opens /login"),
+    ("web.endpoint", "POST api.example.test/v1/pay", "endpoint", "pay",
+     "A client sends POST api.example.test/v1/pay"),
+    ("web.api-call", "ANY /v2/basket", "endpoint", "basket", "A client sends ANY /v2/basket"),
+    ("data.endpoint", "GET /api/{id}", "endpoint", "root", "A client sends GET /api/{id}"),
+    ("data.endpoint", "query orders", "endpoint", "general", "A client sends query orders"),
+    ("data.rpc", "Snags.List", "endpoint", "general", "A client sends Snags.List"),
+    ("mobile.endpoint", "https://api.example.test/v3/trades", "endpoint", "trades",
+     "A client sends https://api.example.test/v3/trades"),
+    ("mobile.screen", "org.example.SnagDetailActivity", "screen", "snag", "The user opens the SnagDetail screen"),
+    ("mobile.screen", "HTMLViewController", "screen", "html", "The user opens the HTML screen"),
+    ("mobile.screen", "Activity", "screen", "activity", "The user opens the Activity screen"),
+    ("flow.screen", "Sign in", "screen", "sign", "The user opens the Sign in screen"),
+    ("mobile.deeplink", "https://example.test/invite/x", "deeplink", "invite",
+     "The app is opened with a link to https://example.test/invite/x"),
+    ("mobile.deeplink", "snag://open", "deeplink", "open", "The app is opened with a link to snag://open"),
+    ("desktop.protocol", "snagdesk", "deeplink", "general", "The app is opened with a link to snagdesk://"),
+    ("desktop.ipc", "files:save", "ipc", "files", 'The renderer invokes IPC channel "files:save"'),
+    ("desktop.ipc", "sync.start:now", "ipc", "sync", 'The renderer invokes IPC channel "sync.start:now"'),
+    ("source.route", "GET /V2/lists", "route", "lists", "A client sends GET /V2/lists"),
+    ("source.route", "GET /v/lists", "route", "v", "A client sends GET /v/lists"),
+    ("source.route", "GET /v\u00b2/lists", "route", "v\u00b2", "A client sends GET /v\u00b2/lists"),
+    ("source.route", "GET /b2/lists", "route", "b2", "A client sends GET /b2/lists"),
+    ("source.route", "GET /{a/lists", "route", "{a", "A client sends GET /{a/lists"),
+    ("source.route", "GET /a}/lists", "route", "a}", "A client sends GET /a}/lists"),
+    ("source.route", "GET /go/http://x/y", "route", "go", "A client sends GET /go/http://x/y"),
+    ("web.api-call", "GET https://api.example.test", "endpoint", "general",
+     "A client sends GET https://api.example.test"),
+    ("web.api-call", "GET api.example.test//cdn/x", "endpoint", "cdn", "A client sends GET api.example.test//cdn/x"),
+    ("web.api-call", "/snags", "endpoint", "snags", "A client sends /snags"),
+    ("web.api-call", "GET box:/a/b", "endpoint", "a", "A client sends GET box:/a/b"),
+    ("web.api-call", "GET http:///x", "endpoint", "x", "A client sends GET http:///x"),
+    ("mobile.screen", "HTMLList", "screen", "html", "The user opens the HTMLList screen"),
+    ("mobile.screen", "ABc", "screen", "a", "The user opens the ABc screen"),
+    ("mobile.screen", "ABcD", "screen", "a", "The user opens the ABcD screen"),
+    ("mobile.screen", "XxY", "screen", "xx", "The user opens the XxY screen"),
+    ("mobile.screen", "$", "screen", "general", "The user opens the $ screen"),
+    ("mobile.screen", "org/example/Snag$ListFragment", "screen", "list", "The user opens the List screen"),
+    ("mobile.screen", "_snagList", "screen", "snag", "The user opens the _snagList screen"),
+    ("mobile.screen", "ScreenA", "screen", "screen", "The user opens the ScreenA screen"),
+    ("mobile.screen", "MapHTML", "screen", "map", "The user opens the MapHTML screen"),
+    ("mobile.deeplink", "snag://", "deeplink", "general", "The app is opened with a link to snag://"),
+    ("mobile.deeplink", "snag://open/c://d", "deeplink", "c:", "The app is opened with a link to snag://open/c://d"),
+    ("desktop.ipc", "save", "ipc", "save", 'The renderer invokes IPC channel "save"'),
+    ("desktop.ipc", ":save", "ipc", "general", 'The renderer invokes IPC channel ":save"'),
+    ("desktop.ipc", "app://save/x", "ipc", "app", 'The renderer invokes IPC channel "app://save/x"'),
+    ("source.entry", "/snag", "command", "general", "The user runs the command /snag"),
+    ("source.entry", "bin/snag.js", "command", "general", "The user runs the command bin/snag.js"),
+]
+
+
+class SynthTest(Base):
+    def test_every_trigger_row(self):
+        for kind, key, trigger, area, when in TRIGGERS:
+            with self.subTest(key=key):
+                rec = evidence.make_record("S-app", kind, key, "A fact.", "observed",
+                                           {"artifact": ".", "path": None, "digest": None}, {"via": "bin"},
+                                           by="tool:source@1")
+                (b,), left = synth.candidates(self.root, "S-app", [rec])
+                digest = core.sha256_bytes(f"S-app|{trigger}|{key}".encode())[len("sha256:"):]
+                self.assertEqual((b, left), ({
+                    "id": "B-" + digest[:12], "area": area, "title": key, "when": when, "then": "",
+                    "trigger": {"kind": trigger, "key": key}, "basis": "inferred", "uncertainty": "high",
+                    "uncertaintyNote": "Written by synth from the trigger only; the agent must state the result.",
+                    "evidence": [rec["id"]], "status": "candidate"}, 0))
+
+    def test_what_is_no_trigger(self):
+        ids = self.make([fact("source.entry", "server.js", data={"via": "main"}), fact("source.env", "TOKEN"),
+                         fact("web.page", "example.test/")])
+        self.assertEqual(len(ids), 3)
+        self.assertEqual(self.run_cmd("synth"), (0, {"added": 0, "kept": 0, "leftOut": 0}))
+        self.assertFalse(self.beh_path().exists())
+        for data in ("bin", ["via"], None):
+            self.assertEqual(synth.candidates(self.root, "S-app", [{"kind": "source.entry", "key": "x", "id": "ev-1",
+                                                                    "data": data}]), ([], 0))
+
+    def test_what_a_trace_was_seeded_with(self):
+        for key, want in (("GET /a/:id -> x.js", "GET /a/{id}"), ("/a/:id -> x.js", "/a/{id}"), ("a.js -> x.js", None),
+                          ("/a -> b -> c", "/a")):
+            self.assertEqual(synth._seed_of(key), want)
+        ids = self.make([fact("web.endpoint", "GET /a"), fact("trace.file", "/a -> a.txt")])
+        got = synth.candidates(self.root, "S-app", evidence.load(self.root, "S-app"))[0]
+        self.assertEqual([b["evidence"] for b in got], [[ids["web.endpoint", "GET /a"]]])  # only a route has methods
+        recs = [{"kind": k, "key": key, "id": i} for k, key, i in (("source.route", "GET a", "ev-1"),
+                                                                   ("source.env", "a", "ev-2"))]
+        self.assertEqual(synth.candidates(self.root, "S-app", recs)[0][0]["evidence"], ["ev-1"])
+
+    def test_records_that_share_the_key_are_cited(self):
+        ep, route = "POST example.test/snags", "GET /snags/{id}"
+        ids = self.make([fact("web.endpoint", ep), fact("web.payload-shape", ep + " request"),
+                         fact("web.payload-shape", ep + " response"), fact("web.auth-step", ep),
+                         fact("web.payload-shape", "POST example.test/other request"),
+                         fact("source.route", route), fact("source.route", route, path="b.txt"),
+                         fact("source.route", "PUT /snags/{id}"),
+                         fact("trace.file", "GET /snags/:id -> a.txt"), fact("trace.file", "/snags/{id} -> b.txt"),
+                         fact("trace.file", "someSymbol -> b.txt")])
+        self.run_cmd("synth")
+        got = {b["trigger"]["key"]: b["evidence"] for b in self.read()}
+        self.assertEqual(sorted(got), ["GET /snags/{id}", "POST example.test/snags", "PUT /snags/{id}"])
+        self.assertEqual(got[ep], sorted(ids[k] for k in ids if k[1].startswith(ep)))
+        recs = evidence.load(self.root, "S-app")
+        self.assertEqual(got[route], sorted(r["id"] for r in recs if r["key"] in
+                                            (route, "GET /snags/:id -> a.txt", "/snags/{id} -> b.txt")))
+        self.assertEqual(len(got[route]), 4)
+        self.assertEqual(got["PUT /snags/{id}"], sorted([ids["source.route", "PUT /snags/{id}"],
+                                                         ids["trace.file", "/snags/{id} -> b.txt"]]))
+
+    def test_superseded_records_are_left_out(self):
+        self.make([fact("source.route", "GET /old"), fact("source.route", "GET /new")])
+        path = self.root / ".blueprint/studies/S-app/evidence.jsonl"
+        recs = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+        for value, count in ((True, 1), ("true", 2), (1, 2)):  # only exactly true
+            text = "".join(json.dumps(dict(r, superseded=value) if r["key"] == "GET /old" else r) + "\n" for r in recs)
+            path.write_text(text, encoding="utf-8")
+            self.assertEqual(len(synth.candidates(self.root, "S-app", evidence.load(self.root, "S-app"))[0]), count)
+
+    def test_the_merge_adds_and_never_changes(self):
+        self.make([fact("source.route", "GET /b"), fact("source.route", "GET /a")])
+        self.assertEqual(self.run_cmd("synth")[1], {"added": 2, "kept": 0, "leftOut": 0})
+        self.assertEqual([b["title"] for b in self.read()], ["GET /a", "GET /b"])
+        self.assertEqual(self.beh_path().read_bytes(),
+                         evidence.dump_json({"study": "S-app", "behaviours": self.read()}).encode("utf-8"))
+        first = self.read()[0]
+        mine = dict(first, then="Edited.", odd={"x": [1]})
+        others = [mine, 5, None, {"id": ["x"]}, {"id": "B-own", "area": "zz"}, {"area": 3, "trigger": "x"}]
+        self.write(*others)  # the second candidate is gone: a deletion by hand comes back, an edit stays
+        self.assertEqual(self.run_cmd("synth")[1], {"added": 1, "kept": 1, "leftOut": 0})
+        got = self.read()
+        for b in others:
+            self.assertIn(b, got)
+        self.assertEqual(len(got), len(others) + 1)
+        before = self.snapshot()
+        self.write(*others[:1], *got[-1:])
+        self.run_cmd("synth")
+        settled = self.beh_path().read_bytes()
+        self.assertEqual(self.run_cmd("synth")[1]["added"], 0)
+        self.assertEqual(self.beh_path().read_bytes(), settled)  # nothing to add: not rewritten
+        self.assertEqual(set(self.snapshot()), set(before))
+
+    def test_the_order_of_6_11(self):
+        keys = [("a", "route", "k", "B-2"), ("a", "route", "k", "B-1"), ("a", "route", "j", "B-3"),
+                ("a", "endpoint", "z", "B-4"), ("b", "command", "a", "B-0")]
+        items = [{"id": i, "area": a, "trigger": {"kind": k, "key": x}} for a, k, x, i in keys]
+        self.assertEqual([b["id"] for b in synth.merge(items, [])[0]], ["B-4", "B-3", "B-1", "B-2", "B-0"])
+
+    def test_keys_that_cannot_be_stored_are_left_out_and_counted(self):
+        def rec(kind, key, n):
+            return {"id": "ev-%016x" % n, "kind": kind, "key": key, "source": {}}
+        home = str(self.root / "cli.js")
+        bad = [rec("source.route", "GET /" + FT.SECRETS["aws-key"], 1), rec("source.route", "GET /a\x1b[2J", 2),
+               rec("source.route", "GET /" + "x" * 200, 3), rec("source.route", "  ", 4),
+               dict(rec("source.entry", home, 5), data={"via": "bin"}), rec("mobile.screen", home, 6)]
+        got, left = synth.candidates(self.root, "S-app", bad + [rec("source.route", "GET /ok", 7)])
+        self.assertEqual(([b["title"] for b in got], left), (["GET /ok"], 6))
+        self.assertEqual(synth.candidates(self.root, "S-app", [rec("source.route", "GET /" + "x" * 195, 1)])[1], 0)
+        with mock.patch.object(evidence, "machine_path", lambda root, text: True):  # a route may read like a path
+            self.assertEqual([synth.candidates(self.root, "S-app", [rec(k, "x", 1)])[1] for k in (
+                "source.route", "web.endpoint", "mobile.deeplink", "mobile.screen", "desktop.ipc")], [0, 0, 0, 1, 1])
+        self.make([fact("source.route", "GET /a"), fact("source.route", "GET /b\x1b[2J")])
+        with mock.patch.object(synth, "_usable_key", lambda root, kind, key: key == "GET /a"):
+            self.assertIn("1 triggers left out: their keys cannot be stored", self.run_cmd("synth", json=False)[1])
+        self.beh_path().unlink()
+        with mock.patch.object(synth, "_usable_key", lambda *a: True):
+            self.assertNotIn("left out", self.run_cmd("synth", json=False)[1])
+
+    def test_two_runs_give_the_same_bytes(self):
+        facts = [fact(k, key, data={"via": "bin"}) for k, key, *_ in TRIGGERS]
+        out = []
+        for order in (facts, facts[::-1]):
+            self.make(order, replace=bool(out))
+            with contextlib.suppress(FileNotFoundError):
+                self.beh_path().unlink()
+            self.run_cmd("synth")
+            out.append(self.beh_path().read_bytes())
+        self.assertEqual(*out)
+        self.assertNotIn(b"\r", out[0])
+
+    def test_damage_and_links_change_nothing(self):
+        self.make([fact("source.route", "GET /a")])
+        for text in ("{nope", "[]", '{"behaviours": {}}', '{"behaviours": [NaN]}', '{"behaviours": ["\\ud800"]}',
+                     "[" * 100000):
+            self.beh_path().write_text(text, encoding="utf-8")
+            for sub in ("synth", "check", "adopt"):
+                self.refused("bad-study", 1, self.run_cmd, sub)
+            with mock.patch.object(synth, "candidates", side_effect=AssertionError("work before the refusal")):
+                self.refused("bad-study", 1, self.run_cmd, "synth")
+            self.assertEqual(self.beh_path().read_text(encoding="utf-8"), text)
+        self.refused("study-not-found", 1, self.run_cmd, "synth", sid="S-none")
+        self.refused("study-not-found", 1, self.run_cmd, "check", sid="../x")
+        with mock.patch.object(safety, "is_link", lambda p: Path(p).name == "studies"):
+            self.beh_path().unlink()
+            self.refused("write-failed", 1, self.run_cmd, "synth")
+        self.assertFalse(self.beh_path().exists())
+
+    def test_the_write_is_atomic_and_held(self):
+        self.make([fact("source.route", "GET /a")])
+        self.write(self.beh_like())
+        before = self.snapshot()
+        real, seen = os.replace, []
+
+        def held(src, dst):
+            seen.append(core._holding(self.root))
+            return real(src, dst)
+        for error in (OSError(28, "no space"), KeyboardInterrupt()):
+            for name in ("bp.evidence.open", "os.replace"):
+                with mock.patch(name, side_effect=error, create=True), \
+                        self.assertRaises((BlueprintError, KeyboardInterrupt)) as cm:
+                    synth_items = [{"id": "B-x"}]
+                    with core.state_lock(self.root):
+                        evidence.write_text(self.beh_path(), json.dumps(synth_items))
+                self.assertEqual(self.snapshot(), before)
+        with mock.patch("os.replace", side_effect=OSError(28, "no space")):
+            self.refused("write-failed", 1, self.run_cmd, "synth")
+        with mock.patch("os.replace", side_effect=KeyboardInterrupt()), self.assertRaises(KeyboardInterrupt):
+            self.run_cmd("synth")
+        self.assertEqual(self.snapshot(), before)
+        self.assertIsNotNone(cm.exception)
+        with mock.patch("os.replace", held):
+            self.run_cmd("synth")
+        self.assertEqual(seen, [True])
+
+    @staticmethod
+    def beh_like():
+        return {"id": "B-kept", "area": "a"}
+
+    def test_an_edit_made_before_the_lock_is_kept_and_replaced_evidence_is_read_again(self):
+        self.make([fact("source.route", "GET /a")])
+        real = core.state_lock
+        calls = []
+
+        def slow(root):
+            calls.append(1)
+            if len(calls) == 1:  # another command: a new study of the app, and an edit, between reading and the lock
+                with mock.patch.object(core, "state_lock", real):
+                    self.make([fact("source.route", "GET /b")], replace=True)
+                self.write(self.beh_like())
+            return real(root)
+        with mock.patch.object(core, "state_lock", slow):
+            self.assertEqual(self.run_cmd("synth")[1]["added"], 1)
+        got = {b["id"]: b for b in self.read()}
+        self.assertIn("B-kept", got)
+        self.assertEqual([b["title"] for b in got.values() if "title" in b], ["GET /b"])
+
+        def always(root):
+            os.utime(self.root / ".blueprint/studies/S-app/evidence.jsonl", ns=(len(calls) * 10 ** 9,) * 2)
+            calls.append(1)
+            return real(root)
+        with mock.patch.object(core, "state_lock", always):
+            self.refused("state-busy", 1, self.run_cmd, "synth")
+
+    def test_two_synths_at_once(self):
+        self.make([fact("source.route", f"GET /r{n}") for n in range(50)])
+        errors = []
+
+        def one():
+            r = S.run_script(S.LAUNCHER, ["study", "synth", "S-app", "--root", self.root], self.root)
+            if r.returncode:
+                errors.append(r.stderr)
+        threads = [threading.Thread(target=one) for _ in range(4)]
+        [t.start() for t in threads], [t.join() for t in threads]
+        self.assertEqual(errors, [])
+        self.assertEqual(len({b["id"] for b in self.read()}), 50)
+        self.assertEqual(len(self.read()), 50)
+
+
+# ------------------------------------------------------------------------------------------------ check
+
+class CheckTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.seed()
+
+    def test_a_good_behaviour_is_clean_and_nothing_is_written(self):
+        self.write(self.beh())
+        before = self.snapshot()
+        data = self.check()
+        self.assertEqual(data, {"errors": [], "warnings": [], "notChecked": {}, "unknown": 1})  # outside the project
+        self.assertEqual(self.snapshot(), before)
+        text = self.run_cmd("check", json=False)[1]
+        self.assertIn("OK: 1 behaviours (0 candidate, 1 reviewed, 0 rejected)", text)
+        self.assertIn("The freshness of 1 cited records is unknown", text)
+        self.assertNotIn("not checked", text)
+        inside = self.make([fact("note.a", "a")], sid="S-in", own=True, target=self.inside())["note.a", "a"]
+        self.assertEqual(self.check(self.beh(evidence=[inside]))["unknown"], 0)
+        self.assertNotIn("freshness", self.run_cmd("check", json=False)[1])
+        self.write(self.beh(evidence=[]))
+        self.assertNotIn("OK", self.run_cmd("check", json=False)[1])
+
+    def test_an_id_in_two_studies(self):
+        rec = {"id": "ev-1"}
+        with mock.patch.object(evidence, "load_all", lambda root: {"S-b": [rec], "S-a": [rec], "S-c": [rec]}):
+            self.assertEqual([synth._index(self.root, s)["ev-1"][0] for s in ("S-c", "S-x")], ["S-c", "S-a"])
+
+    def test_what_a_finding_says(self):
+        gone = ["ev-%016x" % n for n in range(7)]
+        cites = {(): "it cites no evidence", (5,): "1 entries of evidence are not evidence ids",
+                 (gone[0],): gone[0] + " is in no study", tuple(gone[:5]): ", ".join(gone[:5]) + " is in no study",
+                 tuple(gone): ", ".join(gone[:5]) + " and 2 more is in no study",
+                 (gone[0], 5, "x", None): gone[0] + " is in no study; 3 entries of evidence are not evidence ids"}
+        for cited, want in cites.items():
+            message = self.check(self.beh(evidence=list(cited)))["errors"][0]["message"]
+            self.assertTrue(message.endswith(want), message)
+            self.assertEqual("in no study" in want, "in no study" in message)
+        errors = self.check(self.beh(None), self.beh("B-two", trigger={"key": "k"}))["errors"]
+        self.assertEqual([(e["entry"], e["code"]) for e in errors], [
+            ("study S-app behaviours[0]", "behaviour-id"), ("behaviour S-app/B-two", "behaviour-enum"),
+            ("behaviour S-app/B-two", "behaviour-incomplete")])
+        self.assertTrue(errors[0]["message"].startswith("behaviour behaviours[0]: "))
+
+    def test_incomplete(self):
+        for field in ("when", "then", "area", "title", "trigger"):
+            for value in (None, "", " \n", "\u200b\u00ad", 5, ["x"], {}):
+                if field == "trigger":
+                    value = {"kind": "route", "key": value}
+                b = self.beh(**{field: value})
+                errors = self.check(b)["errors"]
+                self.assertEqual([e["code"] for e in errors], ["behaviour-incomplete"], (field, value))
+                self.assertIn(field, errors[0]["message"])
+                self.assertEqual(self.codes(dict(b, status="candidate")), [])
+        self.assertIn("behaviour-incomplete", self.codes(self.beh(trigger=None)))
+        for level, note, want in (("low", None, []), ("medium", None, ["behaviour-incomplete"]),
+                                  ("high", 3, ["behaviour-incomplete"]), ("medium", "Ask the owner.", [])):
+            self.assertEqual(self.codes(self.beh(uncertainty=level, uncertaintyNote=note)), want)
+
+    def test_enum(self):
+        for status in ("candidate", "reviewed", "rejected"):
+            for field in ("basis", "uncertainty", "status", "trigger"):
+                for value in (None, "Low", "observed ", ["low"], 1):
+                    b = self.beh(**{"status": status, "uncertaintyNote": "n",
+                                    field: {"kind": value, "key": "k"} if field == "trigger" else value})
+                    self.assertIn("behaviour-enum", self.codes(b), (field, value))
+        for kind in synth.TRIGGER_KINDS:
+            self.assertEqual(self.codes(self.beh(trigger={"kind": kind, "key": "k"})), [])
+
+    def test_evidence(self):
+        gone = "ev-" + "0" * 16
+        for cited in ([], None, "x", {}, [gone], [self.ev, gone], [self.ev, 5], [self.ev, self.ev + "\n"],
+                      [self.ev.upper()], [None]):
+            self.assertEqual(self.codes(self.beh(evidence=cited)), ["behaviour-evidence"], cited)
+            self.assertEqual(self.codes(self.beh(evidence=cited, status="candidate")), [])
+        other = self.make([fact("note.x", "k")], sid="S-other")["note.x", "k"]
+        self.assertEqual(self.codes(self.beh(evidence=[other, other])), [])  # any study
+        text = json.dumps(self.check(self.beh(evidence=["<b>words</b>"])))
+        self.assertNotIn("words", text)  # what is no id is counted, never repeated
+
+    def test_ids(self):
+        for bid in (None, "b-x", "B-", "B-X", "B-x\n", "B-" + "a" * 49, "B-é", 5, ["B-x"]):
+            self.assertEqual(self.codes(self.beh(bid)), ["behaviour-id"], bid)
+        self.assertEqual(self.codes(self.beh("B-" + "a" * 48)), [])
+        self.assertEqual(self.codes(self.beh(), self.beh("B-two"), self.beh(status="rejected")), ["behaviour-id"] * 2)
+        for odd in (5, None, [], "x"):
+            self.write(odd)
+            self.assertEqual([e["code"] for e in self.check()["errors"]], ["behaviour-id"])
+
+    def test_stale_only_when_all_evidence_changed(self):
+        ids = self.make([fact("note.a", "a"), fact("note.b", "b", path="b.txt"), fact("note.n", "n", path=None)],
+                        sid="S-in", own=True, target=self.inside())
+        a, b, none = ids["note.a", "a"], ids["note.b", "b"], ids["note.n", "n"]
+
+        def stale(*cited, **kw):
+            data = self.check(self.beh(evidence=list(cited), **kw))
+            self.assertEqual(data["errors"], [])
+            return [w["code"] for w in data["warnings"]] == ["behaviour-stale"]
+        self.assertFalse(stale(a, b))
+        self.put("lib/a.txt", "changed\n")
+        self.assertTrue(stale(a))
+        self.assertFalse(stale(a, b))
+        (self.root / "lib/b.txt").unlink()
+        self.assertTrue(stale(a, b))
+        self.assertTrue(stale(a, b, status="candidate"))
+        self.assertFalse(stale(a, b, none))     # cannot tell
+        self.assertFalse(stale(self.ev))        # a target outside the project
+        self.assertEqual(self.adopt(self.beh(evidence=[a, b]))["skipped"],
+                         [{"behaviour": "B-one", "reason": "all its evidence is stale or missing"}])
+
+    def inside(self):
+        self.put("lib/a.txt", "one\n")
+        self.put("lib/b.txt", "two\n")
+        return self.root / "lib"
+
+    def test_not_checked_is_reported_and_neither_fresh_nor_stale(self):
+        a = self.make([fact("note.a", "a")], sid="S-in", own=True, target=self.inside())["note.a", "a"]
+        self.put("lib/a.txt", "changed\n")
+        limit = {a: "time-limit"}
+        with mock.patch.object(evidence, "freshness_check", lambda *x, **k: ({a: "unknown"}, limit)):
+            data = self.check(self.beh(evidence=[a]))
+            self.assertEqual((data["warnings"], data["notChecked"], data["unknown"]), ([], limit, 0))
+            self.assertIn("1 cited records were not checked for freshness (time-limit)",
+                          self.run_cmd("check", json=False)[1])
+        (self.root / ".blueprint/studies/S-in/study.json").write_text("{", encoding="utf-8")
+        data = self.check(self.beh(evidence=[a]))
+        self.assertEqual((data["notChecked"], data["warnings"], data["unknown"]), ({a: "bad-study"}, [], 0))
+
+    def test_the_resolvers_reach_the_check_and_each_record_is_judged_once(self):
+        calls = []
+
+        def spy(root, study, records, target=None, resolvers=None, budget=None):
+            calls.append((study["id"], len(records), resolvers))
+            return {r["id"]: "fresh" for r in records}, {}
+        with mock.patch.object(evidence, "freshness_check", spy):
+            self.check(*[self.beh(f"B-{n}") for n in range(50)], resolvers={".asar": 1})
+        self.assertEqual(calls, [("S-app", 1, {".asar": 1})])
+
+    def replaced_file_study(self):
+        """A single-file study studied again after the file changed; its first record is kept, superseded."""
+        path = self.put("notes.txt", "first\n")
+        ev = self.make([fact("note.a", "a")], sid="S-file", own=True, target=path)["note.a", "a"]
+        self.write(self.beh(evidence=[ev]), sid="S-file")
+        self.put("notes.txt", "second\n")
+        self.make([fact("note.a", "a")], sid="S-file", own=True, target=path, replace=True)
+        rec = next(r for r in evidence.load(self.root, "S-file") if r["id"] == ev)
+        self.assertIs(rec["superseded"], True)
+        return rec
+
+    def test_superseded_evidence_counts_as_missing(self):
+        self.replaced_file_study()
+        data = self.check(sid="S-file")
+        self.assertEqual(([w["code"] for w in data["warnings"]], data["errors"]), (["behaviour-stale"], []))
+
+    def test_documents_an_engine_question_superseded_reads_as_fresh(self):
+        """NOT a rule of this workstream: how evidence.freshness_check answers TODAY. A superseded record of a
+        single-file target carries the digest of the old bytes, yet it reads as fresh because the target matches the
+        study's new digest. 5.5 says it shows as stale. When the engine changes, delete this test."""
+        rec = self.replaced_file_study()
+        study = evidence.load_study(self.root, "S-file")
+        self.assertNotEqual(rec["source"]["digest"], study["target"]["digest"])
+        self.assertEqual(evidence.freshness_check(self.root, study, [rec])[0], {rec["id"]: "fresh"})
+
+
+# ------------------------------------------------------------------------------------------------ copied text
+
+CYR = str.maketrans("aeopcxi", "аеорсхі")
+
+
+class CopiedTextTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.seed()
+
+    def copied(self, *items):
+        """The ids of the behaviours with a copied-text error."""
+        data = self.check(*items)
+        self.assertNotIn(COPY[:30], json.dumps(data))  # a finding never repeats the text
+        return sorted({e["entry"].rsplit("/", 1)[1] for e in data["errors"] if e["code"] == "behaviour-copied-text"})
+
+    def assert_caught(self, *items):
+        self.assertEqual(self.copied(*items), sorted(b["id"] for b in items))
+
+    def test_the_rule_and_its_threshold(self):
+        for n, want in ((39, []), (40, ["B-one"])):
+            text = "x " + COPY[1:1 + n].strip().ljust(n, "~")
+            self.assertEqual(self.copied(self.beh(then="Q" + COPY[5:5 + n] + "Q")), want, text)
+        for field in ("title", "given", "when", "then", "mustNot", "area"):
+            for status in ("candidate", "reviewed", "rejected"):
+                self.assert_caught(self.beh(status=status, **{field: "So: " + COPY}))
+        self.assert_caught(self.beh(uncertaintyNote=COPY))
+        self.assert_caught(self.beh(trigger={"kind": "other", "key": COPY}))
+        self.assert_caught(self.beh("B-" + core.slug(COPY, 48)))
+
+    def test_disguises(self):
+        wide = "".join(chr(ord(c) + 0xFEE0) if "!" <= c <= "~" else c for c in COPY)
+        for name, text in {
+                "case": COPY.upper(), "spacing": COPY.replace(" ", " \n\t  "), "no spaces": COPY.replace(" ", ""),
+                "spaced out": " ".join(COPY), "punctuation": COPY.replace(" ", " - "), "hyphens": "-".join(COPY),
+                "look-alikes": COPY.translate(CYR), "full width": wide, "accents": COPY.replace("e", "é"),
+                "combining": "".join(c + "\u0301\u0323" for c in COPY), "zero width": "\u200b".join(COPY),
+                "soft hyphen": "\u00ad".join(COPY), "fillers": "\u3164".join(COPY), "tags": "\U000e0041".join(COPY),
+                "digits": COPY.replace("o", "0").replace("i", "1"), "maths": "".join(
+                    chr(0x1D41A + ord(c) - 97) if c.islower() else c for c in COPY)}.items():
+            with self.subTest(name):
+                self.assert_caught(self.beh(then=text))
+
+    def test_text_split_over_fields_and_behaviours(self):
+        a, b, c = COPY[:22], COPY[22:44], COPY[44:]
+        fields = ("title", "given", "when", "then", "mustNot", "area")
+        for x in fields:
+            for y in fields:
+                if x != y:
+                    self.assert_caught(self.beh(**{x: "It says " + COPY[:32], y: COPY[32:] + " too"}))
+        self.assert_caught(self.beh(title="Foo " + a, given=b, when=c + " bar"))
+        for f in fields:
+            parts = [self.beh(f"B-{n}", **{f: t}) for n, t in enumerate(("one " + a, b, c + " two"))]
+            self.assert_caught(*parts)
+            self.assertEqual(self.copied(parts[0], self.beh("B-own"), parts[1]), [])  # not next to each other
+        self.assert_caught(self.beh("B-1", area="Said: " + COPY[:30]), self.beh("B-2", title=COPY[30:]))
+        self.assert_caught(self.beh("B-1", then=COPY[:32]), self.beh("B-2", then=COPY), self.beh("B-3", then=COPY[32:]))
+        text = "".join(c for c in COPY if c.isalnum())  # one letter alone in a field, read before or after the field it belongs to
+        for at, size in ((39, 40), (1, 40)):
+            self.assert_caught(self.beh(area="9 " + text[:at], title=text[at:size] + " 9"))
+        fields = self.check(self.beh(title=COPY[:32], given="!!!", when=COPY[32:]))["errors"][0]["message"]
+        self.assertEqual(self.copied(self.beh(then=COPY[30:] + " and so on, as the owner of the project wishes it, "
+                                              + COPY[:30])), [])  # the end of a field is not read before its start
+        self.assertIn(": title, when repeats", fields)  # a field of no letters is not named
+
+    def test_keys_are_facts_not_copies(self):
+        key = "GET /organisations/{organisationId}/projects/{projectId}/snags"
+        ids = self.make([fact("source.route", key, excerpt=f"router: {key} -> handler")], sid="S-app", replace=True)
+        self.ev = ids["source.route", key]
+        self.assertEqual(self.copied(self.beh(title=key, when=f"A client sends {key}", then=OWN)), [])
+        for n in (40, 41):
+            key = "GET /" + "abcdefghij" * 3 + "klmnopqrst"[:n - 35]
+            self.ev = self.make([fact("source.route", key, excerpt=key)], replace=True)["source.route", key]
+            self.assertEqual((len(key), self.copied(self.beh(then="It answers " + key))), (n, []))
+
+    def test_a_key_cannot_hide_a_copy(self):
+        note = evidence.make_record("S-app", "note.k", COPY, "A note.", "observed",
+                                    {"artifact": ".", "path": None, "digest": None}, by="agent:x")
+        evidence.add(self.root, "S-app", note)
+        self.assert_caught(self.beh(then=COPY, evidence=[self.ev, note["id"]]))
+        ids = self.make([fact("source.route", "POST /snags", excerpt=COPY), fact("web.flag", "e"),
+                         fact("web.flag", "t"), fact("web.flag", "a"), fact("web.flag", "o")], replace=True)
+        self.assert_caught(self.beh(then=COPY, evidence=sorted(ids.values())))
+
+    def test_the_literal_rule_deletes_every_key(self):
+        """6.12 as written: two texts that differ only in a key are the same text once the keys are deleted."""
+        left, right = "please choose the ", " to which the work is given"
+        ids = self.make([fact("web.flag", "zqzqz", excerpt=left + "zqzqz" + right), fact("web.flag", "kvkvk")],
+                        replace=True)
+        self.ev = ids["web.flag", "zqzqz"]
+        self.assertEqual(self.copied(self.beh(then=left + "kvkvk" + right)), ["B-one"])
+
+    def test_which_excerpts_count(self):
+        self.make([fact("source.route", "GET /x"), fact("source.route", "GET /y", excerpt=COPY)], replace=True)
+        x = next(r["id"] for r in evidence.load(self.root, "S-app") if r["key"] == "GET /x")
+        self.assert_caught(self.beh(then=COPY, evidence=[x]))  # an excerpt of the study it does not cite
+        mine = self.make([fact("note.x", "k", excerpt=COPY)], sid="S-mine", own=True)["note.x", "k"]
+        theirs = next(r["id"] for r in evidence.load(self.root, "S-app") if r["key"] == "GET /y")
+        also = self.make([fact("note.x", "k", excerpt=COPY)], sid="S-also", own=True)["note.x", "k"]
+        for cited, want in ((mine, []), (also, []), (theirs, ["behaviour-copied-text"])):
+            self.write(self.beh(then=COPY, evidence=[cited]), sid="S-mine")
+            data = self.check(sid="S-mine")
+            self.assertEqual([e["code"] for e in data["errors"]], want)
+        self.make([fact("source.route", "GET /x")], replace=True)
+        self.make([fact("source.route", "GET /z", excerpt=COPY)], sid="S-else")
+        self.assertIs(next(r for r in evidence.load(self.root, "S-app") if r["key"] == "GET /y")["superseded"], True)
+        self.assert_caught(self.beh(then=COPY, evidence=[x]))  # superseded: still a text of the app
+        ids = self.make([fact("source.route", "GET /x")], sid="S-new")
+        for cited, want in ((ids["source.route", "GET /x"], 0),  # studies it has nothing to do with
+                            (mine, 1)):  # the user's own app, cited from the study of another one
+            self.write(self.beh(then=COPY, evidence=[cited]), sid="S-new")
+            self.assertEqual(len(self.check(sid="S-new")["errors"]), want)
+        self.make([fact("source.route", "GET /x"), fact("source.route", "GET /y", excerpt=COPY)], replace=True)
+        (self.root / ".blueprint/studies/S-app/study.json").write_text("{}", encoding="utf-8")
+        self.assertEqual([e["code"] for e in self.check(sid="S-mine")["errors"]], ["behaviour-copied-text"])
+
+    def test_what_synth_writes_passes(self):
+        long = "org.example.snagging.TheVeryLongScreenNameOfTheSnagDetailEditorPageActivity"
+        self.make([fact(k, key, excerpt=f"x {key} y", data={"via": "bin"}) for k, key, *_ in TRIGGERS]
+                  + [fact("mobile.screen", long, excerpt="." + long.rsplit(".", 1)[1])]
+                  + [fact("web.route", f"/{w}", excerpt='"/alpha","/bravo","/charlie","/delta","/foxtrot","/golf","/hotel","/india"')
+                     for w in ("alpha", "bravo", "charlie", "delta", "foxtrot", "golf", "hotel",
+                               "india")], replace=True)
+        self.run_cmd("synth")
+        self.assertEqual(self.check()["errors"], [])
+        words = ("alpha", "bravo", "charlie", "delta", "foxtrot", "golf", "hotel", "india")
+        self.make([fact("web.route", f"/{w}", excerpt=",".join(f'"/{x}"' for x in words)) for w in words], sid="S-nav")
+        self.run_cmd("synth", sid="S-nav")
+        self.assertEqual([b["title"] for b in self.read("S-nav")], [f"/{w}" for w in words])  # in the excerpt's order
+        self.assertEqual(self.check(sid="S-nav")["errors"], [])
+
+    def test_not_caught_as_documented(self):
+        """The limits the docstring states, so that nobody reads a clean check as more than it is."""
+        words = COPY.split()
+        for text in ("Photographing a defect by its shutter button comes before giving it to a trade", COPY[:35],
+                     " really ".join(" ".join(words[i:i + 4]) for i in range(0, len(words), 4))):
+            self.assertEqual(self.copied(self.beh(then=text)), [])
+        for word in ("paraphrase", "translation", "shorter than 40", "no excerpt"):
+            self.assertIn(word, synth.__doc__)
+
+    def test_a_check_that_cannot_finish_fails_closed(self):
+        mine = self.make([fact("note.x", "k")], sid="S-mine", own=True)["note.x", "k"]
+        with mock.patch.object(safety.Budget, "check_time", side_effect=safety.Stop("time-limit")), \
+                mock.patch.object(evidence, "freshness_check",
+                                  lambda root, study, recs, **k: ({r["id"]: "fresh" for r in recs}, {})):
+            self.assertEqual(self.codes(self.beh(), self.beh("B-two")), ["behaviour-copied-text"] * 2)
+            self.assertEqual(self.adopt()["features"], [])
+            self.write(self.beh(evidence=[mine]), sid="S-mine")  # nothing to compare with: nothing to stop
+            self.assertEqual(len(self.adopt(sid="S-mine")["features"]), 1)
+
+        class Count:
+            n = 0
+
+            def check_time(self):
+                self.n += 1
+        for fn, want in ((lambda b: synth._windows(["x" * 50] * 2, ["x" * 50] * 3, b), 3 + 2 + 3),
+                         (lambda b: synth._Keys({"ab"}).delete("a" * 10000, b), 1 + 3)):
+            count = Count()
+            fn(count)
+            self.assertEqual(count.n, want)  # every scan looks at the clock
+
+    def test_fold(self):
+        for text, want in (("a\u2800b\tc\u00a0 d", "a b c d"), ("a\u3164b\uffa0", "ab"), ("e\u0301\u200b\x07", "e"),
+                           ("\u0410", "a"), ("\ufb01", "fi")):
+            self.assertEqual(synth.fold(text), want)
+
+    def test_joined_parts_as_a_plain_search_has_them(self):
+        import random
+        rng = random.Random(7)
+        check = synth.CopyCheck([], [], [])
+        for _ in range(200):
+            text = "".join(rng.choice("abcdefgh") for _ in range(70))
+            parts = [(n, "then", rng.choice(("", "z", text[a:a + rng.randrange(1, 60)], text[:a + 1], text[a:])))
+                     for n in range(4) for a in [rng.randrange(0, 60)]]
+            if rng.random() < .5:  # the text itself, cut at three places
+                a, b, c = sorted(rng.randrange(0, 71) for _ in range(3))
+                parts = [(n, "then", t) for n, t in enumerate((text[:a], text[a:b], text[b:c], text[c:]))]
+            whole, pos, want = "".join(t for _, _, t in parts), 0, {}
+            for n, k, t in parts:
+                if any(whole[s:s + 40] in text and s < pos + len(t) and s + 40 > pos
+                       for s in range(len(whole) - 39)) and t:
+                    want[n] = {k}
+                pos += len(t)
+            hits = {}
+            check._joined([parts], [text], hits)
+            self.assertEqual(hits, want)
+
+    def test_windows_finds_what_a_plain_search_finds(self):
+        import random
+        rng = random.Random(5)
+        for _ in range(150):
+            corpus = ["".join(rng.choice("ab") for _ in range(rng.randrange(0, 160))) for _ in range(4)]
+            docs = []
+            for _ in range(3):
+                src = rng.choice(corpus)
+                at = rng.randrange(0, len(src) + 1)
+                docs.append("".join(rng.choice("abc") for _ in range(rng.randrange(0, 30)))
+                            + src[at:at + rng.randrange(0, 90)] + "c" * rng.randrange(0, 5))
+            want = [[s for s in range(len(d) - 39) if any(d[s:s + 40] in c for c in corpus)] for d in docs]
+            self.assertEqual(synth._windows(docs, corpus, safety.Budget()), want)
+
+    def test_keys_are_deleted_longest_first(self):
+        k = synth._Keys({"get /a", "get /a/b", "x", "", "get"})
+        self.assertEqual(k.delete("say get /a/b or get /a, get xxl", safety.Budget()), "say or , l")
+        self.assertEqual(synth._Keys({"abc", "bcd"}).delete("abcd", safety.Budget()), "d")
+        self.assertEqual(synth._Keys(()).delete("a  b", safety.Budget()), "a  b")
+
+
+class TimingTest(Base):
+    """No regular expression scans foreign text in these modules (test_no_regex says so); the scans that do are here,
+    each with its worst cases at 5 MiB, inside the 10 s bound of 6.2."""
+
+    BOUND = 10.0
+
+    def timed(self, fn, *args):
+        started = time.monotonic()
+        out = fn(*args)
+        self.assertLess(time.monotonic() - started, self.BOUND, fn)
+        return out
+
+    def test_no_regex(self):
+        for path in SOURCES:
+            self.assertNotRegex(path.read_text(encoding="utf-8"), r"(?m)^\s*(import re\b|from re\b)")
+
+    def test_every_scan_is_linear(self):
+        excerpts = [COPY] + [("a" * n + "b" * 160)[:160] for n in range(160)]
+        n = FIVE_MIB
+        for name, text in {"block": "a" * n, "copy": (COPY * (n // len(COPY) + 1))[:n], "marks": "a" + "\u0301\u0323" * (n // 2),
+                           "spaces": " " * (n - 1) + "x", "end": "x" * (n - len(COPY)) + COPY}.items():
+            with self.subTest(name):
+                for step in (synth.fold, lambda t: synth.letters(synth.fold(t))):
+                    form = self.timed(step, text)
+                    self.timed(synth._windows, [form], [step(e) for e in excerpts], safety.Budget())
+                self.timed(synth._Keys({"a" * k for k in range(1, 9)} | {"aaaaaaaaaaaaaaab"}).delete, text, safety.Budget())
+
+    def test_many_behaviours_citing_the_same_thousand_records(self):
+        ids = sorted(self.make([fact("source.route", f"GET /r{i}/{{id}}", excerpt=f"line {i} " + "of the app " * 12)
+                                for i in range(1000)]).values())
+        self.ev = ids[0]
+        self.write(*[self.beh(f"B-{i}", evidence=ids, then=f"Result number {i} is shown to the person who asked")
+                     for i in range(1000)])
+        started = time.monotonic()
+        data = self.check()
+        self.assertEqual(data["errors"], [])
+        self.assertLess(time.monotonic() - started, 60)
+
+    def test_a_plan_with_thousands_of_features(self):
+        self.seed()
+        self.plan(roster=roster("lead"), features=[{"id": f"F-f{i}", "title": "T", "statement": "S", "kind": "add",
+                                                      "owner": "lead", "draft": True, "criteria": []}
+                                                     for i in range(3000)])
+        self.write(*[self.beh(f"B-{i}", area=f"f{i}", basis="inferred" if i % 2 else "observed") for i in range(1000)])
+        started = time.monotonic()
+        data = self.adopt(write=True)
+        self.assertEqual((len(data["features"]), len(data["unknowns"])), (500, 500))
+        self.assertLess(time.monotonic() - started, 60)
+
+
+# ------------------------------------------------------------------------------------------------ adopt
+
+class AdoptTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.seed()
+
+    def test_the_mapping(self):
+        sure = self.beh("B-log", area="snag list", given="A project is open", mustNot="Lose the photo")
+        plain = self.beh("B-see", area="snag list", title="See a snag", trigger={"kind": "screen", "key": "x"})
+        doubt = self.beh("B-ask", area="snag list", title="Close a snag", basis="inferred", then=OWN)
+        high = self.beh("B-high", area="trades", title="Close a snag", uncertainty="high", uncertaintyNote="Ask.")
+        data = self.adopt(sure, plain, doubt, high, write=True)
+        first = {
+            "id": "F-snag-list", "title": "Snag list",
+            "statement": "Learned from study S-app: Log a snag; See a snag; Close a snag", "kind": "add",
+            "owner": "lead", "level": "e2e", "criteria": [
+                {"id": "C1", "scenario": "A project is open", "action": "A user saves a snag", "expected": OWN,
+                 "mustNot": "Lose the photo", "level": "integration", "from": "S-app/B-log"},
+                {"id": "C2", "scenario": "Any state", "action": "A user saves a snag", "expected": OWN, "level": "e2e",
+                 "from": "S-app/B-see"}],
+            "draft": True, "source": {"study": "S-app", "behaviours": ["B-log", "B-see", "B-ask"]}}
+        second = {"id": "F-trades", "title": "Trades", "statement": "Learned from study S-app: Close a snag",
+                  "kind": "add", "owner": "lead", "level": "unit", "criteria": [], "draft": True,
+                  "source": {"study": "S-app", "behaviours": ["B-high"]}}
+        asked = {"id": "U-close-a-snag", "question": f"Confirm: WHEN A user saves a snag THEN {OWN}",
+                 "severity": "medium", "status": "open", "blocks": ["F-snag-list"], "evidenceFor": [self.ev],
+                 "evidenceAgainst": [], "from": "S-app/B-ask"}
+        twin = dict(asked, id="U-close-a-snag-2", blocks=["F-trades"], **{"from": "S-app/B-high"})
+        self.assertEqual(data, {"features": [first, second], "unknowns": [asked, twin], "skipped": [], "written": True,
+                                "problems": []})
+        self.assertEqual(list(data["features"][0]), list(first))  # the order of the fields too
+        plan = self.read_plan()
+        self.assertEqual((plan["features"], plan["unknowns"]), ([first, second], [asked, twin]))
+        self.assertEqual(list(plan), ["version", "app", "files", "roster", "phases", "features", "unknowns"])
+        event = json.loads((self.root / ".blueprint/log.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual({k: event[k] for k in ("event", "study", "features", "unknowns")},
+                         {"event": "adopt", "study": "S-app", "features": ["F-snag-list", "F-trades"],
+                          "unknowns": ["U-close-a-snag", "U-close-a-snag-2"]})
+        self.assert_valid()
+
+    def test_levels_kind_and_cuts(self):
+        want = {"endpoint": "integration", "ipc": "integration", "command": "integration", "route": "e2e",
+                "screen": "e2e", "deeplink": "e2e", "event": "unit", "other": "unit"}
+        self.assertEqual(set(want), set(synth.TRIGGER_KINDS))
+        for kind, level in want.items():
+            f = self.adopt(self.beh(trigger={"kind": kind, "key": "k"}))["features"][0]
+            self.assertEqual((f["level"], f["criteria"][0]["level"]), (level, level))
+        self.make([fact("note.x", "k")], sid="S-mine", own=True)
+        self.write(self.beh(then=COPY, evidence=[evidence.load(self.root, "S-mine")[0]["id"]]), sid="S-mine")
+        self.assertEqual(self.adopt(sid="S-mine")["features"][0]["kind"], "change")
+        data = self.adopt(self.beh(title="t" * 400, when="w" * 400, basis="derived"),
+                          self.beh("B-two", when="w" * 400, basis="inferred"))
+        self.assertEqual(len(data["features"][0]["statement"]), 300)
+        self.assertEqual(len(data["unknowns"][0]["question"]), 300)
+        self.assertEqual(data["features"][0]["criteria"][0]["action"], "w" * 400)
+
+    def test_an_existing_draft_gets_criteria_only(self):
+        have = {"id": "F-snags", "title": "Mine", "statement": "S.", "kind": "fix", "owner": "dev", "draft": True,
+                "level": "unit", "zz": 1, "criteria": [{"id": "C7", "scenario": "s", "action": "a", "expected": "e"},
+                                                       {"id": "C2", "scenario": "s", "action": "a", "expected": "e"}]}
+        self.plan(roster=roster("lead", "dev"), features=[have], unknowns=None)
+        data = self.adopt(self.beh(trigger={"kind": "route", "key": "k"}), self.beh("B-two", basis="inferred"), write=True)
+        got = self.read_plan()["features"][0]
+        self.assertEqual({k: v for k, v in got.items() if k != "criteria"},
+                         {k: v for k, v in have.items() if k != "criteria"})
+        self.assertEqual([c["id"] for c in got["criteria"]], ["C7", "C2", "C8"])
+        self.assertEqual((data["features"], data["unknowns"][0]["blocks"]), ([got], ["F-snags"]))
+        self.assert_valid()
+        data = self.adopt(self.beh("B-three", basis="inferred"), write=True)
+        self.assertEqual((data["features"], len(data["unknowns"])), ([], 1))  # the feature is not changed
+        self.assertTrue(data["written"])
+        self.assertEqual([u["from"] for u in self.read_plan()["unknowns"]], ["S-app/B-two", "S-app/B-three"])
+        self.assert_valid()
+        self.plan(roster=roster("lead"), features=[dict(have, owner="lead", criteria=None)])
+        self.assertEqual(self.adopt(self.beh())["features"][0]["criteria"][0]["id"], "C1")
+        self.plan(features=[{"id": "F-snags", "draft": True, "criteria": [{"id": "C1"}]}])
+        self.assertIn("feature F-snags (draft): \n  C1 WHEN  THEN \n  C2 WHEN A user saves a snag THEN " + OWN,
+                      self.run_cmd("adopt", json=False)[1])
+
+    def test_skipped_with_a_reason(self):
+        full = [{"id": "C999", "scenario": "s", "action": "a", "expected": "e"}]
+        base = {"title": "T", "statement": "S", "kind": "add", "owner": "lead"}
+        self.plan(roster=roster("lead"), features=[
+            dict(base, id="F-live", criteria=full), dict(base, id="F-odd", draft=False),
+            dict(base, id="F-two", draft=True), dict(base, id="F-two", draft=True),
+            dict(base, id="F-full", draft=True, criteria=full)])
+        by_hand = "feature {} exists and is not a draft; add criteria by hand"
+        rows = [(self.beh("B-a", area="live"), by_hand.format("F-live")),
+                (self.beh("B-b", area="odd"), by_hand.format("F-odd")),
+                (self.beh("B-c", area="two"), "the plan has 2 features with the id F-two; rename one"),
+                (self.beh("B-d", area="full"), "feature F-full has no criterion number left (C999 is the last)"),
+                (self.beh("B-e", area="認証"), "its area has no letter a to z and no digit to make a feature id from; "
+                                             "rename the area in behaviours.json"),
+                (self.beh("B-k", area="--"), "its area has no letter a to z and no digit to make a feature id from; "
+                                             "rename the area in behaviours.json"),
+                (self.beh("B-l", area="認証", then="Use " + FT.SECRETS["aws-key"]),
+                 "its text holds a credential-like string; remove it from behaviours.json"),
+                (self.beh("B-f", status="candidate"), "status is candidate, not reviewed"),
+                (self.beh("B-g", status="rejected"), "status is rejected, not reviewed"),
+                (self.beh("B-h", status=["reviewed"]), "status is not reviewed"),
+                (self.beh("B-i", then=COPY), "study check: behaviour-copied-text"),
+                (self.beh("B-j", title=None, evidence=[]), "study check: behaviour-incomplete, behaviour-evidence")]
+        before = self.snapshot()
+        data = self.adopt(*[b for b, _ in rows])
+        self.assertEqual({s["behaviour"]: s["reason"] for s in data["skipped"]}, {b["id"]: r for b, r in rows})
+        self.assertEqual((data["features"], data["unknowns"]), ([], []))
+        self.adopt(write=True)
+        text = self.run_cmd("adopt", json=False)[1]
+        self.assertIn("Nothing to adopt; nothing was written.", text)
+        self.assertNotIn("review the draft features", text)
+        after = self.snapshot()
+        self.assertEqual({k: v for k, v in after.items() if "behaviours" not in k},
+                         {k: v for k, v in before.items() if "behaviours" not in k})
+
+    def test_more_criteria_than_numbers(self):
+        self.write(*[self.beh(f"B-{n}") for n in range(1001)])
+        data = self.adopt(write=True)
+        f = data["features"][0]
+        self.assertEqual((len(f["criteria"]), f["criteria"][-1]["id"], len(f["source"]["behaviours"]),
+                          [s["behaviour"] for s in data["skipped"]]), (999, "C999", 999, ["B-999", "B-1000"]))
+        self.assert_valid()
+
+    def test_running_it_twice_changes_nothing(self):
+        self.adopt(self.beh(), self.beh("B-two", basis="inferred"), write=True)
+        before = self.snapshot()
+        data = self.adopt(write=True)
+        self.assertEqual((data["features"], data["unknowns"], data["written"]), ([], [], False))
+        self.assertEqual(data["skipped"], [{"behaviour": b, "reason": "already adopted"} for b in ("B-one", "B-two")])
+        self.assertEqual(self.snapshot(), before)
+        plan = self.read_plan()
+        plan["features"][0]["draft"] = False
+        self.plan_path.write_text(json.dumps(plan), encoding="utf-8")
+        self.assertEqual([s["reason"] for s in self.adopt()["skipped"]], ["already adopted"] * 2)
+        self.assertEqual(self.adopt(self.beh(then=COPY))["skipped"][0]["reason"], "already adopted")
+
+    def test_the_behaviour_filter(self):
+        self.write(self.beh(), self.beh("B-two"), self.beh("B-three", status="candidate"))
+        data = self.adopt(behaviour=["B-two", "B-none", "B-two"])
+        self.assertEqual([c["from"] for c in data["features"][0]["criteria"]], ["S-app/B-two"])
+        self.assertEqual(data["skipped"], [{"behaviour": "B-none", "reason": "the study has no such behaviour"}])
+        e = self.refused("usage", 64, self.adopt, behaviour=["B-two", "B-<b>\n"])
+        self.assertNotIn("<b>", e.message + e.next)
+
+    def test_owner_milestone_and_version(self):
+        self.write(self.beh())
+        e = self.refused("unknown-roster", 1, self.adopt, owner="gh\x1bost")
+        self.assertNotIn("ost", (e.message + e.next).replace("roster", ""))
+        self.assertIn("(lead, dev)", e.message)
+        self.assertIn("with --owner and a roster id", e.next)
+        e = self.refused("unknown-milestone", 1, self.adopt, milestone="M1")
+        self.assertIn("it has none", e.message)
+        self.assertIn("without --milestone", e.next)
+        self.plan(roster=[])
+        e = self.refused("unknown-roster", 1, self.adopt)
+        self.assertIn("it is empty", e.message)
+        self.assertIn("add the owner to roster[]", e.next)
+        self.plan(roster=roster("lead"), milestones=[{"id": "M1", "name": "One", "goal": "g", "exit": "e"}])
+        self.assertIn("this plan has milestones", self.refused("usage", 64, self.adopt).message)
+        e = self.refused("unknown-milestone", 1, self.adopt, milestone="M2")
+        self.assertIn("(M1)", e.message)
+        self.assertIn("with a milestone of the plan", e.next)
+        data = self.adopt(milestone="M1", write=True)
+        self.assertEqual(data["features"][0]["milestone"], "M1")
+        self.assertEqual(list(data["features"][0])[4:7], ["owner", "milestone", "level"])
+        self.assert_valid()
+        self.plan(version=1, roster=roster("lead"))
+        before = self.snapshot()
+        self.assertEqual(len(self.adopt()["features"]), 1)  # shown for a version 1 plan
+        self.assertIn("migrate", self.refused("schema-v1-write", 1, self.adopt, write=True).next)
+        self.assertEqual(self.snapshot(), before)
+        self.plan_path.write_text("{", encoding="utf-8")
+        self.refused("bad-json", 1, self.adopt)
+        self.plan(roster="x")
+        self.refused("bad-shape", 1, self.adopt)
+
+    def test_without_write_nothing_is_written(self):
+        self.write(self.beh())
+        before = self.snapshot()
+        self.assertFalse(self.adopt()["written"])
+        text = self.run_cmd("adopt", json=False)[1]
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn("Not written: 1 features, 0 unknowns. Add --write", text)
+        self.assertIn('Next: review the draft features, plan their files, remove "draft", then run ', text)
+
+    def test_a_change_that_validate_would_refuse_is_not_written(self):
+        """The first feature of a plan makes validate ask every planned file which feature it serves."""
+        file = {"path": "src/a.js", "action": "create", "owner": "lead"}
+        self.plan(roster=roster("lead"), files=[file])
+        self.write(self.beh())
+        before = self.snapshot()
+        self.assertIn("src/a.js: serves no feature", self.adopt()["problems"][0])
+        e = self.refused("plan-invalid", 1, self.adopt, write=True)
+        self.assertIn("infrastructure", e.next)
+        self.assertEqual(self.snapshot(), before)
+        for fix in ({"infrastructure": True}, {"features": ["F-snags"]}):
+            self.plan(roster=roster("lead"), files=[dict(file, **fix)])
+            self.assertTrue(self.adopt(write=True)["written"])
+        self.assertNotIn("unknowns", self.read_plan())  # no unknown was adopted: no section is added
+        for n in (3, 4, 5):
+            self.plan(roster=roster("lead"), files=[dict(file, path=f"src/{i}.js") for i in range(n)])
+            e = self.refused("plan-invalid", 1, self.adopt, write=True)
+            self.assertEqual((e.message.count("serves no feature"), f"and {n - 3} more" in e.message,
+                              " more" in e.message), (3, n > 3, n > 3))
+        self.plan(roster=roster("lead"), features=[{"id": "F-old", "title": "T", "statement": "S", "kind": "add",
+                                                    "owner": "ghost"}])
+        self.assertTrue(self.adopt(write=True)["written"])  # an error the plan already had is not this change's
+        self.plan(roster=roster("lead"), phases=[{"id": "F-snags", "name": "n", "goal": "g", "exit": "e"}])  # the unknown's blocks would name two things
+        self.refused("plan-invalid", 1, self.adopt, self.beh(basis="inferred"), write=True)
+
+    def test_text_that_may_not_enter_the_plan(self):
+        key = FT.SECRETS["aws-key"]
+        for field in ("area", "title", "given", "when", "then", "mustNot"):
+            for text, why in (("Use " + key, "credential"), (FT.SECRETS["private-key"], "credential"),
+                              (f"Open {self.root / 'x.txt'} now", "path of this machine"),
+                              ("See C:" + chr(92) + "Users" + chr(92) + "x", "path of this machine"),
+                              ("a\x1b[2Jb", "control character"), ("a\u2028b", "control character")):
+                data = self.adopt(self.beh(**{field: text}), write=True)
+                self.assertIn(why, data["skipped"][0]["reason"], (field, text))
+        for when, then in ((key[:9], key[9:]), ("Send bearer", "abcdefghijklmnopqrstuvwx")):
+            data = self.adopt(self.beh(when=when, then=then), write=True)
+            self.assertIn("credential", data["skipped"][0]["reason"])
+        self.assertNotIn("features", self.read_plan())
+        self.assertEqual(self.adopt(self.beh(then="Line one\n\tline two"))["features"][0]["criteria"][0]["expected"],
+                         "Line one\n\tline two")
+
+    def test_text_is_judged_raw_and_as_json_writes_it(self):
+        for json_only in (True, False):
+            with mock.patch.object(safety, "scrub", lambda t, j=json_only: (t, {"x": 1} if t[:1] == '"' and j or
+                                                                            t[:1] != '"' and not j else {})):
+                self.assertIn("credential", adopt._unfit(self.root, "abc"))
+
+    def test_joined_titles_are_judged(self):
+        """Neighbours in the file may belong to other areas; the statement joins titles of one area."""
+        parts = [self.beh("B-1", title="x " + COPY[:30]), self.beh("B-2", area="other", title=OWN),
+                 self.beh("B-3", title=COPY[30:])]
+        self.assertEqual(self.check(*parts)["errors"], [])
+        data = self.adopt()
+        self.assertEqual([f["id"] for f in data["features"]], ["F-other"])
+        self.assertEqual({s["behaviour"] for s in data["skipped"]}, {"B-1", "B-3"})
+        self.assertIn("read one after another", data["skipped"][0]["reason"])
+        self.plan(features=[{"id": "F-snags", "title": "T", "statement": "S", "kind": "add", "owner": "lead",
+                             "draft": True}])
+        self.assertEqual(len(self.adopt()["features"][0]["criteria"]), 2)  # an existing statement is not written
+        self.plan()
+        long = [self.beh("B-0", title="t" * 230), parts[0], parts[1], parts[2]]
+        self.assertEqual([f["id"] for f in self.adopt(*long)["features"]], ["F-other"])  # judged before the cut
+        with mock.patch.object(adopt, "_unfit", lambda root, *t: "cut" if any(len(x) == 300 for x in t) else None):
+            data = self.adopt(self.beh("B-0", title="t" * 280), self.beh("B-1"))  # and after it
+            self.assertEqual({s["reason"] for s in data["skipped"]}, {"cut"})
+        key = FT.SECRETS["slack"]
+        self.assertTrue(adopt._unfit(self.root, "a", key))
+
+    def test_unknown_ids_fit_2_2(self):
+        taken, suffix = {"U-a", "U-a-2"}, {}
+        ids = [adopt._unknown("S-a", "F-a", self.fields(title=t), taken, suffix)["id"] for t in ("A", "a!", "認", "証",
+                                                                                                  "t" * 90, "t" * 91)]
+        self.assertEqual(ids[:4], ["U-a-3", "U-a-4", "U-x", "U-x-2"])
+        for i in ids:
+            self.assertRegex(i, r"^U-[a-z0-9][a-z0-9-]{0,47}$")
+        self.assertEqual(adopt._question(self.fields(then=None)), "Confirm: WHEN A user saves a snag THEN ?")
+
+    def fields(self, **kw):
+        return synth.read_fields(self.beh(**kw))
+
+    def test_a_plan_change_made_meanwhile_is_kept(self):
+        self.write(self.beh())
+        real = core.state_lock
+
+        def slow(root):  # an editor saves the plan after adopt read it and before it takes the lock
+            plan = self.read_plan()
+            plan["decisions"] = [{"id": "D-1", "decision": "Kept"}]
+            plan["features"] = [{"id": "F-snags", "title": "T", "statement": "S", "kind": "add", "owner": "lead",
+                                 "draft": True}]
+            self.plan_path.write_text(json.dumps(plan), encoding="utf-8")
+            return real(root)
+        with mock.patch.object(core, "state_lock", slow):
+            data = self.adopt(write=True)
+        plan = self.read_plan()
+        self.assertEqual(plan["decisions"], [{"id": "D-1", "decision": "Kept"}])
+        self.assertEqual((plan["features"][0]["title"], len(plan["features"][0]["criteria"])), ("T", 1))
+        self.assertEqual(data["features"], plan["features"])
+
+        def gone(root):  # the owner is taken off the roster meanwhile
+            self.plan(roster=roster("dev"))
+            return real(root)
+        self.plan(roster=roster("lead"))
+        with mock.patch.object(core, "state_lock", gone):
+            self.refused("unknown-roster", 1, self.adopt, write=True)
+        self.assertNotIn("features", self.read_plan())
+
+        def done(root):  # another adoption of the same behaviour got there first
+            with mock.patch.object(core, "state_lock", real):
+                self.adopt(write=True)
+            self.saved = self.snapshot()
+            return real(root)
+        self.plan()
+        with mock.patch.object(core, "state_lock", done):
+            self.assertFalse(self.adopt(write=True)["written"])
+        self.assertEqual(self.snapshot(), self.saved)
+        self.plan()
+        self.assertIn("Written to blueprint.json: 1 features, 0 unknowns.", self.run_cmd("adopt", json=False,
+                                                                                         write=True)[1])
+
+    def test_a_failed_write_leaves_the_old_state_and_every_write_is_held(self):
+        self.write(self.beh())
+        before = self.snapshot()
+        for error in (OSError(28, "no space"), KeyboardInterrupt()):
+            for name in ("bp.core.open", "os.replace"):
+                real = open if name.endswith("open") else None
+
+                def fail(path, *a, error=error, real=real, **k):
+                    if real and not str(path).endswith(".tmp"):
+                        return real(path, *a, **k)
+                    raise error
+                with mock.patch(name, fail, create=True):
+                    if isinstance(error, OSError):
+                        self.refused("write-failed", 1, self.adopt, write=True)
+                    else:
+                        self.assertRaises(KeyboardInterrupt, self.adopt, write=True)
+                self.assertEqual(self.snapshot(), before)
+        with mock.patch.object(safety, "is_link", lambda p: Path(p).name == "blueprint.json"):
+            self.refused("write-failed", 1, self.adopt, write=True)
+        self.assertEqual(self.snapshot(), before)
+        for error, want in ((OSError("odd"), "(error)"), (OSError(28, "no space"), "(no space)")):
+            with mock.patch.object(core, "write_json", side_effect=error):
+                self.assertIn(want, self.refused("write-failed", 1, self.adopt, write=True).message)
+        seen, write, log = [], core.write_json, core.append_log
+        with mock.patch.object(core, "write_json", lambda *a: (seen.append(core._holding(self.root)), write(*a))), \
+                mock.patch.object(core, "append_log", lambda *a: (seen.append(core._holding(self.root)), log(*a))):
+            self.adopt(write=True)
+        self.assertEqual(seen, [True, True])
+
+    def test_a_log_that_cannot_be_written_is_a_warning(self):
+        self.write(self.beh())
+        for error, want in ((OSError("odd"), "error"), (OSError(28, "no space"), "no space")):
+            self.plan()
+            err = io.StringIO()
+            with mock.patch.object(core, "append_log", side_effect=error), contextlib.redirect_stderr(err):
+                self.assertTrue(self.adopt(write=True)["written"])
+            self.assertEqual("warning: the adoption was not logged: " + want, err.getvalue().strip())
+        self.assertEqual(len(self.read_plan()["features"]), 1)
+
+    def test_a_held_lock_is_state_busy(self):
+        self.write(self.beh())
+        with core.state_lock(self.root):
+            r = S.run_script(S.LAUNCHER, ["study", "adopt", "S-app", "--owner", "lead", "--write", "--json", "--root",
+                                          self.root], self.root, env=S.tool_env(BLUEPRINT_LOCK_TIMEOUT="1"))
+        self.assertEqual((r.returncode, json.loads(r.stdout)["error"]["code"]), (1, "state-busy"))
+        self.assertNotIn("features", self.read_plan())
+
+    def test_two_adoptions_at_once_lose_nothing(self):
+        self.write(*[self.beh(f"B-{n}", area=f"a{n % 3}") for n in range(12)])
+        errors = []
+
+        def one(n):
+            r = S.run_script(S.LAUNCHER, ["study", "adopt", "S-app", "--owner", "lead", "--write", "--behaviour",
+                                          *[f"B-{k}" for k in range(n, 12, 3)], "--root", self.root], self.root)
+            if r.returncode:
+                errors.append(r.stderr)
+        threads = [threading.Thread(target=one, args=(n,)) for n in (0, 1, 2, 0)]
+        [t.start() for t in threads], [t.join() for t in threads]
+        self.assertEqual(errors, [])
+        found = [c["from"] for f in self.read_plan()["features"] for c in f["criteria"]]
+        self.assertEqual(sorted(found), sorted(f"S-app/B-{n}" for n in range(12)))
+        lines = (self.root / ".blueprint/log.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(sum(json.loads(x)["event"] == "adopt" for x in lines), 3)
+
+
+# ------------------------------------------------------------------------------------------------ the whole way
+
+class EndToEndTest(Base):
+    def cli(self, *args, **env):
+        return S.run_script(S.LAUNCHER, [*args, "--root", self.root], self.root, env=S.tool_env(**env))
+
+    def test_from_evidence_to_a_valid_plan_without_a_leak(self):
+        self.make([fact("source.route", "GET /snags/{id}", excerpt=COPY)])
+        r = self.cli("study", "synth", "S-app")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"^1 candidates added, 0 kept\. Next: edit behaviours\.json, then .*study check S-app")
+        self.assertEqual(self.cli("study", "check", "S-app").returncode, 0)
+        b = self.read()[0]
+        self.write(dict(b, status="reviewed"))
+        r = self.cli("study", "check", "S-app", "--json")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["data"]["errors"][0]["code"]), (1, "behaviour-incomplete"))
+        self.write(dict(b, status="reviewed", then="The snag is returned", basis="observed", uncertainty="low"))
+        r = self.cli("study", "adopt", "S-app", "--owner", "lead", "--write")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.cli("validate", "--json")
+        found = json.loads(r.stdout)["data"]
+        self.assertEqual(found["errors"], [])
+        self.assertIn("feature-draft", [w["code"] for w in found["warnings"]])
+        machine = machine_strings(self.tmp, self.root)
+        texts = project_text(self.root)
+        for name in (".blueprint/blueprint.json", ".blueprint/log.jsonl", ".blueprint/studies/S-app/behaviours.json"):
+            self.assertEqual(leaks(texts[name], machine), [], name)
+            self.assertTrue(leaks(texts[name] + str(self.root), machine))  # the control: the scan would see one
+            self.assertNotIn(COPY, texts[name])
+        r = self.cli("study", "adopt", "S-app", "--owner", "ghost", "--json")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["error"]["code"]), (1, "unknown-roster"))
+        self.assertNotIn("ghost", r.stdout)
+
+
+class PackageTest(unittest.TestCase):
+    def test_the_package_scan(self):
+        """1.2: no way to run or import anything by name, and only modules above this one."""
+        for path in SOURCES:
+            text = path.read_text(encoding="utf-8")
+            for bad in ("subprocess", "os.system", "ctypes", "importlib", "exec(", "eval(", "compile(", "__import__",
+                        "registry", "urllib", "socket", "git_ls_files"):
+                self.assertNotIn(bad, text, path.name)
+            ast.parse(text, feature_version=(3, 10))
+
+    def test_every_finding_has_a_code(self):
+        calls = [n for n in ast.walk(ast.parse(SOURCES[0].read_text(encoding="utf-8")))
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("E", "W")]
+        self.assertGreater(len(calls), 8)
+        for n in calls:
+            self.assertIn("code", [k.arg for k in n.keywords])
+
+
+# ------------------------------------------------------------------------------------------------ damaged input
+
+class DamageSweepTest(Base):
+    """10.7 item 1: every field of 6.11 and every key these modules read, with every JSON type, through every reader."""
+
+    def setUp(self):
+        super().setUp()
+        self.seed()
+        with mock.patch.object(TE, "OWN_SOURCES", SOURCES):
+            self.extra = TE.keys_read()
+        good = self.beh(given="g", mustNot="m", uncertaintyNote="n", test={"path": "a", "name": "t"},
+                        enforcedAt=[{"path": "a", "line": 1, "symbol": "s"}])
+        self.assertTrue(set(TE.behaviour_fields()) <= set(good))
+        self.good = good
+        self.items = [b if spot == ("id",) else dict(b, id=f"B-{n}")
+                      for n, (spot, _, b) in enumerate(TE.damaged(good, self.extra))]
+
+    def test_the_fields_are_generated(self):
+        self.assertTrue({"area", "title", "given", "when", "then", "mustNot", "trigger", "key", "basis", "uncertainty",
+                         "uncertaintyNote", "evidence", "status", "criteria", "from", "superseded"} <= set(self.extra))
+        self.assertGreater(len(self.items), 500)
+
+    def test_every_reader(self):
+        self.write(*self.items, *TE.JSON_VALUES)
+        data = self.check()
+        self.assertTrue(data["errors"])
+        for write in (False, True):
+            got = self.adopt(write=write)
+        adopted = {i for f in got["features"] for i in f["source"]["behaviours"]}
+        bad = {e["entry"].rsplit("/", 1)[-1] for e in data["errors"]}
+        self.assertTrue(adopted)
+        self.assertFalse(adopted & bad)
+        self.assert_valid()
+        self.run_cmd("check", json=False), self.run_cmd("adopt", json=False)
+        self.assertEqual(self.run_cmd("synth")[1]["added"], 1)
+        self.assertEqual(len(self.read()), len(self.items) + len(TE.JSON_VALUES) + 1)
+
+    def test_every_wrong_type_is_an_error_or_skipped_alone(self):
+        for field in ("area", "title", "when", "then", "trigger", "basis", "uncertainty", "status", "evidence", "id"):
+            for value in TE.JSON_VALUES:
+                if isinstance(value, str) and value.strip() and field in ("area", "title", "when", "then"):
+                    continue
+                self.write(dict(self.good, **{field: value}))
+                self.assertEqual(self.adopt()["features"], [], (field, value))
+
+    def test_damaged_records_and_plans(self):
+        rec = evidence.load(self.root, "S-app")[0]
+        path = self.root / ".blueprint/studies/S-app/evidence.jsonl"
+        shaped = [r if evidence.shape_ok(r) else rec for _, _, r in TE.damaged(rec, self.extra)]
+        lines = [dict(r, id="ev-%016x" % n) for n, r in enumerate(shaped)]
+        path.write_text("".join(json.dumps(r) + "\n" for r in lines), encoding="utf-8")
+        self.write(self.beh(evidence=[r["id"] for r in lines]))
+        self.check(), self.adopt(), self.run_cmd("synth")
+        plan = self.plan(roster=roster("lead"), features=[
+            {"id": "F-snags", "title": "T", "statement": "S", "kind": "add", "owner": "lead", "draft": True,
+             "criteria": [{"id": "C1", "scenario": "s", "action": "a", "expected": "e", "from": "S-x/B-x"}]}],
+            unknowns=[{"id": "U-a", "question": "q", "severity": "low", "status": "open", "from": "S-x/B-y"}])
+        for spot, value, new in TE.damaged(plan):
+            if spot[0] in ("features", "unknowns", "roster"):
+                self.plan_path.write_text(json.dumps(new), encoding="utf-8")
+                before = self.plan_path.read_bytes()
+                try:
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        self.adopt(write=True)
+                except BlueprintError as e:
+                    self.assertIn(e.error, ("bad-shape", "unknown-roster", "plan-invalid"), (spot, value))
+                    self.assertEqual(self.plan_path.read_bytes(), before)
+
+    def test_no_command_exits_70(self):
+        self.write(*self.items, *TE.JSON_VALUES)
+        for args in (["study", "check", "S-app"], ["study", "adopt", "S-app", "--owner", "lead", "--write", "--json"],
+                     ["study", "synth", "S-app"], ["study", "show", "S-app"], ["status"]):
+            r = S.run_script(S.LAUNCHER, [*args, "--root", self.root], self.root)
+            self.assertIn(r.returncode, (0, 1), f"{args}: {r.stderr[-2000:]}")
+            self.assertNotIn("unexpected error", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
