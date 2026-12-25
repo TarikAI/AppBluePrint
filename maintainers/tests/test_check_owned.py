@@ -102,7 +102,7 @@ def tearDownModule():
 
 
 @unittest.skipUnless(GIT, "git is not installed")
-class CheckOwnedTests(unittest.TestCase):
+class CheckOwnedBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="check-owned-")
         self.addCleanup(_rmtree, self.tmp)
@@ -166,6 +166,8 @@ class CheckOwnedTests(unittest.TestCase):
     def violations(self, res):
         return [(v["path"], v["status"], v["owner"]) for v in res["violations"]]
 
+
+class CheckOwnedTests(CheckOwnedBase):
     # the contract's cases
     def test_branch_touching_only_its_own_files_passes(self):
         self.branch()
@@ -842,6 +844,76 @@ class CheckOwnedTests(unittest.TestCase):
         r = self.judge(here, os.pathsep.join([str(here), str(bin_)]))
         self.assertEqual(r.returncode, 64, r.stdout + r.stderr)
         self.assertIn("no git on the PATH outside this repository", r.stderr)
+
+
+class GitFailureTests(CheckOwnedBase):
+    """What git could not do is said as git's failure, never as a finding about the branch."""
+
+    @unittest.skipUnless(os.name == "nt", "the limit of 260 characters is a Windows matter")
+    def test_a_folder_so_deep_that_git_cannot_ask_for_a_file_named_like_the_range(self):
+        """Without -- git first asks whether <a>..<b> is also a file, and that path is too long here."""
+        self.branch()
+        self.write("src/roadmap.py", "changed\n")
+        self.finish()
+        tmp = os.path.realpath(self.tmp)
+        pad = 185 - len(os.path.join(tmp, "", "repo")) - 1
+        if pad < 1:
+            self.skipTest("the temp folder is too deep to build the case")
+        deep = Path(tmp) / ("d" * pad) / "repo"
+        deep.parent.mkdir()
+        self.root = Path(shutil.move(str(self.root), str(deep)))
+        self.script = self.root / "maintainers" / "check_owned.py"
+        shas = self.git("rev-parse", "v2", "w1/r").split()
+        plain = subprocess.run([GIT, "-C", str(self.script.parent), "rev-list", "--count", "..".join(shas)],
+                               capture_output=True, text=True)
+        if "too long" not in plain.stderr:
+            self.skipTest("this git or system has no such limit")
+        code, res, err = self.check()
+        self.assertEqual((code, res.get("ok")), (0, True), (res, err))
+
+    def failing(self, wanted, stderr=b"fatal: the disk is on fire\n", code=128, head="w1/r"):
+        """The refusal when the git calls that start with `wanted` fail."""
+        real = check_owned.git
+
+        def git(root, *args, **kwargs):
+            if args[:len(wanted)] == wanted:
+                return subprocess.CompletedProcess(args, code, b"", stderr)
+            return real(root, *args, **kwargs)
+        with mock.patch.object(check_owned, "SCRIPT", self.script), mock.patch.object(check_owned, "git", git), \
+                self.assertRaises(check_owned.Refusal) as cm:
+            check_owned.run("W1-R", "v2", head)
+        return str(cm.exception)
+
+    def test_every_git_call_that_fails_is_reported_as_git_failing(self):
+        self.branch()
+        self.write("src/roadmap.py", "changed\n")
+        self.finish()
+        sha = self.git("rev-parse", "w1/r").strip()
+        for wanted in (("rev-parse", "--show-toplevel"), ("for-each-ref",), ("rev-parse", "--verify"), ("cat-file", "blob"),
+                       ("merge-base",), ("rev-list",), ("ls-tree", "-r"), ("cat-file", "--batch"), ("diff-tree",)):
+            for head in ("w1/r", sha):
+                with self.subTest(call=wanted, head=head[:4]):
+                    said = self.failing(wanted, head=head)
+                    self.assertIn("git failed", said)
+                    self.assertIn("the disk is on fire", said)
+                    self.assertNotIn("no commits", said)
+        self.assertIn("exit 3", self.failing(("rev-list",), stderr=b"", code=3))  # git said nothing
+        self.assertIn("git failed", self.failing(("rev-list",), stderr=b"", code=0))  # and no number either
+
+    def test_revisions_are_never_taken_for_files(self):
+        self.branch()
+        self.write("src/roadmap.py", "changed\n")
+        self.finish()
+        seen, real = {}, check_owned.git
+
+        def git(root, *args, **kwargs):
+            seen[args[0]] = args
+            return real(root, *args, **kwargs)
+        with mock.patch.object(check_owned, "SCRIPT", self.script), mock.patch.object(check_owned, "git", git):
+            self.assertTrue(check_owned.run("W1-R", "v2", "w1/r")["ok"])
+        for name in ("rev-list", "diff-tree"):
+            self.assertEqual(seen[name][-1], "--")
+        self.assertIn("--", seen["ls-tree"])
 
 
 class RealPlanTests(unittest.TestCase):

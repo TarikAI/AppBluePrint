@@ -1478,6 +1478,45 @@ class TrustedProgramsTest(LearnTestCase):
                     self.assertEqual(seen, [])
                     self.assertEqual(error, None if name == "fetch_issues" else learn.NO_GIT)
 
+    def test_a_git_of_the_scanned_folder_is_not_started_from_elsewhere(self):
+        for name in ("_git", "_git_paths"):
+            with self.subTest(call=name), mock.patch.dict(os.environ, PATH=str(self.here)):
+                self.assertEqual(self.started(self.calls(self.here)[name]), ([], learn.NO_GIT))
+
+    def test_gh_is_started_by_its_full_path(self):
+        os.chdir(self.here)
+        good = self.tmp / "tools" / ("gh.exe" if os.name == "nt" else "gh")
+        good.parent.mkdir()
+        good.write_text("not a program", encoding="utf-8")
+        good.chmod(0o755)
+        with mock.patch.dict(os.environ, PATH=os.pathsep.join([str(self.here), str(good.parent)])):
+            seen, _error = self.started(self.calls(self.here)["fetch_issues"])
+        self.assertEqual([cmd[0] for cmd, _env in seen], [str(good)])
+
+    def test_a_git_that_fails_in_the_store_is_reported_not_read_as_an_answer(self):
+        """"no local changes", "no remote" and an empty side of private-terms.txt are answers; a failure is not."""
+        store = learn.store_dir()
+        (store / ".git").mkdir(parents=True, exist_ok=True)
+
+        def failing(*wanted):
+            def git(args, cwd):
+                bad = [a for a in args if a != "-c"][:len(wanted)] == list(wanted)
+                out = "100644 1 2\tprivate-terms.txt\n100644 1 3\tprivate-terms.txt\n" if args[0] == "ls-files" else ""
+                return subprocess.CompletedProcess(args, 128 if bad else 0, out, "fatal: the disk is on fire" if bad else "")
+            return mock.patch.object(learn, "_git", git)
+
+        for wanted, call in ((("status", "--porcelain"), lambda: learn.cmd_store_sync(None)),
+                             (("remote",), lambda: learn.cmd_store_sync(None)),
+                             (("status", "--porcelain"), lambda: learn.cmd_store_status(None)),
+                             (("remote",), lambda: learn.cmd_store_status(None)),
+                             (("ls-files",), lambda: learn._resolve_pull_conflicts(store, [learn.PRIVATE_TERMS])),
+                             (("show",), lambda: learn._resolve_pull_conflicts(store, [learn.PRIVATE_TERMS]))):
+            with self.subTest(call=wanted), failing(*wanted), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(learn.LearnError) as cm:
+                    call()
+                self.assertIn("the disk is on fire", str(cm.exception))
+        self.assertFalse((store / learn.PRIVATE_TERMS).exists(), "nothing is written over the person's terms")
+
     @unittest.skipUnless(GIT, "git is not installed")
     def test_the_real_git_is_started_and_reads_only(self):
         os.chdir(self.here)
