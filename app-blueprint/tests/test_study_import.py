@@ -2680,5 +2680,35 @@ class LongNameTest(Project):
         self.assertEqual(found_in(self.stored()), [])
 
 
+class SeparatorTest(Project):
+    """A typed value that the page shows with other separators (M3)."""
+
+    def test_it_is_found_without_them(self):
+        card, phone, mobile = "4111" + "1111" * 3, "0171" + "1234567", "+49 171 " + "7654321"
+        name = "John Smith Berlin"
+        steps = [step(i, "type", target=f"f{i}", value=v) for i, v in enumerate((card, phone, mobile, name))]
+        shown = ["4111 1111 1111 1111", "4111-1111-1111-1111", "0171 1234567", "(0171) 123-45.67", "+491717654321",
+                 "john-smith-berlin", "john_smith berlin", "JohnSmithBerlin"]
+        for i, text in enumerate(shown):
+            steps.append(step(10 + i, "click", target="ok " + text + " now", screen=f"Pay with {text}"))
+        urls = ["https://a.test/card/4111-1111-1111-1111/x", "https://a.test/tel/+491717654321",
+                "https://a.test/p/john-smith-berlin/x", "https://a.test/c/4111/1111/1111/1111/y",
+                "https://a.test/q?john_smith_berlin=1"]
+        steps.append(step(50, requests=[request(u, requestShape={"john.smith.berlin": 1}) for u in urls]))
+        steps += [step(60 + i, "navigate", url=u) for i, u in enumerate(urls)]
+        _, records = self.cap(steps)
+        bare = re.sub(r"[^a-z0-9\n]", "", self.stored().lower())
+        for value in (card, phone, mobile, name):
+            self.assertNotIn(re.sub(r"[^a-z0-9]", "", value.lower()), bare)
+        got = by_kind(records)
+        self.assertEqual(got["flow.step"]["10 click ok <typed:19 chars> now"]["data"]["screen"],
+                         "Pay with <typed:19 chars>")
+        self.assertIn("GET a.test/p/{id}/x", got["web.endpoint"])
+
+    def test_a_short_value_keeps_its_separators(self):
+        _, records = self.cap([step(1, "type", target="f", value="ab-cd"), step(2, "click", target="ab cd and abcd")])
+        self.assertEqual(sorted(r["key"] for r in records if r["key"].startswith("2 ")), ["2 click ab cd and abcd"])
+
+
 if __name__ == "__main__":
     unittest.main()

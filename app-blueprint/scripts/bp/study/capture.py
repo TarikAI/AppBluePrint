@@ -10,6 +10,7 @@ Imports core, learn.redact and the shared study helpers (engine, safety, keys, j
 """
 import base64
 import bisect
+import heapq
 import json
 import os
 import re
@@ -39,6 +40,7 @@ _VERBS = {"navigate": "navigates to", "click": "clicks", "submit": "submits", "w
 LABEL_MAX = 1000          # a longer target or screen is not a label: not stored
 URL_MAX = 8192
 TYPED_MIN = 4             # a shorter typed value is not searched for in other texts
+BARE_MIN = 6              # letters and digits of a value that is also searched for without the other characters
 TYPED_DISTINCT = 500      # more distinct typed values: nothing concrete is stored (templates only)
 TYPED_LEARNED = 1000      # a longer typed value is searched for by its first characters
 STEP_MAX = 10 ** 12
@@ -350,7 +352,9 @@ class _Typed:
     bisection over the sorted values (the longest value that begins a text is an ancestor, by prefix, of the last
     value sorted before it), so the cost does not grow with the number of values."""
 
-    def __init__(self, values=()):
+    def __init__(self, values=(), bare=()):
+        """bare: values (of letters and digits only) searched for in a text with its other characters taken out."""
+        self.bare = _Typed(v for v in bare if len(v) >= BARE_MIN) if bare else None
         self.values = sorted({v for v in values if len(v) >= TYPED_MIN})
         self.heads = {v[:TYPED_MIN] for v in self.values}
         self.longest = max(map(len, self.values), default=0)
@@ -363,6 +367,20 @@ class _Typed:
 
     def spans(self, folded):
         """(start, end) of every part of folded that a value covers, overlaps merged."""
+        out = self._found(folded)
+        if self.bare is None or not self.bare.values:
+            return out
+        kept = [i for i, c in enumerate(folded) if c.isalnum() or c == "\n"]  # a line break still parts two texts
+        found = [[kept[s], kept[e - 1] + 1] for s, e in self.bare._found("".join(folded[i] for i in kept))]
+        merged = []
+        for start, end in heapq.merge(out, found):
+            if merged and start < merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        return merged
+
+    def _found(self, folded):
         out = []
         if not self.values:
             return out
@@ -445,7 +463,7 @@ class _Flow:
     def learn(self, steps):
         """Every value of every step, and the values of consecutive type steps joined (all of them, and those into one
         target): a value typed in parts comes back whole."""
-        values, forms = set(), set()
+        values, forms, bare = set(), set(), set()
         runs = [[], []]  # [the consecutive type steps], [those of them into one target]
         target = None
 
@@ -457,6 +475,7 @@ class _Flow:
             if count:
                 values.add(plain)
             forms.add(plain)
+            bare.add("".join(c for c in plain if c.isalnum()))
             raw = safety.clean_text(text).encode("utf-8")
             for encode in (base64.b64encode, base64.urlsafe_b64encode):
                 coded = encode(raw).decode("ascii").casefold()
@@ -492,7 +511,7 @@ class _Flow:
             close(run)
         self.many = len(values) > TYPED_DISTINCT
         self.counts["many"] = int(self.many)
-        self.typed = _Typed(forms)
+        self.typed = _Typed(forms, bare)
 
     def holds_typed(self, text):
         """True when text holds a typed value, as written or percent decoded."""
