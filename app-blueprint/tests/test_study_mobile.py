@@ -1510,6 +1510,29 @@ class LeakTest(Project):
                     self.assertEqual(leaks(text, machine_strings(self.tmp, self.root)), [])
                     self.assertTrue(leaks(text + f, machine_strings(self.tmp, self.root)))
 
+    def test_a_folder_of_this_machine_is_left_out_and_counted(self):
+        folder = str(self.tmp)
+        head = [(0, "manifest", {"package": "ok.app", "android:versionName": "1"}), (1, "application", {})]
+        for manifest, n in ((head + [(2, "activity", {"android:name": folder})], 0), (head + filters(
+                {"scheme": "ok"}, {"host": "h.test"}, {"path": folder}), 1), ([(0, "manifest", {
+                    "package": "ok.app", "android:versionName": folder}), head[1]], 0)):
+            records, coverage = self.lane(apk(manifest))
+            self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["folder"].format(1)])
+            want = {("mobile.package", "partial")} | ({("mobile.screen", "partial")} if n else set())
+            self.assertEqual({(r["kind"], r["coverage"]) for r in records}, want)
+        js = json.dumps(folder)
+        for data in (apk(strings=["/api/ok", "https://h.test/planted"], types=[]),
+                     apk(files={BUNDLE: 'x="/api/ok";y="https://h.test/planted"'})):
+            with mock.patch.object(mobile._Lane, "folder", lambda lane, text: "planted" in text):
+                records, coverage = self.lane(data)
+            r = by_key(records, "mobile.endpoint")
+            self.assertEqual((sorted(r), r["/api/ok"]["limitations"]), (["/api/ok"], [mobile.LOST]))
+            self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["folder"].format(1)])
+        records, coverage = self.ios({"CFBundleIdentifier": "a.b", "CFBundleVersion": folder, "UIBackgroundModes": [folder]})
+        self.assertEqual(facts(records)["mobile.package"]["a.b"]["build"], None)
+        self.assertIn(mobile.LEFT_OUT["folder"].format(2), coverage["notes"])
+        self.assertEqual(json.dumps(records).count(js[1:-1]), 0)
+
 
 # ------------------------------------------------------------------------------------------------ hostile input
 
@@ -1994,7 +2017,7 @@ class DeterminismTest(Project):
 
 
 class SourceTest(unittest.TestCase):
-    ALLOWED = {"mobile": {"bp.study": ["aabproto", "axml", "dex", "engine", "jsscan", "safety"]},
+    ALLOWED = {"mobile": {"bp": ["evidence"], "bp.study": ["aabproto", "axml", "dex", "engine", "jsscan", "safety"]},
                "aabproto": {"bp.study": ["safety"]}, "axml": {}, "dex": {}}
 
     def test_the_modules_never_run_load_or_write_anything(self):

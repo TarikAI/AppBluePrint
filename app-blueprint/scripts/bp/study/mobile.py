@@ -21,6 +21,7 @@ import plistlib
 import re
 import struct
 
+from bp import evidence
 from bp.study import aabproto, axml, dex, engine, jsscan, safety
 
 LANE = "mobile"
@@ -63,6 +64,7 @@ UNREAD = "{} was not read: {}; {} in it are not reported"
 JS_LOSS = "secrets, endpoints and routes"
 WEB_CUT = f"only the first {WEB_FILES_MAX} scripts among the web assets of this app were read"
 LEFT_OUT = {
+    "folder": "{} values that name a folder of this machine were not recorded",
     "secret": "{} names that hold a credential-like string were not recorded",
     "long": "{} values longer than " + str(VALUE_MAX) + " characters were not recorded",
     "url": "{} URLs could not be read safely and were left out",
@@ -199,6 +201,15 @@ class _Lane:
         self.left = dict.fromkeys(LEFT_OUT, 0)
         self.packages = {}          # SDK package -> hashes of its classes, over every dex file of the study
         self.dex_partial = False
+        self.forms = None           # the known folders of this machine, looked up once
+
+    def folder(self, text):
+        """Whether a text of the target names a known folder of this machine (5.9). The emitter looks at every record; a
+        value is looked at here before it becomes a part of one: "a.b" + "." + "/home/me" reads as a relative path there."""
+        self.em.budget.check_time()
+        if self.forms is None:
+            self.forms = evidence.known_folders(self.target.root, self.target.folders)
+        return evidence.names_folder(safety.clean_text(text), self.forms)
 
     def told(self, member, emit_all):
         """Run emit_all twice, first without storing anything: when it leaves something out, every record of the member
@@ -378,7 +389,8 @@ class _Lane:
         value is a resource reference). An intent filter with a link part that has to be left out loses all its links:
         the rest would claim links the app does not declare."""
         out, references, total = [], False, 0
-        parts = {}                  # (attribute, value) -> its link part: many elements may share one long value
+        parts = {}                  # (attribute, value) -> its link part: many elements may share one long value,
+        folders = {}                # and value -> whether it names a folder of this machine
         filters = []                # of the filter being read: its depth, its data elements, whether they are sound
         for i, (depth, name, attrs) in enumerate(elements):
             if not i % 256:
@@ -395,7 +407,8 @@ class _Lane:
                 references = references or (text and len(value) <= VALUE_MAX and _REFERENCE.fullmatch(value) is not None)
                 if local in _LINK_PARTS:
                     if (local, value) not in parts:
-                        parts[local, value] = _link_part(local, value)
+                        part, why = _link_part(local, value)
+                        parts[local, value] = (part, "folder") if part and self.folder(part) else (part, why)
                     value, why = parts[local, value]
                     bad = bad or why
                     if why:
@@ -403,6 +416,12 @@ class _Lane:
                 elif text and len(value) > VALUE_MAX:
                     self.left["long"] += 1
                     continue
+                elif text:
+                    if value not in folders:
+                        folders[value] = self.folder(value)
+                    if folders[value]:
+                        self.left["folder"] += 1
+                        continue
                 kept[local] = value
             if name == "data" and filters and depth == filters[0] + 1:
                 filters[1].append((depth, name, kept))
@@ -438,13 +457,15 @@ class _Lane:
             return
         path = prefix + name
         found, more, classes = {}, False, {}
-        secrets = unsafe = 0
+        secrets = unsafe = folders = 0
         try:
             reader = dex.Reader(data, self.em.budget)
             for text in reader.strings(_ENDPOINT_HEADS, VALUE_MAX):
                 literals = [v for g, end, v in jsscan.endpoint_literals(f'"{text}"') if end - g == len(text) + 2]
                 if _secret_url(text) or any(map(_secret, literals)):
                     secrets += 1
+                elif any(map(self.folder, literals)):
+                    folders += 1
                 elif not literals:
                     unsafe += not any(c.isspace() for c in text)  # a sentence is not a URL
                 elif len(found) < ENDPOINTS_MAX:
@@ -465,6 +486,7 @@ class _Lane:
             return
         self.left["secret"] += secrets
         self.left["url"] += unsafe
+        self.left["folder"] += folders
         self.left["long"] += reader.longer
         self.left["endpoints"] += more
         limitations = list(reader.limitations)
@@ -472,7 +494,7 @@ class _Lane:
             self.em.note(f"a dex file was not read completely: {limitation}")
         if limitations or secrets + reader.longer > urls:
             self.dex_partial = True
-        if secrets or unsafe or reader.longer:
+        if secrets or unsafe or folders or reader.longer:
             limitations.append(LOST)
         if more:
             limitations.append(f"more than {ENDPOINTS_MAX} endpoints in this dex file; the first ones were kept")
@@ -601,6 +623,9 @@ class _Lane:
                 continue
             if _secret(value):
                 self.left["secret"] += 1
+                continue
+            if self.folder(value):
+                self.left["folder"] += 1
                 continue
             if len(found) == BUNDLE_ENDPOINTS_MAX:
                 self.left["literals"] += 1
@@ -800,6 +825,9 @@ class _Lane:
             return None
         if len(value) > VALUE_MAX:
             self.left["long"] += 1
+            return None
+        if self.folder(value):
+            self.left["folder"] += 1
             return None
         return value
 
