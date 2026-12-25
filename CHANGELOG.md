@@ -59,6 +59,8 @@ Work toward 2.0 on the `v2` branch. The tool reports version 1.9.N until 2.0.0 i
 
 ## [1.9.3] - 2026-12-25
 
+Versions 1.9.0 to 1.9.2 have no heading of their own: their changes are listed under Unreleased above and are part of this version.
+
 A security fix for 1.9.2 and every earlier version. Update the skill, then update each project's copy of the tool (last line below).
 
 ### Security
@@ -67,7 +69,7 @@ A security fix for 1.9.2 and every earlier version. Update the skill, then updat
 - **All systems: a folder that arrives with its own `.git` could name a program.** Such a folder (from a zip file or a shared drive) can carry git settings that make git start a program of its choice, and `sync` and the hook read the project with git. A normal `git clone` does not carry those settings.
 - Now `git` is looked up on `PATH` only, by its full path. A `git` in the current folder, in the project, or in the repository around the project is never started, also not through a link; with no other `git` on `PATH`, the tool works as it does without git. The project's own git settings can no longer start a program from the tool's git commands, and those commands never fetch anything.
 - The maintainers' scripts `check_owned.py` and `learn.py` look up `git` and `gh` in the same way.
-- **What to do:** update the skill, then run `init --refresh-tool` from the updated skill in each project, because the hooks run the project's own copy of the tool. Until both are done, do not run the tool in folders you do not trust. Afterwards the hooks still run the copy in `.blueprint/bin` of the project: a project from someone else can bring a changed copy, so refresh it before you turn hooks on there.
+- **What to do:** update the skill, then run `init --refresh-tool` from the updated skill in each project, because the hooks run the project's own copy of the tool. Until both are done, do not run the tool in folders you do not trust. Afterwards the hooks still run the copy in `.blueprint/bin` of the project, and a project from someone else can bring a changed copy: delete the folder `.blueprint/bin` there, then run `init --refresh-tool` from the skill, before you turn hooks on.
 
 ## [1.3.0] - 2026-11-18
 
