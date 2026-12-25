@@ -9,8 +9,10 @@ import contextlib
 import io
 import json
 import os
+import random
 import re
 import shutil
+import string
 import sys
 import tempfile
 import time
@@ -1692,17 +1694,18 @@ class CredentialTest(Project):
     def test_the_two_modules_share_their_text_rules(self):
         import inspect
         for name in ("credential_name", "hide_assigned", "hide_paths", "_looks_encoded", "_int", "_float", "_Long",
-                     "secret_segment", "without_query"):
+                     "secret_segment", "without_query",
+                     "_token", "names_machine", "_Guard"):
             self.assertEqual(inspect.getsource(getattr(capture, name)), inspect.getsource(getattr(importers, name)),
                              name)
-        for name in ("_USERPASS", "_ASSIGNED", "_CAMEL", "_FOREIGN", "_PATH_END", "_TOKEN_SEGMENT"):
+        for name in ("_USERPASS", "_ASSIGNED", "_CAMEL", "_FOREIGN", "_PATH_END", "_RUN", "_AUTHORITY"):
             self.assertEqual(getattr(capture, name).pattern, getattr(importers, name).pattern, name)
         self.assertEqual(capture._WORDS, importers._WORDS)
 
 
-SLACK = "https://hooks.slack.com/services/T0000AAAA/B0000BBBB/" + "abcdefghijklmnop" + "QRSTUVWX"
+SLACK = "https://hooks.slack.com/services/T0000AAAA/B0000BBBB/" + "abCd1fGh2jKl3nOp" + "4qRs5tUv"
 TELEGRAM = "https://api.telegram.org/bot123456789:" + "AAH" + "q1-w2_e3r4t5y6u7i8o9p0a1s2d3f4g5h6" + "/sendMessage"
-TOKENS = ("abcdefghijklmnopQRSTUVWX", "AAHq1-w2_e3r4t5y6u7i8o9p0", "bot123456789:")
+TOKENS = ("abCd1fGh2jKl3nOp4qRs5tUv", "AAHq1-w2_e3r4t5y6u7i8o9p0", "bot123456789:")
 
 
 class TokenPathTest(Project):
@@ -2340,13 +2343,13 @@ class SweepTest(Project):
     def test_the_documents_hold_every_key_the_modules_read(self):
         named = self.names(CAPTURE_FULL) | self.names(HAR_FULL) | self.names(REA_FULL)
         # read from the engine's own study record, not from a foreign file
-        mine = {"skipped", "truncated", "stoppedBy", "own", "name", "id", "evidence", "secrets", "folder", "repeats", "escaped", "narrowed"}
+        mine = {"skipped", "truncated", "stoppedBy", "own", "name", "id", "evidence", "secrets", "folder", "repeats", "escaped", "narrowed", "literals_of"}
         # the modules' own tables: counts, state, folder names, limits
         mine |= {"urls", "java", "kotlin", "literals", "repeat", "shapes", "query", "packages", "resources", "key",
                  "textBytes", "captureBytes", "reaBundleBytes",
                  "sources", "count", "typed", "basis", "long", "encoded", "coverage", "secret", "navigate", "keys", "har",
                  "data", "names", "artifact", "links", "binary", "values", "other", "labels", "claim", "res", "main", "partial",
-                 "statuses", "src", "strings", "counts", "scheme", "bodies", "result", "host", "many", "digest", "unsound", "url"}
+                 "statuses", "src", "strings", "counts", "scheme", "bodies", "result", "host", "many", "digest", "unsound", "url", "endpoints"}
         self.assertEqual(keys_read() - named - mine, set())
 
     def run_lane(self, lane, doc, opts=None):
@@ -2398,7 +2401,8 @@ REGEX_CASES = {  # pattern -> (prefix, filler, terminator)
     importers._CAMEL.pattern: [("A", "A", "a"), ("a", "a", "!"), ("1", "1", "a")],
     importers._AUTHORITY.pattern: [("//", "a", "!"), ("a", "a.", "!"), ("a.", "a", "!"), ("//", "//", "!"),
                                    ("h.aa:", "1", "!"), (" ", "a.a ", "!")],
-    importers._TOKEN_SEGMENT.pattern: [("a", "a", "!"), ("a1", "1", ":"), ("a1:", "a", "!")],
+    importers._RUN.pattern: [("a", "a", "!")],
+    importers._ID.pattern: [("1", "1", "!"), ("a", "a", "!"), ("aaaaaaaa-", "a", "!")],
     importers._NAME.pattern: [("a", "a", "!")],
     importers._EMBEDDED.pattern: [("http://", "a", " "), ("h", "http:", "/"), ("h", "ttp", "!")],
     capture._PATHLIKE.pattern: [("/home", "/", "x")],
@@ -2624,6 +2628,56 @@ class SecondReviewTest(Project):
         self.assertEqual(list(got["flow.screen"]), ["Home"])
         self.assertEqual(got["flow.step"]["1 click"]["limitations"], [capture.NO_LABEL])
         self.assertNoFolderDecoded()
+
+
+LONG_ROUTES = ("getUserNotificationSettings", "deleteUserNotificationSettings", "notification-preferences",
+               "subscription-management", "password-reset-confirmation", "organization_memberships",
+               "createPaymentIntentForOrder", "account-recovery-questions", "updateShippingAddressBook",
+               "two_factor_authentication", "workspaceInvitationAcceptance", "exportTransactionHistory",
+               "resendEmailVerification")
+
+
+def random_tokens(length, count, alphabet):
+    """Made-up tokens, the same on every run."""
+    rng = random.Random(f"{length} {len(alphabet)}")
+    return ["".join(rng.choice(alphabet) for _ in range(length)) for _ in range(count)]
+
+
+class LongNameTest(Project):
+    """Endpoint names are kept; tokens are not."""
+
+    def test_long_route_names_are_kept(self):
+        literals = "".join('x("/api/%s");\n' % n for n in LONG_ROUTES)
+        _, records = self.tree("jadx", {"sources/a.java": literals})
+        got = by_kind(records)["mobile.endpoint"]
+        self.assertEqual(sorted(got), sorted("/api/" + n for n in LONG_ROUTES))
+        self.assertEqual({r["coverage"] for r in got.values()}, {"complete"})
+        _, records = self.rea([rec(1, ["https://h.test/v1/" + n for n in LONG_ROUTES[:4]])])
+        self.assertEqual(records[0]["data"]["result"], ["https://h.test/v1/" + n for n in LONG_ROUTES[:4]])
+
+    def test_random_tokens_are_found(self):
+        base62 = string.ascii_letters + string.digits
+        for alphabet in (base62, base62 + "-_"):
+            for length in (24, 32, 43, 68):
+                with self.subTest(length=length, alphabet=len(alphabet)):
+                    tokens = random_tokens(length, 2000, alphabet)
+                    self.assertGreaterEqual(sum(map(importers.secret_segment, tokens)), 1980)
+        for name in LONG_ROUTES + tuple("v2." + n + ".json" for n in LONG_ROUTES):
+            self.assertFalse(importers.secret_segment(name), name)
+
+    def test_two_literals_under_one_key_are_partial(self):
+        one, two = random_tokens(32, 2, string.ascii_letters + string.digits)
+        _, records = self.tree("jadx", {"sources/a.java": 'a("/api/o/%s"); b("/api/o/%s"); c("/api/u/7");\n' % (one, two),
+                                        "sources/b.java": 'c("/api/w/1"); d("/api/u/7/");\n',
+                                        "sources/c.java": 'e("/api/w/2");\n'})
+        got = [(r["key"], r["source"]["path"], r["coverage"], importers.SHARED in r["limitations"])
+               for r in records if r["kind"] == "mobile.endpoint"]
+        self.assertEqual(sorted(got), [("/api/o/{id}", "sources/a.java", "partial", True),
+                                       ("/api/u/{id}", "sources/a.java", "complete", False),
+                                       ("/api/u/{id}", "sources/b.java", "complete", False),
+                                       ("/api/w/{id}", "sources/b.java", "partial", True),
+                                       ("/api/w/{id}", "sources/c.java", "partial", True)])
+        self.assertEqual(found_in(self.stored()), [])
 
 
 if __name__ == "__main__":

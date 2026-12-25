@@ -127,9 +127,7 @@ _FOREIGN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z](?::[\\/]|%3[Aa](?:[\\/]|%2[Ff]|
                       r"|(?<![\w.])(?:/[A-Za-z]|/mnt/[a-z]|/cygdrive/[a-z]|/usr|/export)?/(?:home|Users|root|var|tmp"
                       r"|private|mnt|opt|srv|Volumes)/")
 _PATH_END = re.compile(r"[\"'`<>|\r\n]")
-# a path segment that is itself a token: 20 or more base64url characters, or <letters><digits>:<20 or more of them>
-_TOKEN_SEGMENT = re.compile(r"[A-Za-z0-9_-]{20,}|[A-Za-z]{1,40}[0-9]{1,40}:[A-Za-z0-9_-]{20,}")
-
+_RUN = re.compile(r"[A-Za-z0-9_-]+")  # where a token can stand in a path segment (abc.json, key:abc, abc=)
 
 class _Long(float):
     """A number too long to be held (a very long one is slow to convert on Python 3.10): a number all the same, with
@@ -183,9 +181,25 @@ def hide_paths(text):
         pos = stop
 
 
+def _token(run):
+    """A run of 20 or more base64url characters that does not read as words: it holds a digit or strongly mixed case,
+    and its pieces (at '-', '_', the humps of camel case and runs of digits) are under 3.5 characters on average. So
+    getUserNotificationSettings is a name and a random key is not."""
+    if len(run) < 20:
+        return False
+    letters, upper = sum(c.isalpha() for c in run), sum(c.isupper() for c in run)
+    mixed = letters and 4 * min(upper, letters - upper) >= letters
+    pieces = _CAMEL.findall(run)
+    return bool(mixed or any(c.isdigit() for c in run)) and 2 * sum(map(len, pieces)) < 7 * len(pieces)
+
+
 def secret_segment(segment):
-    """True for a path segment that is itself a token (a webhook or bot URL is a credential): {id} in a key."""
-    return _TOKEN_SEGMENT.fullmatch(segment) is not None
+    """True for a path segment that is or holds a token (a webhook or bot URL is a credential): {id} in a key. Two runs
+    of 16 or more side by side are read as one."""
+    if len(segment) < 20:
+        return False
+    runs = _RUN.findall(segment)
+    return any(map(_token, runs)) or any(len(a) >= 16 and len(b) >= 16 and _token(a + b) for a, b in zip(runs, runs[1:]))
 
 
 def without_query(rest):

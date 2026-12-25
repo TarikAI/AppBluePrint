@@ -35,6 +35,7 @@ APPENDED = "the code appends to this literal; the endpoint may be longer"
 NARROWED = "the filter also narrows the link by port, path suffix, pattern or mime type, which the key does not show"
 YML_PARTLY = "some values of apktool.yml were not read"
 STOPPED = "the reading stopped early; what was not yet read is missing from this study"
+SHARED = "several literals of the source share this key"
 REPLACED = "some values of the result were not stored: a credential, or text that is not a name, a number or a URL"
 
 REA_MAX = 16 * 1024 * 1024  # a larger bundle is not read: parsed, it takes many times its size in memory
@@ -63,6 +64,8 @@ _TOKEN = re.compile(r"//[^\n]*|/\*[^*]*(?:\*(?!/)[^*]*)*(?:\*/|\Z)|\"\"\"[^\"]*(
 _STRING = re.compile(r"\"[^\"\\\n]*(?:\\.[^\"\\\n]*)*\"?")  # the strings of smali, whose comments start '#'
 _ESCAPE = re.compile(r"\\(?:u+([0-9A-Fa-f]{4})|([0-7]{1,3})|(.))")
 _ESCAPED_AS = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", "s": " ", '"': '"', "'": "'", "\\": "\\", "/": "/"}
+# a segment that is an id whatever else it is: digits, a UUID, 16 or more hex characters (6.3)
+_ID = re.compile(r"[0-9]+|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{16,}")
 _ROUTE_START = re.compile(r"https?://|/api/|/v[0-9]/")  # as jsscan.endpoint_literals starts
 _APPEND = re.compile(r"\s{0,16}\+")
 _NAME = re.compile(r"[\w.$:<>-]{1,120}")  # a string of a rea result that is kept as it is
@@ -107,9 +110,7 @@ _FOREIGN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z](?::[\\/]|%3[Aa](?:[\\/]|%2[Ff]|
                       r"|(?<![\w.])(?:/[A-Za-z]|/mnt/[a-z]|/cygdrive/[a-z]|/usr|/export)?/(?:home|Users|root|var|tmp"
                       r"|private|mnt|opt|srv|Volumes)/")
 _PATH_END = re.compile(r"[\"'`<>|\r\n]")
-# a path segment that is itself a token: 20 or more base64url characters, or <letters><digits>:<20 or more of them>
-_TOKEN_SEGMENT = re.compile(r"[A-Za-z0-9_-]{20,}|[A-Za-z]{1,40}[0-9]{1,40}:[A-Za-z0-9_-]{20,}")
-
+_RUN = re.compile(r"[A-Za-z0-9_-]+")  # where a token can stand in a path segment (abc.json, key:abc, abc=)
 
 class _Long(float):
     """A number too long to be held (a very long one is slow to convert on Python 3.10): a number all the same, with
@@ -163,9 +164,25 @@ def hide_paths(text):
         pos = stop
 
 
+def _token(run):
+    """A run of 20 or more base64url characters that does not read as words: it holds a digit or strongly mixed case,
+    and its pieces (at '-', '_', the humps of camel case and runs of digits) are under 3.5 characters on average. So
+    getUserNotificationSettings is a name and a random key is not."""
+    if len(run) < 20:
+        return False
+    letters, upper = sum(c.isalpha() for c in run), sum(c.isupper() for c in run)
+    mixed = letters and 4 * min(upper, letters - upper) >= letters
+    pieces = _CAMEL.findall(run)
+    return bool(mixed or any(c.isdigit() for c in run)) and 2 * sum(map(len, pieces)) < 7 * len(pieces)
+
+
 def secret_segment(segment):
-    """True for a path segment that is itself a token (a webhook or bot URL is a credential): {id} in a key."""
-    return _TOKEN_SEGMENT.fullmatch(segment) is not None
+    """True for a path segment that is or holds a token (a webhook or bot URL is a credential): {id} in a key. Two runs
+    of 16 or more side by side are read as one."""
+    if len(segment) < 20:
+        return False
+    runs = _RUN.findall(segment)
+    return any(map(_token, runs)) or any(len(a) >= 16 and len(b) >= 16 and _token(a + b) for a, b in zip(runs, runs[1:]))
 
 
 def without_query(rest):
@@ -250,9 +267,11 @@ def _no_files(path):
 
 
 def _template(path):
-    """A URL path as keyed: the shared templating, and {id} for a segment that is itself a token."""
-    segments = ["{id}" if secret_segment(unquote(seg)) else seg for seg in path.split("/")]
-    return keys.path_template("/".join(segments), concrete=True)
+    """A URL path as keyed: the shared templating of an observed path (6.3), except that a long segment is {id} only
+    when it is a token: an endpoint written in code keeps its name."""
+    path = path.split("#", 1)[0].split("?", 1)[0]
+    return "/" + "/".join("{id}" if _ID.fullmatch(seg) or secret_segment(unquote(seg)) else seg
+                          for seg in path.split("/") if seg)
 
 
 def _literal(value):
@@ -836,7 +855,7 @@ class _Android(_Lane):
     def run(self, target, em, opts):
         em = _Guard(em)
         state = {"packages": {}, "binary": 0, "too-large": 0, "other": 0, "literals": 0, "escaped": 0, "folder": 0, "partial": False,
-                 "strings": None}
+                 "strings": None, "literals_of": {}, "endpoints": []}  # key -> up to two literals; (key, record id)
         finished = False
         try:
             self.scan(target, em, state)
@@ -858,7 +877,16 @@ class _Android(_Lane):
             if not finished:
                 em.note(STOPPED, force=True)
             self.sdks(em, state, finished)
+            self.shared(em, state)
             em.note_refused()
+
+    def shared(self, em, state):
+        """An endpoint under whose key two different literals of the source fall says so: the key shows neither."""
+        for key, made in state["endpoints"]:
+            record = em.records.get(made)
+            if record is not None and len(state["literals_of"][key]) > 1:
+                record["coverage"] = "partial"
+                record["limitations"].append(SHARED)
 
     def sdks(self, em, state, finished):
         partial = not finished or state["partial"] or bool(em.coverage["skipped"])  # anything not read
@@ -951,6 +979,9 @@ class _Android(_Lane):
                 appended = wanted is None and _APPEND.match(text, end) is not None
                 found[value] = (start, end, commented, appended, decoded)
             keyed[raw] = value
+            seen = state["literals_of"].setdefault(value, set())
+            if len(seen) < 2:
+                seen.add(raw.rstrip("/"))
         if not found:
             return
         hide = []
@@ -963,9 +994,11 @@ class _Android(_Lane):
         for value, (start, _, commented, appended, _) in found.items():
             em.budget.check_time()
             lims = base + ([COMMENTED] if commented else []) + ([APPENDED] if appended else [])
-            em.emit("mobile.endpoint", value, f"The code holds the endpoint {value}.", path=rel, digest=digest,
+            made = em.emit("mobile.endpoint", value, f"The code holds the endpoint {value}.", path=rel, digest=digest,
                     line=_line_of(lines, start), col=start, data={"from": "source"}, limitations=lims,
                     coverage="partial" if replaced or commented or appended else "complete")
+            if made is not None:
+                state["endpoints"].append((value, made))
 
     def manifest(self, target, em, rel, state, fill=None, partly=False):
         found = self.read(target, em, rel, state)
