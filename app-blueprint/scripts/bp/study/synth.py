@@ -784,7 +784,8 @@ def _damage(root, holder, store, counts):
         return f"{name} is missing", 0
     records, bad = counts[holder]
     odd = bad + sum(1 for h, r in store.values() if h == holder
-                    and not isinstance(r["source"].get("excerpt"), (str, type(None))))
+                    and (not isinstance(r["source"].get("excerpt"), (str, type(None)))
+                         or not isinstance(r.get("by"), str)))  # who wrote it decides what its key is
     if odd:
         return f"{odd} line(s) of {name} cannot be read as evidence", 0
     try:

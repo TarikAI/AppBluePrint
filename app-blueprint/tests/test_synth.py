@@ -864,9 +864,15 @@ class CopiedTextTest(Base):
                 r["source"]["excerpt"] = [COPY]
         listed = "".join(json.dumps(r) + "\n" for r in lines).encode("utf-8")
         both = listed + b"{\n"
+        for r in (nameless := [json.loads(x) for x in whole.splitlines()]):
+            if r["key"] == "GET /y":
+                r["by"] = None
+            if r["key"] == "GET /x":
+                r.pop("by")
+        nameless = "".join(json.dumps(r) + "\n" for r in nameless).encode("utf-8")
         for data, want in ((whole.replace(COPY + '"', COPY).encode("utf-8"), "1 line(s) of " + name),
                            (whole.encode("utf-16"), "line(s) of " + name), (listed, "1 line(s) of " + name),
-                           (both, "2 line(s) of " + name),
+                           (both, "2 line(s) of " + name), (nameless, "2 line(s) of " + name),
                            (good.replace(b"shutter", b"shutt\xffr"), name + " is not UTF-8 text"),
                            (None, name + " is missing"), ("folder", name + " is a folder")):
             with self.subTest(want):
