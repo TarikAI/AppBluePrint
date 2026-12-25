@@ -612,7 +612,7 @@ class StoreTests(LearnTestCase):
         self.assertIn("switch main", err)
         code, out, _ = self.run_learn("store", "status")
         self.assertEqual(code, 0)
-        self.assertIn("git: no branch (detached HEAD)", out)
+        self.assertIn("git: no branch (", out)
         self.git("switch", "-q", "main", cwd=self.home)
         code, out, err = self.run_learn("store", "sync")
         self.assertEqual(code, 0, err)
@@ -624,6 +624,44 @@ class StoreTests(LearnTestCase):
         with mock.patch.object(learn, "_git", lambda args, cwd: real(args, cwd) if args[0] != "symbolic-ref" else
                                subprocess.CompletedProcess(args, 128, "", "fatal: the disk is on fire")):
             self.assertIn("the disk is on fire", self.refused(remote, "store-no-branch"))
+
+    def test_sync_does_not_start_while_a_merge_is_open(self):
+        """Review of PR 36, S3: it committed the conflict markers and pushed them as private terms."""
+        remote = self.store_with_remote()
+        self.git("switch", "-q", "-c", "side", cwd=self.home)
+        (self.home / "private-terms.txt").write_text("Quuxcorp\n", encoding="utf-8")
+        self.git("commit", "-qam", "side", cwd=self.home)
+        side = self.git("rev-parse", "HEAD", cwd=self.home).strip()
+        self.git("switch", "-q", "main", cwd=self.home)
+        (self.home / "private-terms.txt").write_text("Blivet\n", encoding="utf-8")
+        self.git("commit", "-qam", "mine", cwd=self.home)
+
+        def start(*args):
+            subprocess.run([GIT, *args, side], cwd=self.home, capture_output=True)
+            self.assertIn("<<<<<<<", (self.home / "private-terms.txt").read_text(encoding="utf-8"))
+
+        for name, args in (("merge", ["merge"]), ("cherry-pick", ["cherry-pick"]), ("revert", ["revert", "--no-edit"])):
+            with self.subTest(open=name):
+                start(*args)
+                err = self.refused(remote, "store-merge-open")
+                self.assertIn("private-terms.txt", err)
+                self.assertIn(f"git {name} --abort", err)
+                self.assertIn("git add", err)
+                (self.home / "private-terms.txt").write_text("Blivet\nQuuxcorp\n", encoding="utf-8")
+                self.git("add", "private-terms.txt", cwd=self.home)  # settled, but not committed
+                self.assertIn(f"git {name} --abort", self.refused(remote, "store-merge-open"))
+                self.git(name, "--abort", cwd=self.home)
+        with self.subTest(open="only the index"):  # as after git stash pop
+            start("merge")
+            (self.home / ".git" / "MERGE_HEAD").unlink()
+            err = self.refused(remote, "store-merge-open")
+            self.assertNotIn("--abort", err)
+        (self.home / "private-terms.txt").write_text("Blivet\nQuuxcorp\n", encoding="utf-8")
+        self.git("add", "-A", cwd=self.home)
+        self.git("commit", "-qm", "settled", cwd=self.home)
+        code, _, err = self.run_learn("store", "sync")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.git("show", "main:private-terms.txt", cwd=remote), "Blivet\nQuuxcorp\n")
 
     def test_status_without_store(self):
         code, out, _ = self.run_learn("store", "status")
@@ -1549,11 +1587,14 @@ class TrustedProgramsTest(LearnTestCase):
         def failing(*wanted):
             def git(args, cwd):
                 bad = [a for a in args if a != "-c"][:len(wanted)] == list(wanted)
-                out = "100644 1 2\tprivate-terms.txt\n100644 1 3\tprivate-terms.txt\n" if args[0] == "ls-files" else ""
+                out = {"ls-files": "100644 1 2\tprivate-terms.txt\n100644 1 3\tprivate-terms.txt\n" if "--" in args else "",
+                       "symbolic-ref": "main\n"}.get(args[0], "")
                 return subprocess.CompletedProcess(args, 128 if bad else 0, out, "fatal: the disk is on fire" if bad else "")
             return mock.patch.object(learn, "_git", git)
 
         for wanted, call in ((("status", "--porcelain"), lambda: learn.cmd_store_sync(None)),
+                             (("ls-files", "-u"), lambda: learn.cmd_store_sync(None)),
+                             (("rev-parse",), lambda: learn.cmd_store_sync(None)),
                              (("remote",), lambda: learn.cmd_store_sync(None)),
                              (("status", "--porcelain"), lambda: learn.cmd_store_status(None)),
                              (("remote",), lambda: learn.cmd_store_status(None)),

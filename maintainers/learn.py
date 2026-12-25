@@ -1277,6 +1277,26 @@ def _resolve_pull_conflicts(store, conflicted):
     return True
 
 
+def _refuse_open_merge(store):
+    """Stop before anything is written while a merge, cherry-pick or revert is open in the store: `git add -A` would take
+    the conflict markers for content, private terms among it."""
+    files = sorted({line.partition("\t")[2] for line in _git_ok(["ls-files", "-u"], store).stdout.splitlines()})
+    state = None
+    for name in ("merge", "cherry-pick", "revert"):
+        ref = name.upper().replace("-", "_") + "_HEAD"
+        p = _git(["rev-parse", "--quiet", "--verify", ref], store)
+        if p.returncode not in (0, 1):  # 1: there is none
+            raise LearnError(f"git rev-parse {ref} failed in {store}:\n{(p.stderr or p.stdout or '').strip()}")
+        if p.returncode == 0 and p.stdout.strip():
+            state = state or name
+    if files or state:
+        raise LearnError(f"[store-merge-open] a {state or 'merge'} is not finished in the store {store}"
+                         + (f" (in conflict: {', '.join(files)})" if files else "") + ". Nothing was committed or pushed.\n"
+                         "To finish it, there: correct the files, then git add them and git commit."
+                         + (f"\nTo give it up, there: git {state} --abort" if state else "")
+                         + "\nThen run store sync again.")
+
+
 def _changes(store):
     return [line for line in _git_ok(["status", "--porcelain"], store).stdout.splitlines() if line.strip()]
 
@@ -1347,6 +1367,7 @@ def cmd_store_sync(args):
         raise LearnError(f"[store-no-branch] the store {store} is on no branch, so a new commit would stay there and not be "
                          f"pushed ({why}). Nothing was committed. Go back to the store's branch there "
                          "(git switch main), then run store sync again.")
+    _refuse_open_merge(store)
     ident = _git_identity(store)
     stamp = now_iso()
     report = []
@@ -1406,8 +1427,8 @@ def cmd_store_status(args):
         print("  git: not a repository (learn.py store init [--remote URL] to sync it between machines)")
         return EXIT_OK
     remote = _origin(store)
-    branch, _why = _git_branch(store)
-    print(f"  git: {'branch ' + branch if branch else 'no branch (detached HEAD)'}, remote "
+    branch, why = _git_branch(store)
+    print(f"  git: {'branch ' + branch if branch else f'no branch ({why})'}, remote "
           + ("none" if remote is None else f"origin {_mask_url(remote)}"))
     last = _git(["log", "-1", "--format=%h %cI %s"], store)
     print(f"  last commit: {last.stdout.strip() if last.returncode == 0 and last.stdout.strip() else 'none'}")
