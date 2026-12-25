@@ -1478,6 +1478,21 @@ class TrustedProgramsTest(LearnTestCase):
                     self.assertEqual(seen, [])
                     self.assertEqual(error, None if name == "fetch_issues" else learn.NO_GIT)
 
+    def test_a_git_of_the_scanned_folder_is_not_started_from_elsewhere(self):
+        for name in ("_git", "_git_paths"):
+            with self.subTest(call=name), mock.patch.dict(os.environ, PATH=str(self.here)):
+                self.assertEqual(self.started(self.calls(self.here)[name]), ([], learn.NO_GIT))
+
+    def test_gh_is_started_by_its_full_path(self):
+        os.chdir(self.here)
+        good = self.tmp / "tools" / ("gh.exe" if os.name == "nt" else "gh")
+        good.parent.mkdir()
+        good.write_text("not a program", encoding="utf-8")
+        good.chmod(0o755)
+        with mock.patch.dict(os.environ, PATH=os.pathsep.join([str(self.here), str(good.parent)])):
+            seen, _error = self.started(self.calls(self.here)["fetch_issues"])
+        self.assertEqual([cmd[0] for cmd, _env in seen], [str(good)])
+
     @unittest.skipUnless(GIT, "git is not installed")
     def test_the_real_git_is_started_and_reads_only(self):
         os.chdir(self.here)
