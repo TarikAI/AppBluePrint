@@ -428,6 +428,12 @@ class FixtureTest(Project):
         self.assertEqual(records, [])
         self.assertEqual(study["coverage"]["skipped"], {"error": 1, "symlink": 1})
 
+    def test_a_page_in_the_archive_and_beside_it(self):
+        self.put("pg/resources/app.asar", raw_asar({"files": {"p.html": entry()}}))
+        self.put("pg/resources/app.asar.unpacked/p.html", "")
+        self.assertEqual(keys(run_lane(self.tmp / "in/pg")[1], "desktop.process"),
+                         ["renderer:resources/app.asar!/p.html", "renderer:resources/app.asar.unpacked/p.html"])
+
     def test_the_archive_and_the_folder_beside_it_both_hold_a_file(self):
         self.put("two/resources/app.asar", raw_asar(
             {"files": {"x.js": entry(18), "d": {"files": {"z.js": entry(1, "17")}}}}, b'ipcMain.on("in");  '))
@@ -449,7 +455,7 @@ class FixtureTest(Project):
         self.assertEqual((study["coverage"]["skipped"], study["coverage"]["missing"]), ({"malformed": 1}, []))
         self.put("alone/resources/app.asar.unpacked/x.js", 'ipcMain.on("beside")')
         study, records = self.study(self.put("alone/resources/app/package.json", package()).parents[2])
-        self.assertEqual(keys(records, "desktop.ipc"), ["beside"])
+        self.assertEqual((keys(records, "desktop.ipc"), study["coverage"]["missing"]), (["beside"], []))
 
     def test_every_hostile_archive(self):
         want = {"traversal": "unsafe-path", "separator": "unsafe-path", "slash": "unsafe-path", "nul-name": "unsafe-path",
@@ -487,9 +493,17 @@ class FixtureTest(Project):
         self.assertEqual(records, [])
         self.assertTrue(cov["skipped"] == {"too-large": 1} or cov["stoppedBy"] == "byte-limit")
 
+    def test_an_archive_past_a_limit_is_not_said_to_lack_anything(self):
+        path = FA.make_asar(self.tmp / "in/app.asar", {"m.js": ""})
+        self.assertEqual(run_lane(path)[0]["missing"], ["package.json"])
+        with mock.patch.object(asar, "JSON_VALUES", 1):
+            cov, _, _ = run_lane(path)
+        self.assertEqual((cov["skipped"], cov["missing"]), ({"limit": 1}, []))
+
     def test_the_folders_that_are_no_app(self):
         self.put("deep/a/b/c/resources/app.asar", b"")
         self.put("deep/readme.txt", b"")
+        self.put("deep/more.txt", b"")
         self.assertFalse(desktop.detect(self.tmp / "in/deep"))
         cov, records, _ = run_lane(self.tmp / "in/deep")
         self.assertEqual((records, cov["missing"]), ([], ["resources/app.asar or resources/app/"]))
@@ -497,9 +511,12 @@ class FixtureTest(Project):
         self.put("own/resources/app.asar.unpacked/x.js", b"")
         self.put("own/resources/other/app/x.js", b"")
         self.assertFalse(desktop.detect(self.tmp / "in/own"))
+        self.assertEqual(len(run_lane(self.tmp / "in/own")[0]["missing"]), 1)
         self.put("file/resources/app", b"")  # a file named app, a folder named app.asar
         self.put("file/resources/app.asar/x", b"")
         self.assertFalse(desktop.detect(self.tmp / "in/file"))
+        cov, records, _ = run_lane(self.tmp / "in/file")
+        self.assertEqual((records, cov["skipped"], len(cov["missing"])), ([], {}, 1))
         self.assertTrue(desktop.detect(self.put("X.ASAR", b"")))
         self.assertFalse(desktop.detect(self.put("x.asar.txt", b"")))
         self.put("inner/a/Contents/resources/app/x", b"")
@@ -594,12 +611,26 @@ class PackageTest(Project):
             self.assertTrue(any("no usable name" in n for n in cov["notes"]))
         self.assertEqual(keys(self.pack({"name": "x" * 200})[1], "desktop.package"), ["x" * 200])
 
+    def test_empty_fields_are_not_counted(self):
+        cov, records = self.pack({"name": "a", "version": "", "main": ""})
+        self.assertEqual((cov["notes"], one(records, "desktop.package")["data"]["main"]), ([], None))
+
+    def test_an_app_below_a_folder_named_like_a_secret(self):
+        k = FT.SECRETS["aws-key"]
+        self.put(f"sec/{k}/resources/app/package.json", package(main="main.js"))
+        self.put(f"sec/{k}/resources/app/main.js", window("preload: 'main.js'"))
+        self.put(f"sec/{k}/resources/app/p.html", "")
+        study, records = self.study(self.tmp / "in/sec")
+        self.assertEqual((keys(records, "desktop.process"), keys(records, "desktop.package")), ([], ["demo@1.0.0"]))
+        self.assertIn(desktop.LEFT["secret"].format(3), study["coverage"]["notes"])
+        self.assertNotIn(k, self.stored())
+
     def test_documents_that_are_none(self):
         for text, reason in (("", "malformed"), ("[]", "malformed"), ("{", "malformed"), (b"\x00\x01", "binary"),
                              ("[" * 100000, "depth"), ("9" * 5000, "malformed"), (b"\xff" * 9, "malformed")):
             cov, records = self.pack(text, **{"m.js": 'ipcMain.on("x")'})
             self.assertEqual((cov["skipped"], keys(records, "desktop.ipc")), ({reason: 1}, ["x"]))
-            self.assertIn(desktop.WHY[reason], cov["notes"])
+            self.assertEqual(cov["notes"], [desktop.WHY[reason]])
         cov, records = self.app({"m.js": 'ipcMain.on("x")', "sub/package.json": package()})
         self.assertEqual((cov["missing"], [r["kind"] for r in records]), (["package.json"], ["desktop.ipc"]))
         self.put("p/resources/app/m.js", "")
@@ -676,6 +707,7 @@ class ScriptTest(Project):
         self.assertEqual(keys(records, "desktop.ipc"), ["job:{id}", "n" * 200, "x:{param}", "y:{a}:{b}"])
         self.assertIn(desktop.LEFT["built"].format(5), cov["notes"])
         self.assertNotIn("f(1)", self.stored())
+        self.assertEqual(one(records, "desktop.ipc", "x:{param}")["source"]["excerpt"][:22], "ipcMain.on(`x:${****}`")
         self.assertIn("job:${a.id}", one(records, "desktop.ipc", "job:{id}")["source"]["excerpt"])
 
     def test_exposed_api(self):
@@ -691,6 +723,10 @@ class ScriptTest(Project):
             "{ ...rest, [name]: 1, a: 1, 'x\\y': 2, '': 3 }": (["a"], [desktop.LEFT["built"].format(4)]),
             "{ get [x]() {}, a: 1 }": (["a"], [desktop.LEFT["built"].format(1)]),
             "{ r: () => { return /},/ }, a: 1 }": (["r", "a"], []),
+            "{ a: `\\`},c: 1`, b: 1 /* , x: 2 */, d: 1 // , y: 1\n , e: 1 }": (["a", "b", "d", "e"], []),
+            "{ a: [1,/]/ ], b: /[/},]/, c\u00a0: 1 }": (["a", "b", "c"], []),
+            "{ a: x / 2, b: '/', c: 1 }": (["a", "b", "c"], []),
+            "{ a: x ? /\n 2 : 1, b: 1 }": (["a", "b"], []),
             "{ }": ([], []),
         }
         for text, (names, notes) in cases.items():
@@ -705,7 +741,8 @@ class ScriptTest(Project):
             cov, records = self.js(f"contextBridge.exposeInMainWorld('w', {text});")
             self.assertEqual((keys(records, "desktop.exposed-api"), cov["notes"]),
                              ([], [desktop.LEFT["object"].format(1)]))
-        for text in ("{ a: 1, b: 2", "{ a: 1, b: (2 }, c: 3 }", "{ a: 1, b: `", "{ a: 1, b: 2 ]"):
+        self.assertEqual(keys(self.js("contextBridge.exposeInMainWorld('w', { a: 1,")[1], "desktop.exposed-api"), ["w.a"])
+        for text in ("{ a: 1, b: 2", "{ a: 1, b: `x", "{ a: 1, b: (2 }, c: 3 }", "{ a: 1, b: `", "{ a: 1, b: 2 ]"):
             cov, records = self.js(f"contextBridge.exposeInMainWorld('w', {text}")
             self.assertEqual(keys(records, "desktop.exposed-api"), ["w.a", "w.b"])
             for r in records:
@@ -740,6 +777,8 @@ class ScriptTest(Project):
         self.assertEqual(keys(self.js("sandbox: false // why\n}")[1], "desktop.setting"), ["sandbox"])
 
     def test_two_values_on_one_line_are_two_records(self):
+        _, records = self.js("sandbox: false, b, sandbox: !1")
+        self.assertEqual(sorted(r["source"]["offset"] or 0 for r in records if r["kind"] == "desktop.setting"), [0, 19])
         text = "\ufeffé; a({nodeIntegration: true}); b({nodeIntegration: !0})\nc({nodeIntegration: true})"
         _, records = self.js(text)
         got = sorted((r["data"]["value"], r["source"]["line"], r["source"]["offset"]) for r in records
@@ -761,11 +800,20 @@ class ScriptTest(Project):
         self.assertEqual(keys(records, "desktop.protocol"), ["one", "s" * 64, "th+3", "two"])
         self.assertEqual(cov["notes"], [desktop.LEFT["built"].format(3)])
         self.assertEqual(one(records, "desktop.protocol", "th+3")["source"]["line"], 2)
+        _, records = self.js("registerSchemesAsPrivileged([{ x: 'canary', scheme: 'two' }])")
+        self.assertEqual(one(records, "desktop.protocol")["source"]["excerpt"], "scheme: 'two'")
         _, records = self.js("registerSchemesAsPrivileged([{ scheme: 'a' }, { scheme: 'b' }]);"
                              "registerSchemesAsPrivileged([{ scheme: 'c' }]); contextBridge.exposeInMainWorld('w', { x: 1 })")
         self.assertEqual(keys(records, "desktop.protocol"), ["a", "b", "c"])
         cov, records = self.js("protocol.registerSchemesAsPrivileged([{ scheme: 'two' }")
         self.assertEqual((keys(records, "desktop.protocol"), cov["notes"]), (["two"], [desktop.LEFT["cut"].format(1)]))
+
+    def test_a_fact_at_the_first_character(self):
+        for text, kind in (("autoUpdater.setFeedURL(x", "updater"), ("from 'electron-updater';x", "updater"),
+                           ("sandbox: false,x", "setting"), ("ipcMain.on('x')x", "ipc"),
+                           ("registerSchemesAsPrivileged([{ scheme: 'a' }])x", "protocol"),
+                           ("webPreferences: { preload: 'p.js' }x", "process")):
+            self.assertEqual(len(keys(self.js(text, **{"p.js": ""})[1], "desktop." + kind)), 1, text)
 
     def test_updaters(self):
         for text in ("import { autoUpdater } from 'electron-updater'", "require(\"electron-updater\")",
@@ -788,7 +836,9 @@ class ScriptTest(Project):
                  ("path.join(__dirname, '../a')", ["a/index.js"]),
                  ("PRELOAD_ENTRY", []), ("path.join(x, `${y}.js`)", None), ("'../../x.js'", None),
                  ("'/opt/x/pre.js'", None), ("'C:/x/pre.js'", None), ("dev ? 'q.js' : 'r.js'", None), ("'..'", None),
-                 ("dev || 'pre.js'", ["src/pre.js"]), (f"'{EMAIL}/p.js'", None), ("'a\tb.js'", None)]
+                 ("dev || 'pre.js'", ["src/pre.js"]), ("'./'", None), ("x ? '../../q.js' : 'dist/pre.js'", ["dist/pre.js"]),
+                 ("x || 'dist/pre.js' || 'pre.js'", ["dist/pre.js", "src/pre.js"]),
+                 (f"'{EMAIL}/p.js'", None), ("'a\tb.js'", None)]
         for value, want in cases:
             with self.subTest(value=value):
                 cov, records = self.app(dict(files, **{"package.json": package(),
@@ -804,6 +854,10 @@ class ScriptTest(Project):
         cov, records = self.js("webPreferences: { preload: 'pre.js', y: (", **files)
         self.assertEqual((keys(records, "desktop.process"), cov["notes"]),
                          (["preload:pre.js"], [desktop.LEFT["cut"].format(1)]))
+
+    def test_a_file_of_the_app_may_have_any_name(self):
+        _, records = self.js(window(f"preload: '{EMAIL}.js'"), **{f"{EMAIL}.js": ""})
+        self.assertEqual(keys(records, "desktop.process"), [f"preload:{EMAIL}.js"])
 
     def test_a_choice_shows_the_literal_that_was_used(self):
         _, records = self.js(window("preload: dev ? 'other-canary' : 'p.js'"), **{"p.js": ""})
@@ -864,6 +918,12 @@ class ScriptTest(Project):
         cov, records, _ = run_lane(self.tmp / "in/w")
         self.assertEqual((one(records, "desktop.ipc")["data"]["side"], cov["filesScanned"]), ("preload", 2))
 
+    def test_a_stop_while_a_file_waits_is_noted(self):
+        path = FA.make_asar(self.tmp / "in/a.asar", {"a.js": "ipcRenderer.send('x')", "b.js": "", "c.js": ""})
+        cov, records, _ = run_lane(path, {"files": 3})
+        self.assertEqual((records, cov["stoppedBy"]), ([], "file-limit"))
+        self.assertIn(desktop.STOPPED, cov["notes"])
+
     def test_members_that_share_bytes(self):
         body = b'ipcMain.on("x");' + b" " * 100000
         tree = {"files": {f"f{i}.js": entry(len(body)) for i in range(50)}}
@@ -886,7 +946,7 @@ class PageTest(Project):
                  ('src="../root.js"', "root.js", True), ('src="/root.js"', "root.js", True), ('defer src="g.js"', "ui/g.js",
                                                                                               False),
                  ('src="https://cdn.example.test/x.js"', None, None), ('src="//cdn.example.test/x.js"', None, None),
-                 ('src=""', None, None), ('src="app://x/y.js"', None, None), ('data-src="a.js"', None, None),
+                 ('src=""', None, None), ('a="b"src="a.js"', "ui/a.js", True), ('src="app://x/y.js"', None, None), ('data-src="a.js"', None, None),
                  ('src="../../x.js"', None, "note"), (f'src="{EMAIL}/x.js"', None, "note"),
                   ('src="file:///x/a.js"', None, "note"), ('src="C:/x/a.js"', None, "note")]
         for tag, path, there in cases:
@@ -901,6 +961,8 @@ class PageTest(Project):
                                      ("ui/p.html", 1, [] if there else [desktop.NOT_IN_APP]))
             self.assertNotIn("v=1", self.stored())
             self.assertNotIn("#x", self.stored())
+        _, records = self.page('<script data-k="canary" src="a.js" id="canary">', **files)
+        self.assertEqual(one(records, "desktop.process", "renderer:ui/a.js")["source"]["excerpt"], '<script src="a.js')
         _, records = self.page("<p>")
         r = one(records, "desktop.process")
         self.assertEqual((r["claim"], r["source"]["line"], r["source"]["excerpt"]),
@@ -918,8 +980,9 @@ class PageTest(Project):
                                 if r["kind"] == "desktop.ipc"),
                          [("open", 8, "renderer"), ("x", 4, "renderer"), ("y", 7, "renderer")])
         self.assertEqual(keys(records, "web.api-call"), ["ANY /api/a"])
-        _, records = self.page('<script>var a = "<script>"; ipcMain.on("x")</script><script')
+        _, records = self.page('<script>var a = `<script src="n.js">`; ipcMain.on("x")</script><script')
         self.assertEqual(keys(records, "desktop.ipc"), ["x"])
+        self.assertEqual(keys(records, "desktop.process"), ["renderer:ui/p.html"])
 
     def test_places_in_a_page_of_several_scripts(self):
         _, records = self.page('<html>\n<script>\nipcRenderer.send("x")\n</script>\n\n\n<script type="module">\n'
@@ -1016,10 +1079,11 @@ class PrivacyTest(Project):
 
     def test_a_secret_split_between_two_names(self):
         head, body, tail = FT.SECRETS["jwt"].split(".")
-        _, records = self.js(f"contextBridge.exposeInMainWorld('{head}.{body}', {{ '{tail}': 1, ok: 2 }});\n"
+        cov, records = self.js(f"contextBridge.exposeInMainWorld('{head}.{body}', {{ '{tail}': 1, ok: 2 }});\n"
                              f"contextBridge.exposeInMainWorld('{head}', {{ '{body}.{tail}': 1 }});")
         self.assertNotIn(tail, self.stored())
         self.assertEqual(keys(records, "desktop.exposed-api"), [f"{head}.{body}.ok"])  # a payload is no credential
+        self.assertIn(desktop.LEFT["secret"].format(2), cov["notes"])
 
     def test_a_secret_an_escape_hides_is_counted_and_left_out(self):
         secret = FT.SECRETS["aws-key"]
@@ -1029,6 +1093,10 @@ class PrivacyTest(Project):
         self.assertEqual(one(records, "secret.embedded")["data"], {"count": 3})
         self.assertEqual(one(records, "desktop.package")["data"], {"main": None, "dependencies": ["b"]})
         self.assertNotIn(secret[1:], self.stored())
+
+    def test_a_name_beside_a_secret_stays(self):
+        _, records = self.js("ipcMain.on('ok'" + FT.SECRETS["aws-key"] + ")")
+        self.assertEqual((keys(records, "desktop.ipc"), len(keys(records, "secret.embedded"))), (["ok"], 1))
 
     def test_a_name_inside_a_longer_secret(self):
         body = SECRETS["private-key"].split("\n")
@@ -1056,6 +1124,9 @@ class PrivacyTest(Project):
             cov, records, _ = run_lane(path)
         self.assertEqual((keys(records, "secret.embedded"), cov["stoppedBy"]), (["aws-key@a.js"], "time-limit"))
         self.assertIn(desktop.STOPPED, cov["notes"])
+        with mock.patch.object(jsscan, "analyze", side_effect=stop):
+            cov, _, _ = run_lane(FA.make_asar(self.tmp / "in/m.asar", {"m.js": ""}))
+        self.assertIn(desktop.STOPPED, cov["notes"])
         self.assertIs(real, jsscan.analyze)
 
     def test_excerpts_hold_the_match_only(self):
@@ -1072,8 +1143,8 @@ class PrivacyTest(Project):
 
     def test_addresses_and_paths_are_not_names(self):
         cov, records = self.js(f"ipcMain.on('{EMAIL}'); ipcMain.on('C:/Work/x'); ipcMain.on('file:///x');"
-                               "ipcMain.on('D|/x'); ipcMain.on('a\\\\b'); ipcMain.on('a/b'); ipcMain.on('c:d')")
-        self.assertEqual(keys(records, "desktop.ipc"), ["a/b", "c:d"])
+                               "ipcMain.on('D|/x'); ipcMain.on('a\\\\b'); ipcMain.on('ab/c'); ipcMain.on('c:d'); ipcMain.on('1:/d')")
+        self.assertEqual(keys(records, "desktop.ipc"), ["1:/d", "ab/c", "c:d"])
         self.assertEqual(sorted(cov["notes"]), sorted([desktop.LEFT["built"].format(1), desktop.LEFT["local"].format(3)]))
         self.assertNotIn(EMAIL, self.stored())
 
@@ -1212,10 +1283,12 @@ class LinearTest(Project):
                 run_lane(FA.make_asar(self.tmp / "in/c.asar", files), **kw)
             return len(count)
         base = calls({"m.js": ""})
-        self.assertGreater(calls({"m.js": "ipcMain.on('x' + 1);" * 5120}), base + 9)
-        self.assertGreater(calls({"m.js": "contextBridge.exposeInMainWorld('w',{" + "a:1," * 500 + "})"}), base + 499)
-        self.assertGreater(calls({"m.js": "webPreferences:{a:[" + "[]," * 5120 + "]}"}), base + 9)
-        self.assertGreater(calls({"m.js": "webPreferences:{a:/" + "[]" * 5120 + "/}"}), base + 9)
+        for text, name, more in (("ipcMain.on('x' + 1);" * 5120, "ipcMain", 9),
+                                 ("contextBridge.exposeInMainWorld('w',{" + "a:1," * 500 + "})", "contextBridge", 499),
+                                 ("webPreferences:{a:[" + "[]," * 5120 + "]}", "webPreferences", 9),
+                                 ("webPreferences:{a:/" + "[]" * 5120 + "/}", "webPreferences", 4)):
+            plain = calls({"m.js": text.replace(name, "x" * len(name))})  # the same text without the fact
+            self.assertGreater(calls({"m.js": text}), plain + more, name)
         self.assertGreater(calls({"m.js": "".join(f"ipcMain.on('{i}');" for i in range(300))}), base + 599)
         self.assertGreater(calls({"p.html": "<script>1</script>" * 300}), base + 299)
         self.assertGreater(calls({"package.json": package(dependencies={str(i): 1 for i in range(2560)})}),
