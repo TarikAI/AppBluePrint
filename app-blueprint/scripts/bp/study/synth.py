@@ -82,7 +82,9 @@ LIMITS_OF_CHECK = (
     "text of another study that the behaviour does not cite",
     "a copy split over behaviours that do not stand next to each other in behaviours.json",
     "a copy spread one word at a time over the names of areas",
-    "letters from rare look-alike alphabets, and escapes other than \\u, \\x, HTML entities and %XX",
+    "letters from rare look-alike alphabets, and escapes other than \\u, \\x, HTML entities and %XX, or more than "
+    "five deep",
+    "text that the source writes as escapes: the store keeps 160 characters of a line, about 26 letters as \\uXXXX",
     "names of routes, classes, tables and channels that a tool wrote")
 UNFINISHED = "the copied-text check did not finish in its time limit"
 
@@ -376,7 +378,8 @@ _LOOKALIKES = dict(zip("аеорсухіјѕһԁԛԝвнкмтгпӏ" "αορν�
                        "aeopcyxijshdqwbhkmtrnl" "aopvuikthexbywzm" "ouhngq" "iagiynrhsabcdegijklmoptuvwzdolhtf"))
 _INVISIBLE = "\u115f\u1160\u3164\uffa0"  # fillers that are letters to Unicode and show nothing
 # what shows nothing and is not of class Cf: the other default-ignorable characters of Unicode (the grapheme joiner,
-# Hangul fillers, Khmer inherent vowels, variation selectors, places kept for more of them) and the blank Braille pattern
+# Hangul fillers, Khmer inherent vowels, variation selectors, places kept for more of them) and the blank Braille
+# pattern
 UNSEEN = ((0x34F, 0x34F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2065, 0x2065), (0x2800, 0x2800),
           (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0xE0000, 0xE0FFF))
 
@@ -476,7 +479,7 @@ def decode(text, clock=lambda: None, tags=False):
 
 
 def forms(text, clock=lambda: None):
-    """The different ones of the three forms of a text: as written, decoded with tags kept, decoded with tags dropped."""
+    """The different ones of the three forms of a text: as written, decoded with tags kept, and with tags dropped."""
     kept = decode(text, clock, tags=True)
     return list(dict.fromkeys((text, kept, decode(text, clock) if "<" in kept else kept)))
 

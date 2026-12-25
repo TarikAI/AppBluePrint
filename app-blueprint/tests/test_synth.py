@@ -1065,8 +1065,18 @@ class CopiedTextTest(Base):
             self.assertEqual(self.copied(self.beh(then=text)), [])
         limits = "\n".join(synth.LIMITS_OF_CHECK)
         for word in ("paraphrase", "translation", "another order", "shorter than 40", "no excerpt", "claim",
-                     "another evidence key", "does not cite", "next to each other", "look-alike", "escapes"):
+                     "another evidence key", "does not cite", "next to each other", "look-alike", "escapes",
+                     "about 26 letters", "five deep"):
             self.assertIn(word, limits)
+        arabic = "\u0627\u0644\u062a\u0642\u0631\u064a\u0631 " * 7  # the store keeps 160 characters of the line of source
+        self.ev = self.make([fact("source.route", "GET /a", excerpt=json.dumps(arabic))], sid="S-esc")["source.route", "GET /a"]
+        self.assertLess(len(synth.decode(evidence.load(self.root, "S-esc")[0]["source"]["excerpt"])), 40)
+        self.write(self.beh(then=arabic), sid="S-esc")
+        self.assertEqual(self.check(sid="S-esc")["errors"], [])
+        deep = COPY.replace(" ", "&amp;amp;amp;amp;amp;amp;nbsp;")
+        self.ev = self.make([fact("source.route", "GET /a", excerpt=COPY)], sid="S-deep")["source.route", "GET /a"]
+        self.write(self.beh(then=deep), sid="S-deep")
+        self.assertEqual(self.check(sid="S-deep")["errors"], [])
         self.assertIn("LIMITS_OF_CHECK", synth.__doc__)
         for word in ("plain words after 'password:' is not recognised", "full-width", "accents", "'Password: required'"):
             self.assertIn(word, adopt.LIMIT_OF_NAMES)
