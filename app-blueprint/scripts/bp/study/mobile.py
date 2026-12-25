@@ -86,7 +86,8 @@ _WORDS = re.compile(r"[\w-]+")      # runs through one text, each run once
 _REFERENCE = re.compile(r"[@?](?:0x[0-9a-f]{8}|[A-Za-z][\w.:+*-]{0,200}/[\w.$-]{1,200})")  # matched against one value
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,63}|\$?\{[\w.-]{1,64}\}")  # or a placeholder; matched against one value
 _HOST = re.compile(r"(?:\[[0-9A-Fa-f:.]{2,64}\]|[^:\[\]]+)(?::(?:([0-9]{1,5})|\$?\{[\w.-]{1,64}\}))?")     # the same
-_USER = re.compile(r"[^/]@")         # searched in one value
+_USER = re.compile(r"[^/]@")         # these two are searched in one value
+_USER_URL = re.compile(r"//[^/]*@")
 _PLIST_ERRORS = safety.PARSE_ERRORS + (AttributeError, TypeError, OverflowError, AssertionError)
 _ATTRIBUTES = frozenset(("package", "versionName", "versionCode", "minSdkVersion", "targetSdkVersion", "name",
                          "exported", "autoVerify", "scheme", "host", "path", "pathPrefix", "pathPattern")
@@ -843,7 +844,7 @@ def _link_part(local, value):
         return None, "url"
     if len(value) > VALUE_MAX:
         return None, "long"
-    if _secret(value):
+    if _secret_url(value):
         return None, "secret"
     if _REFERENCE.fullmatch(value) or (not value and local != "scheme"):
         return value, None
@@ -851,14 +852,17 @@ def _link_part(local, value):
         value = value if _SCHEME.fullmatch(value) else ""
     else:
         value = _host(value) if local == "host" else _path(value)
+        if _secret(value):
+            return None, "secret"
     return (value, None) if value else (None, "url")
 
 
 def _path(value):
     """A link path without its query, fragment and ';name=value' parameters; "" for one that begins with a host (//) or
     holds a user part."""
-    value = jsscan.path_of(value.split("#", 1)[0].split("?", 1)[0])
-    return "" if value.startswith("//") or _USER.search(value) else value
+    value = value.split("#", 1)[0].split("?", 1)[0]
+    path = jsscan.path_of(value)     # writes a segment that is an e-mail address, also one that is a user part, {id}
+    return "" if path.startswith("//") or _USER_URL.search(value) or _USER.search(path) else path
 
 
 def _host(value):

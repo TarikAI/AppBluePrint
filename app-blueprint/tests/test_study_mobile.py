@@ -1097,7 +1097,8 @@ class FactsTest(Project):
                  "admin:planted": False, "h.test:0": False, "h.test:65536": False, "h.test:65535": True, "h.test:": False,
                  "a:b:1": False, "h.test:123456": False, "[::1]x": False}
         paths = {"/a/@name": True, "/a": True, "a/b": True, "//admin:planted@localhost/x": False, "//h/x": False,  # scan-private: allow
-                 "/x/admin:planted@localhost": False, "planted@localhost": False}
+                 "/x/admin:planted@localhost": False, "planted@localhost": False,  # scan-private: allow
+                 "/r/https://admin:planted@h.test/x": False, "/r/https://h.test/@x": True}  # scan-private: allow
         for part, cases in (("host", hosts), ("path", paths)):
             for value, sound in cases.items():
                 with self.subTest(value):
@@ -1342,7 +1343,8 @@ class LeakTest(Project):
                         got = facts(records)
                         self.assertEqual((list(got["mobile.permission"]), sorted(got["mobile.screen"]),
                                           list(got["mobile.deeplink"])), (["ok"], ["ok.app.Ok"], ["ok://"]))
-                        self.assertIn(mobile.LEFT_OUT["secret"].format(8), coverage["notes"])
+                        self.assertIn(mobile.LEFT_OUT["secret"].format(3 if pattern == "url-password" else 8),
+                                      coverage["notes"])  # its links are unsound for their user part
 
     def test_a_secret_split_over_package_and_name(self):
         head, body, sign = SECRETS["jwt"].split(".")
@@ -1360,9 +1362,12 @@ class LeakTest(Project):
                 types = [f"Lio/sentry/{secret}/A;", f"Lio/sentry/{secret};", "Lio/sentry/Ok;"]
                 records, coverage = self.lane(apk(strings=strings, types=types))
                 self.assertClean(json.dumps([records, coverage]))
-                self.assertEqual(facts(records)["mobile.endpoint"], {"/api/ok": {"from": "dex"}})
+                kept = {"/api/ok"}
+                if pattern == "url-password":  # these are kept, without the user part
+                    kept |= {"https://h.test/https://{id}", "/api/https://h.test", "/v1/x?k=https://h.test"}
+                self.assertEqual(facts(records)["mobile.endpoint"], {k: {"from": "dex"} for k in kept})
                 self.assertEqual(facts(records)["mobile.sdk"], {"io/sentry": {"classes": 1}})
-                self.assertIn(mobile.LEFT_OUT["secret"].format(6), coverage["notes"])
+                self.assertIn(mobile.LEFT_OUT["secret"].format(6 if len(kept) == 1 else 2), coverage["notes"])
 
     def test_plist_names(self):
         for pattern, secret in ONE_LINE.items():
@@ -1383,7 +1388,7 @@ class LeakTest(Project):
                     self.assertEqual(sorted(got["mobile.permission"]), ["NSCameraUsageDescription", "ok"])
                     self.assertEqual(sorted(got["mobile.deeplink"]), ["https://ok.test", "ok://"])
                     self.assertEqual(list(got["mobile.endpoint"]), ["ok.test"])
-                    self.assertIn(mobile.LEFT_OUT["secret"].format(8), coverage["notes"])
+                    self.assertIn(mobile.LEFT_OUT["secret"].format(7 if pattern == "url-password" else 8), coverage["notes"])
                     self.assertIn(f"{pattern}@{APP}embedded.mobileprovision", got["secret.embedded"])
                     self.assertEqual(f"{pattern}@{APP}Info.plist" in got["secret.embedded"], info[:1] == b"<")
 
@@ -1411,8 +1416,10 @@ class LeakTest(Project):
                 want = {"/api/ok": {"from": "bundle"}, "/api/ok2": {"from": "bundle"}}
                 if pattern == "private-key":
                     del want["/api/ok"]  # it stands between a BEGIN and an END line
+                if pattern == "url-password":  # these are kept, without the user part
+                    want.update({v: {"from": "bundle"} for v in ("https://h.test/x", "/api/https://h.test/z")})
                 self.assertEqual(facts(records).get("mobile.endpoint", {}), want)
-                if pattern != "bearer":  # its space ends the literal: no URL is found there
+                if pattern not in ("bearer", "url-password"):  # a space ends the literal: no URL is found there
                     self.assertRegex(" ".join(coverage["notes"]), r"\b[1-4] names that hold a credential-like string")
                 self.assertIn(f"{pattern}@{BUNDLE}", facts(records)["secret.embedded"])
 
@@ -1852,6 +1859,7 @@ REGEX_CASES = {
     r"[A-Za-z][A-Za-z0-9+.-]{0,63}|\$?\{[\w.-]{1,64}\}": ("fullmatch", "a", "a", "/"),
     r"(?:\[[0-9A-Fa-f:.]{2,64}\]|[^:\[\]]+)(?::(?:([0-9]{1,5})|\$?\{[\w.-]{1,64}\}))?": ("fullmatch", "a", "a", ":"),
     r"[^/]@": ("search", "a", "a", "/"),
+    r"//[^/]*@": ("search", "//", "a", "/"),
 }
 
 
