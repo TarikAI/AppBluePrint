@@ -32,6 +32,7 @@ from bp.study import adopt, engine, safety, synth
 from test_study_core import FIVE_MIB, TempProject, leaks, machine_strings, project_text
 
 SOURCES = [S.PACKAGE / "study/synth.py", S.PACKAGE / "study/adopt.py"]
+INVISIBLE = "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180f\u2065\u2800\u3164\ufe00\ufe0f\uffa0\ufff0\U000e0041\U000e0100\U000e01ef"
 LICENCE = "The vendor's licence allows analysis."
 COPY = "Tap the shutter to photograph a defect, then assign it to a trade"  # a line of the studied app
 OWN = "A snag gets a number"  # words of the author
@@ -1067,8 +1068,8 @@ class CopiedTextTest(Base):
                      "another evidence key", "does not cite", "next to each other", "look-alike", "escapes"):
             self.assertIn(word, limits)
         self.assertIn("LIMITS_OF_CHECK", synth.__doc__)
-        self.assertEqual(adopt.LIMIT_OF_NAMES,
-                         "a password written as plain words after 'password:' is not recognised")
+        for word in ("plain words after 'password:' is not recognised", "full-width", "accents", "'Password: required'"):
+            self.assertIn(word, adopt.LIMIT_OF_NAMES)
 
     def test_plain_names_of_areas_are_no_copy(self):
         nav = ("Dashboard", "Projects", "Snags", "Reports", "Settings", "Profile")
@@ -1242,7 +1243,7 @@ class TimingTest(Base):
         """The patterns run through safety.finditer (windows); re itself is called once, on 60 characters."""
         used = [re.findall(r"safety\.finditer\((\w+)|\bre\.(\w+)\((\w+)", p.read_text(encoding="utf-8"))
                 for p in SOURCES]
-        self.assertEqual(used, [[("rx", "", "")], [("rx", "", ""), ("", "match", "_HOLE")]])
+        self.assertEqual(used, [[("rx", "", "")], [("rx", "", ""), ("", "match", "_HOLE"), ("_ANGLED", "", "")]])
         self.assertIn("for rx, strict in ((_HEADER, True), (_AUTH, True), (_NAMED, False)):", SOURCES[1].read_text(encoding="utf-8"))
 
     def test_every_pattern_is_linear(self):
@@ -1255,9 +1256,14 @@ class TimingTest(Base):
         for bit in ("token", "token ", "token-" + "a" * 40 + '"' * 4 + " " * 8, "pass", "secret_", "api key ", "cookie" + " " * 8,
                     "authorization ", "authorization" + " " * 8 + "header" + " " * 8, "authorization basic ", "a", " ",
                     "token={a} ", "token=<a> ", "%3a", "api_", "token: a b ", "pin:" + " " * 8 + "a b\n", "token: bearer ",
-                    "cookie: ", "pass:"):
+                    "cookie: ", "pass:", "password" + " " * 200, "token:" + " " * 400, "Cookie:" + "\n" * 9000, "password: {a} ",
+                    "authorization, header, ", "tokens", "secretkey", "S", "aP"):
             with self.subTest(bit):
                 self.timed(adopt._credential, (bit * (n // len(bit) + 1))[:n])
+        for bit in ("<", "<a", "<a>", "<" + "a" * 40, "<a> ", "&lt;a&gt; "):
+            with self.subTest(bit):
+                self.timed(adopt._named_forms, (bit * (n // len(bit) + 1))[:n])
+        self.timed(adopt._credential, "password:" + " " * n)
 
     def test_every_scan_is_linear(self):
         excerpts = [COPY] + [("a" * n + "b" * 160)[:160] for n in range(160)]
@@ -1661,11 +1667,25 @@ class AdoptTest(Base):
                  'password: "token" is typed', 'token: "Bearer abc is sent"', "password: token: abcdef",
                  "Cookie: abc is sent", "Sends authorization bearer abcdefgh and waits", "Authorization: abc is sent",
                  "password:: hunter2 is typed", "password: )hunter is typed", "password%3A hunter",
+                 "password:" + " " * 9 + "hunter2", "password:" + "\t" * 500 + "hunter2", "password:\n\n\n\n\n\n\n\n\nhunter2",
+                 "password:" + "\u00a0" * 12 + "hunter2", "password" + " " * 40 + ": hunter2",
+                 "password: {hunter2}", "password: <hunter2>", "password: {hunter.two}", "password: {hunt&r}", "password: ${T}abc",
+                 "password: {token} Hunter2!", "password: {token}, hunter2", "password: {token}.Hunter2", "password: {token} " + "a" * 20,
+                 "Authorization: {token} dXNlcjpodW50ZXIy", "Cookie: {name}=abc", "Cookie: <sid> s3cr3t",
+                 "Authorization: Basic, dXNlcjpodW50ZXIy", "Authorization: Basic. dXNl", "Authorization: Basic; abc", "Authorization: Basic) abc",
+                 "Authorization: (Basic) abc", "Authorization: Bearer, abc", 'Authorization: "Basic", abc', "Authorization: Basic: abc",
+                 "Authorization: [Basic], abc", "Authorization: <b>Basic</b> dXNl", "Authorization: Basic\ndXNl", "Cookie: - abc",
+                 "Authorization header, Basic: dXNlcjpodW50ZXIy", "authorization basic, abcdefgh",
+                 "<b>password</b>: hunter2", "<b title='&amp;'>password</b>: hunter2", "accessToken: a1", "secretKey: a1", "dbpassword: a1",
+                 "PGPASSWORD=a1", "SECRET_KEY=a1", "userPin: 12", "PIN: 12", "tokens: 17", "tokenValue: a1", "Password: required",
+                 "Cookies: none are set", "Authorization: only the owner may delete", "credentials: a1", "secretkey: a1",
                  "password&#58; h\\u0075nter", "pass\\u200cword: hunter")
         mails = ("Signs in as jane.doe" + at + "acme.example.com", "/u/jane.doe%40acme.example.com",
                  "jane.doe&#64;acme.example.com", "jane.doe\\u0040acme.example.com")
         key = FT.SECRETS["aws-key"]
-        split = [key[:4] + c + key[4:] for c in ("\u200b", "\u200c", "\\u200c", "&zwnj;")]
+        split = [key[:4] + c + key[4:] for c in ("\u200b", "\u200c", "\\u200c", "&zwnj;", *INVISIBLE)]
+        split += [f"pass{c}word: hunter2" for c in INVISIBLE]
+        mails += tuple("jane" + c + ".doe" + at + "acme.example.com" for c in INVISIBLE)
         for texts, why in ((named, "credential-like"), (mails, "e-mail address"), (split, "credential-like")):
             for text in texts:
                 for field in ("title", "given", "then", "mustNot"):
@@ -1679,7 +1699,11 @@ class AdoptTest(Base):
                      "The password: at least 8 characters", "password: at least 8 characters", "Password: At least 8 signs",
                      "PASSWORD: MUST BE LONG", "The password: required, then checked", "Shows password: " + "a" * 19 + " b",
                      'password: "{password}"', "token: Bearer <access token>", "password: token",
-                     "token: \"Bearer {token}\"", "The password: ", "password: ,", "password: . x",
+                     "token: \"Bearer {token}\"", "The password: ", "password: ,",
+                     "The secretary: notified", "SECRETARY: X1", "Tokenizer: 2 passes", "Cookiecutter: v2", "The compass: 12", "PINE: 12",
+                     "passwordless: 2 ways", "password: {your password}", "password: {{ user_name }} and more", "token: {token}, then waits",
+                     "password: <your-password> then 12 more", "Authorization: Bearer {token} is sent", "Authorization: Bearer",
+                     "Authorization: <access token>", "&lt;b&gt;password&lt;/b&gt;: at least 8", "Cookie: {session}", "password:" + " " * 300, "password: . x",
                      "The password: \u0939\u093f\u0928\u094d\u0926\u0940 \u092e\u0947\u0902"):
             self.assertEqual(self.adopt(self.beh(then=fine))["skipped"], [], fine)
 

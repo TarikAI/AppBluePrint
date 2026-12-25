@@ -11,9 +11,9 @@ second run changes no byte.
 
 Text goes into the plan as the behaviour has it or not at all: a behaviour whose text holds a credential, an e-mail
 address, a path of this machine, a control character, a format character that is no spelling (JOINERS) or, in its
-title or area, a line break is skipped, never rewritten. Secrets, addresses and names are looked for with every format
-character removed. Not caught (LIMIT_OF_NAMES): a password written as plain words after 'password:' is not recognised,
-because "password: at least 8 characters" is a rule and not a password. The texts made by joining (the
+title or area, a line break is skipped, never rewritten. Secrets, addresses and names are looked for with every
+character removed that shows nothing (synth.bare). What is not caught is said in LIMIT_OF_NAMES:
+"password: at least 8 characters" is a rule and not a password. The texts made by joining (the
 statement, the question) are judged as well, before and after they are cut.
 A change that would give the plan a new validation error is refused, and so is one that would put two areas into one
 feature because their names give the same id.
@@ -39,25 +39,36 @@ SHOWN = 5  # files, ids or errors a message names before "and N more"
 LAST_CRITERION = 999  # C[0-9]{1,3}
 CLASH = "area-clash"  # two areas whose names give one feature id
 # a name that announces a credential, then : or = and a value. Token forms are safety.SECRET_PATTERNS, not here.
-# Patterns as text: safety.finditer runs them window by window
-_GAP = r"""[\w-]{0,40}["'`\\]{0,4}\s{0,8}(?:[:=]|%3a|%3d)\s{0,8}"""
-_HEADER = (r"(?i)(?:authorization|cookie)" + _GAP
-           + r"""["'`\\]{0,4}(?:(?:basic|bearer|digest|token)(?:\s{1,8}|(?![\w-])))?["'`\\]{0,4}"""
-           r"""(?!(?:basic|bearer|digest|token)(?![\w-]))([^\s,;.)])""")
-_AUTH = r"(?i)authorization\s{1,8}(?:header\s{1,8})?(?:basic|bearer|digest)\s{1,8}(\S)\S{7}"
-_NAMED = (r"""(?i)(?:passw(?:or)?d|passphrase|passcode|(?<![a-z])(?:pwd|pass|pin|otp)(?![a-z])|secret|token"""
-          r"""|api[_ -]?key|access[_ -]?key|private[_ -]?key|credential|session[_ -]?id)""" + _GAP + r"()(?=\S)")
+# Patterns as text: safety.finditer runs them window by window. A name ends where its word ends: "secretary" is none,
+# "clientSecret", "secretKey", "tokens" and "PGPASSWORD" are
+_END = r"(?![a-z])(?!(?<=[A-Z])[A-Z])"
+_MORE = r"(?i:keys?|values?|names?|hash|code|ids?|s)?" + _END
+_GAP = r"""[\w-]{0,40}["'`\\]{0,4}\s{0,200}(?:[:=]|%3[aAdD])"""
+_HEADER = r"(?i:authorization|cookie)" + _MORE + _GAP
+_AUTH = (r"(?i)authorization[\s,;:(]{1,8}(?:header[\s,;:(]{1,8})?(?:basic|bearer|digest)[\s.,;:)]{1,8}"
+         r"(?=\S{8})")
+_NAMED = (r"(?:(?i:passw(?:or)?d|passphrase|passcode|secret|token|api[_ -]?key|access[_ -]?key|private[_ -]?key"
+          r"|credential|session[_ -]?id)" + _MORE
+          + r"|(?:(?<![A-Za-z])|(?<=[a-z])(?=[A-Z]))(?i:pwd|pass|pin|otp)" + _END + ")" + _GAP)
 SCHEMES = ("basic", "bearer", "digest", "token")
 QUOTES = "\"'`\\"
+SIGNS = QUOTES + " ,.;:()[]"
 TOKEN = 20  # letters in a row that are no word
-LIMIT_OF_NAMES = "a password written as plain words after 'password:' is not recognised"
+LOOK = 200  # characters after a name that are judged
+LIMIT_OF_NAMES = (
+    "a password, key or token written as plain words after 'password:' is not recognised, nor one without ':' or '=' "
+    "right after its name ('password is ...', '**password**: ...', 'password (admin): ...'), with full-width signs, or "
+    "with accents or look-alike letters in it; and a short note such as 'Password: required' is left out as if it were "
+    "one")
 # U+200C and U+200D are spelling between two letters or signs of one script that uses them. The standard library has no
 # joining data, so by block: the Arabic script, and the ten Indic blocks (Devanagari to Sinhala), 128 characters each
 JOINERS = "\u200c\u200d"
 ARABIC = ((0x600, 0x6FF), (0x750, 0x77F), (0x870, 0x8FF))
 INDIC = (0x900, 0xDFF)
-# what stands for a value: {token}, ${token}, {{ token }}, <your token>
-_HOLE = r"""(?:\$?\{{1,2}[\w .-]{1,40}\}{1,2}|<[\w .-]{1,40}>)(?=[\s.,;)"'`\\]|$)"""
+# what stands for a value: {token}, ${token}, {{ token }}, <your token>; letters, _, - and spaces, so {hunter2} is one
+_AFTER = r"""(?=[\s.,;)"'`\\]|$)"""
+_ANGLED = r"<(?:[^\W\d]|[ -]){1,40}>" + _AFTER
+_HOLE = r"(?:\$?\{{1,2}(?:[^\W\d]|[ -]){1,40}\}{1,2}" + _AFTER + "|" + _ANGLED + ")"
 CREDENTIAL = ("its text holds a credential-like string (a known form, or a value after a name such as password or "
               "token); remove it from behaviours.json")
 REVIEW = 'Next: review the draft features, plan their files, remove "draft", then run '
@@ -69,33 +80,66 @@ def _credential(text):
     """Whether text holds a value after a name that announces a credential."""
     for rx, strict in ((_HEADER, True), (_AUTH, True), (_NAMED, False)):
         for at, m in safety.finditer(rx, text):
-            value = at + m.start(1) - m.start()
-            if _is_value(text[value:value + 200], strict):
+            start = at + m.end() - m.start()
+            while text[start:start + LOOK].isspace():  # any run of blanks may stand before the value
+                start += LOOK
+            value = text[start:start + LOOK].lstrip()
+            if value and _is_value(value, strict):
                 return True
     return False
 
 
+def _words(text):
+    """The words of text that hold a letter or a digit, without the signs around them."""
+    out = []
+    for word in text.split():
+        shown = [i for i, c in enumerate(word) if c.isalnum()]
+        if shown:
+            out.append(word[shown[0]:shown[-1] + 1])
+    return out
+
+
+def _mixed(word):
+    """Upper and lower case in one word; a capital at the start is none."""
+    return word != word.upper() and word[1:] != word[1:].lower()
+
+
 def _is_value(text, strict):
-    """Whether what stands after a name is a value: anything but a placeholder when strict, else a first token that is
-    no plain word (it holds a digit, a sign, a quote or mixed case, or is long), or a word with nothing after it on its
-    line. A plain word that others follow is prose ("password: at least 8 characters"). The name of a scheme is no
-    value; what follows it is judged."""
-    parts = text.splitlines()[0].split(None, 1)
-    quoted = parts[0][0] in QUOTES
+    """Whether what stands after a name is a value. A placeholder is none; after it only a word with a digit among
+    letters, mixed case or TOKEN characters is one. The name of a scheme is none; what follows it is judged. Then, when
+    strict, everything is a value; else a first token that is no plain word (it holds a digit, a sign, a quote or mixed
+    case, or is long), or a word with nothing after it on its line. A plain word that others follow is prose
+    ("password: at least 8 characters")."""
+    line = text if strict else text.splitlines()[0]
+    quoted = line[0] in QUOTES
     while True:
-        if re.match(_HOLE, (parts[0].lstrip(QUOTES) + " " + "".join(parts[1:]))[:60]):
-            return False
-        if strict or parts[0].lstrip(QUOTES).rstrip(",.;)").lower() not in SCHEMES:
+        line = line.lstrip(SIGNS if strict else QUOTES)
+        hole = re.match(_HOLE, line[:60])
+        if hole:
+            return any(_mixed(w) or len(w) >= TOKEN or any(c.isdigit() for c in w) and any(c.isalpha() for c in w)
+                       for w in _words(line[hole.end():])[:1])
+        parts = line.split(None, 1)
+        if not parts or parts[0].strip(SIGNS).lower() not in SCHEMES:
             break
-        if len(parts) == 1:
-            return False
-        parts = parts[1].split(None, 1)
+        line = parts[1] if len(parts) > 1 else ""
+    if strict or not parts:
+        return bool(_words(line))
     word = parts[0].rstrip(",.;)")
-    if strict or quoted or not word:
+    if quoted or not word:
         return bool(word)
-    rest = word[1:]  # a capital at the start is no mixed case
     return (len(parts) == 1 or len(word) >= TOKEN or any(unicodedata.category(c)[0] not in "LM" for c in word)
-            or word != word.upper() and rest != rest.lower())
+            or _mixed(word))
+
+
+def _named_forms(text):
+    """The forms of a text in which a name and its value are looked for: as written, decoded with tags kept, and
+    decoded with tags dropped, where a placeholder such as <your token> is no tag."""
+    kept = synth.decode(text, tags=True)
+    out, pos = [], 0
+    for at, m in safety.finditer(_ANGLED, kept):
+        out += [kept[pos:at], "{x}"]
+        pos = at + len(m.group())
+    return [text, kept, synth.decode("".join(out) + kept[pos:])]
 
 
 def _script(c):
@@ -124,14 +168,14 @@ def _cut(text, length=TEXT_MAX):
 
 def _unfit(root, *texts, made=()):
     """Why texts may not go into the plan, or None: judged one by one, joined, as JSON writes them, and as a person
-    would read them (decoded), always without format characters. made: what was put together from fields and maybe cut;
-    a name and its value are looked for in the fields, where the end of a text is known."""
+    would read them (decoded), always without characters that show nothing. made: what was put together from
+    fields and maybe cut; a name and its value are looked for in the fields, where the end of a text is known."""
     fields = [safety.clean_text(synth.bare(t)) for t in texts]
     shown = fields + [safety.clean_text(synth.bare(t)) for t in made]
     named = fields + ["\n".join(fields)]  # a value may stand in the field after its name
-    named += [synth.decode(t) for t in named]
+    named = [form for t in named for form in _named_forms(t)]
     whole = "".join(shown)  # a token may be cut in two; a name and its value are not glued to other words
-    for t in dict.fromkeys((*shown, whole, " ".join(shown), *map(synth.decode, shown), *named)):
+    for t in dict.fromkeys((*shown, whole, " ".join(shown), *(form for t in shown for form in synth.forms(t)), *named)):
         if safety.scrub(t)[1] or safety.scrub(json.dumps(t))[1]:
             return CREDENTIAL
         if jsscan.hide_emails(t) != t:

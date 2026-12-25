@@ -26,7 +26,8 @@ also the strings of 40 characters or more in the data of a record, and a key a t
 A key counts as an identifier only for the kinds of IDENTIFIERS and with at most KEY_WORDS words (in the
 name of a screen the words of its class name): naming a route or a class is no copy, naming a screen by the sentence it
 shows is one.
-Format characters (Unicode class Cf) are removed from both sides before anything is compared.
+Characters that show nothing (bare(): Unicode class Cf and UNSEEN) are removed from both sides before anything is
+compared.
 What is caught: a run of 40 or more characters (pass 3: letters and digits) of such a text, under those disguises.
 What is NOT caught is listed in LIMITS_OF_CHECK; check prints it. A clean check is no proof that a text is the
 author's own.
@@ -374,6 +375,10 @@ def _synth(args, root):
 _LOOKALIKES = dict(zip("аеорсухіјѕһԁԛԝвнкмтгпӏ" "αορνυικτηεχβγωζμ" "օսհոցզ" "ıɑɡɩʏɴʀʜꜱᴀʙᴄᴅᴇɢɪᴊᴋʟᴍᴏᴘᴛᴜᴠᴡᴢđøłħŧƒ",
                        "aeopcyxijshdqwbhkmtrnl" "aopvuikthexbywzm" "ouhngq" "iagiynrhsabcdegijklmoptuvwzdolhtf"))
 _INVISIBLE = "\u115f\u1160\u3164\uffa0"  # fillers that are letters to Unicode and show nothing
+# what shows nothing and is not of class Cf: the other default-ignorable characters of Unicode (the grapheme joiner,
+# Hangul fillers, Khmer inherent vowels, variation selectors, places kept for more of them) and the blank Braille pattern
+UNSEEN = ((0x34F, 0x34F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2065, 0x2065), (0x2800, 0x2800),
+          (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0xE0000, 0xE0FFF))
 
 
 class _Fold(dict):
@@ -401,10 +406,11 @@ class _Letters(dict):
 
 
 class _Bare(dict):
-    """A str.translate table that deletes format characters."""
+    """A str.translate table that deletes characters that show nothing."""
 
     def __missing__(self, o):
-        self[o] = value = None if unicodedata.category(chr(o)) == "Cf" else o
+        shown = unicodedata.category(chr(o)) != "Cf" and not any(a <= o <= b for a, b in UNSEEN)
+        self[o] = value = o if shown else None
         return value
 
 
@@ -412,7 +418,8 @@ _FOLD, _LETTERS, _BARE = _Fold(), _Letters(), _Bare()
 
 
 def bare(text):
-    """text without format characters (class Cf: joiners, zero-width characters, direction marks, soft hyphens)."""
+    """text without what shows nothing: format characters (class Cf: joiners, zero-width characters, direction marks,
+    soft hyphens) and UNSEEN."""
     return text if text.isascii() else text.translate(_BARE)
 
 
