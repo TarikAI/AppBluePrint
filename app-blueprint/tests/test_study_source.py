@@ -670,16 +670,18 @@ class LimitsTest(Base):
             self.assertGreater(len(looks), 8, family)
 
     def test_long_loops_over_a_manifest_look_at_the_time(self):
-        for name, text, call in (("package.json", "", lambda f: f.package_json({"scripts": {"start": "x " * 5000}}, "")),
-                                 ("tsconfig.json", "", lambda f: f.tsconfig({"compilerOptions": {"paths": {f"{i}": [] for i in range(5000)}}}, "")),
-                                 ("a.py", "import a\n" * 5000, lambda f: f.imports())):
+        ns = 'xmlns:android="http://schemas.android.com/apk/res/android"'
+        for name, text, at_least, call in (("package.json", "", 19, lambda f: f.package_json({"scripts": {"start": "x " * 5000}}, "")),
+                                 ("tsconfig.json", "", 19, lambda f: f.tsconfig({"compilerOptions": {"paths": {f"{i}": [] for i in range(5000)}}}, "")),
+                                 ("AndroidManifest.xml", f"<manifest {ns}><application>{'<activity/>' * 500}</application></manifest>", 500, lambda f: f.manifest()),
+                                 ("a.py", "import a\n" * 5000, 38, lambda f: f.imports())):  # the reader, and what is done with it
             em = engine.Emitter(SID, ".", safety.Budget(), "tool:source@0")
             study = source._Study(types.SimpleNamespace(path=self.repo, folders=()), em, {"projectRoot": self.root})
             f = source._File(study, name, name, text, 0, None)
             looks = []
             f.src.check = lambda looks=looks: looks.append(1)
             call(f)
-            self.assertGreaterEqual(len(looks), 5000 // 256, name)
+            self.assertGreaterEqual(len(looks), at_least, name)
 
     def test_a_route_with_many_methods_is_not_multiplied(self):
         path = "/" + "p" * 2000
@@ -709,8 +711,21 @@ class LimitsTest(Base):
             self.assertEqual(sizes[-1], 0)
             self.note("graph.json is larger than 0 MiB and was not stored")
             self.one("source.route", "GET /z")
+            with mock.patch.dict(safety.LIMITS, laneFileBytes=4000):
+                self.lane({"many.js": "app.get('/again', h)\n" * 1000}, target=self.root / "small")
+            self.assertEqual(self.graph["routes"], {"many.js": ["GET /again"]})
+            with mock.patch.dict(safety.LIMITS, laneFileBytes=cap):
+                self.lane()
             self.assertIn("larger than 32 MiB and was not stored", self.fails("target-unsupported", self.trace, "z.js").message
                           .replace("than 0", "than 32"))
+
+    def test_what_was_checked_is_forgotten_in_time(self):
+        study = source._Study(types.SimpleNamespace(path=self.repo, folders=()), engine.Emitter(SID, ".", safety.Budget(), "tool:source@0"),
+                              {"projectRoot": self.root})
+        with mock.patch.object(source, "LOCAL_MAX", 10):
+            for i in range(25):
+                self.assertFalse(study.local(f"/a/{i}", "x"))
+        self.assertEqual(len(study._local), 5)
 
     def test_a_folder_of_the_config_is_not_multiplied(self):
         def aliases(base):
@@ -890,6 +905,7 @@ class ProjectRootTest(Base):
         self.lane(target=self.root)
         self.note(source.GIT_GONE)
         self.assertNotIn("a.js", self.graph["files"])
+        self.assertEqual(self.one("source.language", "JavaScript")["coverage"], "complete")  # the folder does not hold it
         self.assertEqual(self.cov["skipped"], {"error": 1})
 
     @unittest.skipUnless(GIT, "git is not installed")
@@ -1155,8 +1171,9 @@ class LeakTest(Base):
         clean = url.replace("bob:" + word + "@", "")
         self.assertEqual(self.keys("source.route"), ["GET /go/" + clean.replace("//", "/") + "/x"])
         self.assertEqual(self.graph["unresolved"], {"a.js": ["a", clean + "/m.js"]})
-        self.assertEqual(self.keys("secret.embedded", "a.js"), ["url-password@a.js"])
-        self.assertEqual(self.one("secret.embedded", "url-password@a.js")["data"], {"count": 2})
+        key = "url-password" + "@" + "a.js"
+        self.assertEqual(self.keys("secret.embedded", "a.js"), [key])
+        self.assertEqual(self.one("secret.embedded", key)["data"], {"count": 2})
         self.assertFalse([n for n in self.cov["notes"] if "left out" in n])
 
     def test_what_an_address_is_stored_as(self):
@@ -1200,13 +1217,15 @@ class LeakTest(Base):
                 (f"os.getenv('A'); /* {key} */ b", "os.getenv('A'); b"),
                 (f"os.getenv('A'); u = q://u:{word}{at}h.test", "os.getenv('A'); u = q:"),
                 (f"os.getenv('A'); u = '{'z' * 2000}'; v", "os.getenv('A'); u = '" + "*" * 139),
+                ("password=hunter2; os.getenv('A')", "password=*******; os.getenv('A')"),
+                ("x = `\nhunter2 ${os.getenv('A')}`", "*********" + "{os.getenv('A')}`"),
                 ("z" * 200 + "; os.getenv('A')", "getenv('A')"), ("os.getenv('A', \"get\", 'getx', '')", "os.getenv('A', \"get\", '****', '')")):
             self.lane({"a.js": text})
             got = self.one("source.env", "A")["source"]["excerpt"]
             self.assertEqual(got, want)
-        self.lane({"s.sql": "create table \"mynotes\" (a text default 'hunter2'); -- x\n", "p.prisma": 'model A {\n  @@map("Odd")\n}'})
+        self.lane({"s.sql": "create table \"MyNotes\" (a text default 'hunter2'); -- x\n", "p.prisma": 'model A {\n  @@map("Odd")\n}'})
         self.assertEqual(self.one("source.table", "mynotes")["source"]["excerpt"], "create table \"mynotes\" (a text default '*******');")
-        self.lane({"a.js": "app.get('/x;s=tok/y?z', auth('tok'), h)", "b.py": "\n@app.route('/z', methods=['PUT'])"})
+        self.lane({"a.js": "app.get('/x;s=tok/y?z', auth('tok'), h)", "b.py": f"\n{at}app.route('/z', methods=['PUT'])"})
         self.assertEqual(self.one("source.route", "GET /x/y")["source"]["excerpt"], "app.get('/x/y', auth('***'), h)")
         self.assertEqual(self.one("source.route", "PUT /z")["source"]["excerpt"], "@app.route('/z', methods=['PUT'])")
 
@@ -1660,7 +1679,7 @@ class TraceTest(Base):
         study = json.loads(path.read_text("utf-8"))
         first = "run study source on its target first"
         for notes, want in ((["graph.json is larger than 32 MiB and was not stored"], "it was larger than 32 MiB and was not stored"),
-                            (["x", 5, None, {}], first), ([], first), ("graph.json named a folder of this machine in it was not stored", first),
+                            (["x", 5, None, {}], first), ([], first), ("graph.json named a folder of this machine in it was not stored", first), (5, first),
                             (["graph.json x was not stored"], first), (None, first)):
             study["coverage"]["notes"] = notes
             with mock.patch.object(evidence, "load_study", lambda root, sid: study):
@@ -2075,6 +2094,16 @@ class LinearTest(Base):
         name = "a ba b" * 800000
         self.lane({"a.js": "x", "s.prisma": f'model A {{\n  @@map("{name}")\n}}', "b.js": name}, time_limit=1)
         self.assertLess(time.monotonic() - started, self.BOUND)
+
+    def test_excerpts_of_one_long_line_are_linear(self):
+        key = FT.SECRETS["aws-key"]
+        for name, text in (("strings", "process.env.K%d;'a';"), ("code", "process.env.K%d;bbbbbbb;"), ("comments", f"process.env.K%d;/* {key} */"),
+                           ("secrets", f"process.env.K%d;{key};")):
+            whole = "".join(text % i for i in range(6000)) + "'" + "c" * self.SHORT + "';" + f"/*{key}*/" * 20000
+            em = engine.Emitter(SID, ".", safety.Budget(), "tool:source@0")
+            f = source._File(source._Study(types.SimpleNamespace(path=self.repo, folders=()), em, {"projectRoot": self.root}), "a.js", "a.js", whole, 0, None)
+            self.timed(name, f.env)
+            self.assertEqual(em.coverage["notes"], [])
 
     def test_hostile_manifests(self):
         for text in ("," * 5000000, "{" + ",\n" * 2000000, "/*" * 2000000, '"' * 5000000):

@@ -48,6 +48,7 @@ UNCLOSED = "input ends inside an unclosed block"          # reading rule 2
 VCS = frozenset(safety.VCS_FOLDERS)
 LITERAL_MAX = 2048                                        # reading rule 7
 EXCERPT_FROM = 1024    # characters of a line an excerpt is made from
+LOCAL_MAX = 10_000     # texts whose check for a folder of this machine is remembered
 CALL_MAX = 4096        # how far into a call its methods= argument is looked for
 ALIAS_MAX = 1000       # tsconfig path aliases read per file
 TARGETS_MAX = 20       # and paths of one alias
@@ -489,7 +490,7 @@ def _clean(name):
     None when it cannot be told where a user part ends. Of a data: URL only the media type stays."""
     if name[:5].lower() == "data:":
         return name.partition(",")[0].partition(";")[0]
-    first, *rest = ("x:" + name if name.startswith("//") and "@" in name else name).split("://")
+    first, *rest = ("x:" + name if name.startswith("//") else name).split("://")
     parts = [first]
     for part in rest:
         if "@" in part:
@@ -499,8 +500,7 @@ def _clean(name):
             part = url[1] + url[2]
         parts.append(part)
     out = "://".join(parts).partition("?")[0]
-    if out.startswith("x://") and name.startswith("//"):
-        out = out[2:]
+    out = out[2:] if name.startswith("//") else out
     return jsscan.path_of(out[:1] + out[1:].partition("#")[0])      # "#name" is a package's own import
 
 
@@ -953,7 +953,8 @@ def launchers(text, check=lambda: None):
     for activity in (a for app in root.findall("application") for a in app if a.tag in ("activity", "activity-alias")):
         check()
         if not any(has(f, "action", "android.intent.action.MAIN")
-                   and has(f, "category", "android.intent.category.LAUNCHER") for f in activity.findall("intent-filter")):
+                   and has(f, "category", "android.intent.category.LAUNCHER")
+                   for f in activity.findall("intent-filter")):
             continue
         name = activity.get(ANDROID_NS + "name") or ""
         whole = _CLASS_NAME.fullmatch(name) is not None
@@ -1100,8 +1101,6 @@ class _Study:
             if rel.endswith(".go") and not rel.endswith("_test.go"):
                 self.go_files.setdefault(_folder(rel), []).append(rel)
         self.unlisted = em.coverage["filesSkipped"] - gone
-        for files in self.go_files.values():
-            files.sort()
         self.listed = True
 
     # ---- reading
@@ -1132,14 +1131,6 @@ class _Study:
 
     # ---- what files share
 
-    def on_machine(self, text):
-        """evidence.machine_path for a text as it stands and as it would be stored: a placeholder can end a segment
-        that went on (/home/<login><a key>)."""
-        if evidence.names_folder(text, self.forms):
-            return True
-        stored = safety.final(text)
-        return stored != text and evidence.names_folder(stored, self.forms)
-
     def local(self, text, what):
         """True for a text that names a folder of this machine: it is not stored, and counted under what. Only for a
         text that would cost more than its own record: the engine refuses a graph, or a list in a record, as a whole."""
@@ -1147,9 +1138,9 @@ class _Study:
             return False
         if text not in self._local:
             self.em.budget.check_time()
-            if len(self._local) >= 10_000:
+            if len(self._local) >= LOCAL_MAX:
                 self._local.clear()
-            self._local[text] = self.on_machine(text)
+            self._local[text] = evidence.names_folder(text, self.forms)
         if self._local[text]:
             self.left_out[what] = self.left_out.get(what, 0) + 1
         return self._local[text]
@@ -1172,8 +1163,6 @@ class _Study:
         """Add items under rel to a part of the graph. When they alone are more than graph.json may hold, nothing of the
         graph is kept any longer: an import of a Go package stands for all its files, so the graph can be far larger
         than the folder."""
-        if self.room < 0 or not items:
-            return
         have = part.setdefault(rel, set())
         self.room -= sum(len(x) + 2 for x in items if x not in have)
         have.update(items)
@@ -1307,7 +1296,7 @@ class _File:
 
     def emit(self, kind, key, claim, data=None, at=None, line=None, limits=(), names=None):
         """One record of this file, once per kind and key. at is an offset: the record then has a line and an excerpt,
-        in which the literals of names are shown."""
+        in which a literal shows what names(its text) gives."""
         if (kind, key) in self.seen:
             return
         self.seen.add((kind, key))
@@ -1316,7 +1305,7 @@ class _File:
         if line is not None:
             at = self.line_offset(line)
         if at is not None:
-            extra = {"line": self.src.line_start(at)[0], "excerpt": self.excerpt(at, names or {})}
+            extra = {"line": self.src.line_start(at)[0], "excerpt": self.excerpt(at, names or (lambda text: None))}
         limits = [*self.limits, *limits]
         self.em.emit(kind, key, claim, path=self.rel, digest=self.digest, data=data, limitations=limits,
                      coverage="partial" if limits else "complete", **extra)
@@ -1337,8 +1326,8 @@ class _File:
     def excerpt(self, at, names):
         """The line that holds at, from its start or from at when that is far in, as evidence of the fact and of nothing
         else: a default password, an address or a token beside it is not stored. Comments are gone, a string literal
-        shows its text only when names ({text: what is shown}) has it or it is an HTTP method, a secret of the whole
-        text is its placeholder, and jsscan.mask takes what looks like a credential in the code that is left."""
+        shows what names(its text) gives, or its text when it is an HTTP method, else '*'; a secret of the whole text is
+        its placeholder, and jsscan.mask takes what looks like a credential in the code that is left."""
         src, spans = self.src, self.spans()
         number, start = src.line_start(at)
         pos = start if at - start < 100 else at
@@ -1353,8 +1342,8 @@ class _File:
                 k += 1
             first, last = (src.starts[s], src.ends[s]) if s < len(src.starts) else (end, end)
             if first <= pos < last:
-                text = self.text[first + 1:last - 1] if first == pos and last - first <= LITERAL_MAX + 2 else ""
-                shown = names.get(text, text if text.upper() in keys.METHODS else None) if text else None
+                text = self.text[first + 1:last - 1] if first == pos else None
+                shown = text if text is None or text.upper() in keys.METHODS else names(text)
                 if shown is not None:
                     parts.append(self.text[pos] + shown + self.text[pos])
                     pos = last
@@ -1520,7 +1509,7 @@ class _File:
             if info.get("model") and info["model"] not in models:
                 models.append(info["model"])
             self.emit("source.table", name, f"{self.shown} defines the {info['kind']} {name}.", {"access": None},
-                      line=line, names={name: name, info.get("written"): name})
+                      line=line, names=lambda text, name=name: name if text.lower() == name else None)
 
     def imports(self):
         """Resolve this file's imports into the graph; the source.test record. Returns the spans of the module names."""
@@ -1563,7 +1552,8 @@ class _File:
         if self.study.local(path, "route paths") or self.study.local(key.partition(" ")[2], "route paths"):
             return
         self.study.keep(self.study.routes, self.rel, (key,))
-        self.emit("source.route", key, f"{self.shown} declares the route {key}.", {}, at=at, names={path: back(masked)})
+        self.emit("source.route", key, f"{self.shown} declares the route {key}.", {}, at=at,
+                  names={path: back(masked)}.get)
 
     def route_facts(self):
         src, rel = self.src, self.rel
@@ -1617,7 +1607,7 @@ class _File:
         found = sorted((at, m.group(1)) for rx in data_scan._ENV_USE for at, m in self.src.matches(rx))
         for at, name in found:
             self.emit("source.env", name, f"{self.shown} reads the environment variable {name}.", {}, at=at,
-                      names={name: name})
+                      names={name: name}.get)
 
     def table_use(self, spans):
         """data.code_refs for every table a schema file defines. The module names of imports are blanked first: `from
