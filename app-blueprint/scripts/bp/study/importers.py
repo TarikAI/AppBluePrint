@@ -797,7 +797,7 @@ class _Android(_Lane):
     def endpoints(self, em, rel, text, digest, replaced, state, wanted=None):
         """mobile.endpoint of the quoted literals of a source file, the first of each in the file."""
         spans = None
-        found, judged = {}, {}  # literal -> its first place; literal -> whether it may be stored
+        found, judged, keyed = {}, {}, {}  # literal -> its first place; -> whether it may be stored; -> its key
         for i, (start, end, value) in enumerate(jsscan.endpoint_literals(text)):
             if not i % 256:
                 em.budget.check_time()
@@ -816,7 +816,9 @@ class _Android(_Lane):
             if not judged[value]:
                 state["literals"] += 1
                 continue
-            value = _literal(value)
+            raw, value = value, keyed.get(value)
+            if value is None:
+                value = keyed[raw] = _literal(raw)
             if value not in found:
                 found[value] = (start, end)
         if not found:
