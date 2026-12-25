@@ -2941,7 +2941,7 @@ class SurvivorTest(Project):
         self.assertEqual([r["key"] for r in records if r["kind"] == "web.endpoint"], [])
 
     def test_a_url_is_no_location_path(self):
-        _, records = self.rea([rec(1, locations=[{"kind": "artifact-path", "path": "x:" + "//h.test/a.js"}])])
+        _, records = self.rea([rec(1, locations=[{"kind": "artifact-path", "path": "ab:" + "//h.test/a.js"}])])
         self.assertIsNone(records[0]["source"]["path"])
         self.assertIn("a location path was not a path inside the artifact; not stored", records[0]["limitations"])
 
