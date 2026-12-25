@@ -86,7 +86,7 @@ _CLASS_HEADS = tuple(b"L" + p.encode("ascii") + b"/" for p in SDKS)
 _HINTS = (".eyJ", "AKIA", "AIza", "-----BEGIN ", "k_live_")
 _WORDS = re.compile(r"[\w-]+")      # runs through one text, each run once
 _REFERENCE = re.compile(r"[@?](?:0x[0-9a-f]{8}|[A-Za-z][\w.:+*-]{0,200}/[\w.$-]{1,200})")  # matched against one value
-_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,63}|\$?\{[\w.-]{1,64}\}")  # or a placeholder; matched against one value
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+._-]{0,254}|\$?\{[\w.-]{1,64}\}")  # or a placeholder; matched against one value
 _HOST = re.compile(r"(?:\[[0-9A-Fa-f:.]{2,64}\]|[^:\[\]]+)(?::(?:([0-9]{1,5})|\$?\{[\w.-]{1,64}\}))?")     # the same
 _USER = re.compile(r"[^/]@")         # these two are searched in one value
 _USER_URL = re.compile(r"//[^/]*@")
@@ -386,8 +386,9 @@ class _Lane:
 
     def clean(self, elements):
         """(the elements with the attributes manifest_facts reads, their values safe to store or to compose; whether a
-        value is a resource reference). An intent filter with a link part that has to be left out loses all its links:
-        the rest would claim links the app does not declare."""
+        value is a resource reference). A scheme that has to be left out costs only itself: the links of a filter's other
+        schemes are declared all the same. A host or path costs the filter all its links: the rest would claim links the
+        app does not declare."""
         out, references, total = [], False, 0
         parts = {}                  # (attribute, value) -> its link part: many elements may share one long value,
         folders = {}                # and value -> whether it names a folder of this machine
@@ -398,11 +399,12 @@ class _Lane:
             if filters and (depth <= filters[0] or name == "intent-filter"):
                 total = self.links(out, filters, total)
                 filters = []
-            kept, bad = {}, None
+            kept, bad, scheme = {}, None, None
             for key, value in sorted(attrs.items(), key=lambda kv: kv[0].startswith("android:")):
                 local = key[8:] if key.startswith("android:") else key
                 if local not in _ATTRIBUTES:
                     continue
+                kept.pop(local, None)   # android's attribute replaces the one without a namespace, also when it is left out
                 text = isinstance(value, str)
                 references = references or (text and len(value) <= VALUE_MAX and _REFERENCE.fullmatch(value) is not None)
                 if local in _LINK_PARTS:
@@ -410,8 +412,11 @@ class _Lane:
                         part, why = _link_part(local, value)
                         parts[local, value] = (part, "folder") if part and self.folder(part) else (part, why)
                     value, why = parts[local, value]
-                    bad = bad or why
                     if why:
+                        if local == "scheme":
+                            scheme = why
+                        else:
+                            bad = bad or why
                         continue
                 elif text and len(value) > VALUE_MAX:
                     self.left["long"] += 1
@@ -426,6 +431,8 @@ class _Lane:
             if name == "data" and filters and depth == filters[0] + 1:
                 filters[1].append((depth, name, kept))
                 filters[2] = filters[2] or bad
+                if scheme:
+                    self.left[scheme] += 1
                 continue
             out.append((depth, name, kept))
             if name == "intent-filter":
@@ -737,15 +744,12 @@ class _Lane:
                 member.emit("mobile.permission", mode, f"The app runs in the background for {mode}.", data={},
                             excerpt=mode)
         for item in self.items(doc.get("CFBundleURLTypes"), seen, FILTER_LINKS_MAX):
-            schemes, bad = [], None
             for scheme in self.items(_dict(item).get("CFBundleURLSchemes"), seen, FILTER_LINKS_MAX):
                 scheme, bad = _link_part("scheme", scheme)
                 if bad:
                     self.left[bad] += 1
-                    break
-                schemes.append(scheme)
-            for scheme in () if bad else schemes:
-                self.link(member, f"{scheme}://", scheme)
+                else:
+                    self.link(member, f"{scheme}://", scheme)
         ats = _dict(doc.get("NSAppTransportSecurity"))
         loads = self.value(ats.get("NSAllowsArbitraryLoads"))
         if loads is not None:
