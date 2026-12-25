@@ -1550,6 +1550,9 @@ class PrivacyTest(Project):
 
     def test_no_folder_of_this_machine_is_stored(self):
         for i, folder in enumerate((self.root, Path(tempfile.gettempdir()), Path.home())):
+            if len(folder.parts) < 3:  # /tmp, /root: by the engine's rule D they name no machine
+                self.assertFalse(evidence.machine_path(self.root, folder.as_posix() + "/x"))
+                continue
             for form in (folder.as_posix(), str(folder), folder.as_posix().upper()):
                 quoted = form.replace("\\", "\\\\")
                 text = (f"ipcMain.on('{quoted}/x'); ipcMain.on('see {quoted}/x'); "
