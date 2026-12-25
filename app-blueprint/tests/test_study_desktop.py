@@ -1249,6 +1249,10 @@ class CodeTest(Project):
         _, records = self.app({"package.json": package(), "a.js": "", "p.html": "<script>if (a) /'/.test(b); "
                                "ipcMain.on('x')</script><script src='a.js'></script>"})  # the tag is no script
         self.assertEqual(one(records, "desktop.process", "renderer:a.js")["limitations"], [])
+        _, records = self.app({"package.json": package(), "p.html": "<script>ipcMain.on('x')</script><script>if (a) "
+                               "/'/.test(b); ipcMain.on('y')</script>"})
+        self.assertEqual([(k, one(records, "desktop.ipc", k)["coverage"]) for k in "xy"],
+                         [("x", "complete"), ("y", "partial")])
 
     def test_a_comment_of_a_page_holds_no_script(self):
         page = ('<!-- <script src="dead.js"></script> --><!--[if IE]><script src="ie.js"></script><![endif]-->'
@@ -1396,6 +1400,9 @@ class PrivacyTest(Project):
                          ({"main": "m.js? = y"}, "secret")):
             cov, records = self.app({"package.json": json.dumps(dict({"name": "a", "version": "1"}, **doc))})
             self.assertEqual((keys(records, "desktop.process"), cov["notes"]), ([], [desktop.LEFT[why].format(1)]), doc)
+        _, records = self.app({"package.json": json.dumps({"name": "a", "version": "1",
+                                                           "dependencies": {"/b?" + PASSWORD: "1", "/a": "1"}})})
+        self.assertNotIn(PASSWORD, str(records))
         _, records = self.js("ipcMain.on('x:node_modules/y', f)")  # a channel, not a file of a dependency
         self.assertEqual(one(records, "desktop.ipc", "x:node_modules/y")["limitations"], [])
 
