@@ -631,12 +631,12 @@ class ReaBehaviourTest(Project):
         _, got = self.rea([rec(1, result)])
         data = [r for r in got if r["kind"] == "rea.list-strings"][0]["data"]["result"]
         self.assertEqual(data["url"], "https://h.test/u/{id}/x")
-        self.assertEqual(data["home"], "<path>")
-        self.assertEqual(data["win"], "opened <path>\nnext")
-        self.assertEqual((data["password"], data["apiToken"], data["session"]), ("<redacted>", "<redacted>", True))
+        self.assertEqual(data["home"], f"<text:{len(HOME)} chars>")
+        self.assertEqual(data["win"], f"<text:{len('opened ' + WINHOME) + 5} chars>")
+        self.assertEqual((data["password"], data["apiToken"], data["session"]), ("<redacted>",) * 3)
         self.assertEqual((data["ws"], data["bad"], data["worse"]),
-                         ("ws://h.test/s", "https://ho st/", "<url not stored>"))
-        self.assertEqual(data["route"], "see /api/v1/x")
+                         ("ws://h.test/s", "<text:14 chars>", "<url not stored>"))
+        self.assertEqual(data["route"], "<text:13 chars>")
         self.assertEqual(data["pem"], [safety.PLACEHOLDER] * 4 + ["after"])
         self.assertEqual(data["blob"], "<encoded text not stored>")
         self.assertEqual((data["f"], data["t"], data["z"]), (1.5, True, None))
@@ -664,7 +664,8 @@ class ReaBehaviourTest(Project):
         got = {r["key"]: r for r in got}
         for r in got.values():
             self.assertIn("result", r["data"])
-            self.assertIn("data trimmed", r["limitations"])
+            if r["key"] != "list_strings:6":  # its long sentence is stored as its length
+                self.assertIn("data trimmed", r["limitations"])
             self.assertLessEqual(len(json.dumps(r["data"], separators=(",", ":"), ensure_ascii=False)), 4096)
         self.assertEqual(got["list_strings:3"]["data"]["result"], "<long text not stored>")
         self.assertIn("10 more rea limitations not kept", got["list_strings:5"]["limitations"])
@@ -1070,11 +1071,11 @@ class NoteTest(Project):
     def test_rea_notes_skips_and_escaped_secrets(self):
         aws = HIDDEN["aws-key"]
         study, got = self.rea([rec(1, {aws: 1, "a" + "@x.test": 1, "b" + "@x.test": 2, "page=2": "sort=name"})], {"no": 1})
-        self.assertIn("2 keys of results held a credential-like string or repeated another and were not recorded",
+        self.assertIn("1 keys of results held a credential-like string or repeated another and were not recorded",
                       study["coverage"]["notes"])
         self.assertEqual(study["coverage"]["skipped"], {"malformed": 1})
         result = [r for r in got if r["kind"] == "rea.list-strings"][0]["data"]["result"]
-        self.assertEqual(result, {"*" * 8: 1, "page=2": "sort=name"})
+        self.assertEqual(result, {"<text:8 chars>": 1, "<text:8 chars>#2": 2, "<text:6 chars>": "<text:9 chars>"})
         escaped = "".join("\\u%04x" % ord(c) for c in HIDDEN["github-token"])
         raw = json.dumps({"evidence_format": 2, "records": [rec(1, "@@")]}).replace("@@", escaped)
         _, got = self.study("rea", self.put("e.json", raw))
@@ -1490,6 +1491,115 @@ class TypedValueTest(Project):
             self.assertEqual(got, covered, text)
 
 
+PW = "hunter2" + "pw"
+BASIC = base64.b64encode(("user:" + PW).encode()).decode()
+
+
+class CredentialTest(Project):
+    """No password, cookie or Basic credential from a label or a rea result (PR #33, M2)."""
+
+    def label(self, text):
+        _, records = self.cap([step(1, "click", target=text, screen=text)])
+        return by_kind(records)["flow.step"]
+
+    def test_everything_after_a_credential_name_goes(self):
+        for text, shown in (("Authorization: Basic " + BASIC, "Authorization: <redacted>"),
+                            ("Authorization: Bear" + "er abc123", "Authorization: <redacted>"),
+                            ("Cookie: sid=abc123; theme=" + PW, "Cookie: <redacted>"),
+                            ("password: hunter two words", "password: <redacted>"),
+                            ("password=hun&ter2pw", "password=<redacted>"),
+                            ("password:\n" + PW, "password: <redacted>"),
+                            ("password:\u00a0" + PW, "password: <redacted>"),
+                            ("password=<" + PW, "password=<redacted>"),
+                            ("x passcode: " + PW, "x passcode: <redacted>"),
+                            ("PASS=" + PW, "PASS=<redacted>"), ("PIN: 4821", "PIN: <redacted>"),
+                            ("otp: 482190", "otp: <redacted>"), ("sid=abc123", "sid=<redacted>"),
+                            ("DB_PASS = " + PW, "DB_PASS = <redacted>"), ("x-auth: " + PW, "x-auth: <redacted>"),
+                            ("userPin: 4821", "userPin: <redacted>"),
+                            ("pass\uff1a " + PW, "pass: <redacted>")):
+            with self.subTest(text=ascii(text)):
+                flow = self.label(text)["1 click " + shown]
+                self.assertEqual((flow["data"]["screen"], flow["coverage"], flow["limitations"]),
+                                 (shown, "partial", [capture.REPLACED_LABEL]))
+        for text in (PW, BASIC, "abc123", "482190", "4821", "two words", "ter2pw"):
+            self.assertNotIn(text, self.stored())
+
+    def test_other_labels_stay(self):
+        for text in ("sort=name page: 2", "bypass: on", "Spinner: slow", "password", "Passport: none", "author: a"):
+            flow = self.label(text)["1 click " + text]
+            self.assertEqual((flow["coverage"], flow["limitations"]), ("complete", []), text)
+
+    def result(self, value):
+        _, records = self.rea([rec(1, value)])
+        return by_kind(records)["rea.list-strings"]["list_strings:1"]
+
+    def assertGone(self):
+        for text in (PW, BASIC):
+            self.assertNotIn(text, self.stored())
+
+    def test_under_a_credential_key_everything_goes(self):
+        got = self.result({"password": [PW], "Password": {"value": PW}, "credentials": {"user": "bob", "pass": PW},
+                           "x-auth": PW, "sid": 12345, "session": True, "apiToken": 12345, "secret": None,
+                           "tokens": 17, "secretCount": 5, "sessionTimeout": 30, "cookieEnabled": False,
+                           "token_count": [PW]})["data"]["result"]
+        gone = "<redacted>"
+        self.assertEqual(got, {"password": gone, "Password": gone, "credentials": gone, "x-auth": gone, "sid": gone,
+                               "session": gone, "apiToken": gone, "secret": None, "tokens": 17, "secretCount": 5,
+                               "sessionTimeout": 30, "cookieEnabled": gone, "token_count": gone})
+        self.assertGone()
+
+    def test_name_value_pairs_and_headers(self):
+        got = self.result({"a": [{"name": "Authorization", "value": "Basic " + BASIC}, {"key": "api_key", "value": PW},
+                                 {"name": "Accept", "value": "json"}],
+                           "cookies": [{"name": "sid", "value": PW}],
+                           "headers": [{"name": "X-Thing", "value": PW}],
+                           "requestHeaders": {"set-cookie": ["sid=" + PW], "x-auth": PW, "value": PW}})["data"]["result"]
+        self.assertEqual(got["a"], [{"name": "Authorization", "value": "<redacted>"},
+                                    {"key": "api_key", "value": "<redacted>"}, {"name": "Accept", "value": "json"}])
+        self.assertEqual(got["headers"], [{"name": "X-Thing", "value": "<redacted>"}])
+        self.assertEqual(got["requestHeaders"], {"set-cookie": "<redacted>", "x-auth": "<redacted>",
+                                                 "value": "<redacted>"})
+        self.assertGone()
+
+    def test_a_string_that_is_no_name_is_only_its_length(self):
+        values = ["curl -u bob:" + PW + " https://h.test/", "mysql -p" + PW, "--password " + PW, "DB_PASS=" + PW,
+                  "password:" + PW, "x " * 70, "n" * 121, "", "a/b", "bob@h"]
+        r = self.result({"v": values, "curl -u bob:" + PW: 1, "mysql -p" + PW: 2, "keep": "a.b$c:<d>-e_1",
+                         "digest": "sha256:" + SHA, "address": "0x1000", "url": "https://h.test/u/12?k=" + PW})
+        got = r["data"]["result"]
+        self.assertEqual(got["v"], [f"<text:{len(v)} chars>" for v in values])
+        first, second = f"<text:{len('curl -u bob:' + PW)} chars>", f"<text:{len('mysql -p' + PW)} chars>"
+        self.assertEqual((got[first], got[second]), (1, 2))
+        self.assertEqual((got["keep"], got["digest"], got["address"], got["url"]),
+                         ("a.b$c:<d>-e_1", "sha256:" + SHA, "0x1000", "https://h.test/u/{id}"))
+        self.assertIn(importers.REPLACED, r["limitations"])
+        self.assertNotIn(PW, r["claim"])
+        self.assertGone()
+
+    def test_two_keys_of_one_length_are_both_kept(self):
+        got = self.result({"a b": 1, "c d": 2, "e f": 3})["data"]["result"]
+        self.assertEqual(got, {"<text:3 chars>": 1, "<text:3 chars>#2": 2, "<text:3 chars>#3": 3})
+
+    def test_a_result_with_nothing_replaced_says_nothing(self):
+        r = self.result({"a": "name", "n": 1, "u": "https://h.test/x"})
+        self.assertEqual(r["limitations"], [NOTE])
+
+    def test_free_text_of_a_bundle_loses_the_rest_of_the_line(self):
+        self.rea([rec(1, None, limitations=["Cookie: sid=abc; t=" + PW, "password:\n" + PW],
+                      authority="pass: " + PW)], [{"unknown_id": "u", "question": "Authorization: Basic " + BASIC}])
+        self.assertGone()
+
+    def test_the_two_modules_share_their_text_rules(self):
+        import inspect
+        for name in ("credential_name", "hide_assigned", "hide_paths", "_looks_encoded", "_int", "_float", "_Long",
+                     "secret_segment"):
+            self.assertEqual(inspect.getsource(getattr(capture, name)), inspect.getsource(getattr(importers, name)),
+                             name)
+        for name in ("_USERPASS", "_ASSIGNED", "_CAMEL", "_FOREIGN", "_PATH_END", "_TOKEN_SEGMENT"):
+            self.assertEqual(getattr(capture, name).pattern, getattr(importers, name).pattern, name)
+        self.assertEqual(capture._WORDS, importers._WORDS)
+
+
 def _texts(value):
     if isinstance(value, str):
         yield value
@@ -1552,7 +1662,7 @@ PLACES = {"capture._har": 1, "capture._secrets": 1, "capture._step_requests": 1,
           "importers._facts": 1, "importers._found": 1, "importers._links": 1, "importers._modules": 1, "importers._node": 1,
           "importers._record": 2, "importers._records": 4, "importers._strings": 1, "importers._unknowns": 1,
           "importers.endpoints": 2, "importers.read": 1, "importers.smali": 1, "importers.source": 1,
-          "importers.text": 1, "importers.walk": 2, "importers.yml": 1}
+          "importers.name": 1, "importers.object": 1, "importers.walk": 1, "importers.yml": 1}
 
 
 # ------------------------------------------------------------------------------------------------ generated sweeps
@@ -1668,15 +1778,17 @@ class SweepTest(Project):
 
 REGEX_CASES = {  # pattern -> (prefix, filler, terminator)
     importers._USERPASS.pattern: [("a", "a", ":"), ("a:", "a", "!"), ("a:", ":", "@"), ("a:a@", "a:a@", "!")],
-    capture._USERPASS.pattern: [("a:", "a", "!")],
     importers._IDENTIFIER.pattern: [("a", "a", "!")],
     importers._SCHEME.pattern: [("a", "a", "!")],
     importers._HOST.pattern: [("a", "a", "!"), ("[", ":", "!")],
     importers._REFERENCE.pattern: [("@", "a", "!"), ("${", "a", "!")],
-    importers._ASSIGNED.pattern: [("a", "a", "!"), ("a=", "a", "/"), ("password", " ", "!"), ("a", "=", "a")],
-    capture._ASSIGNED.pattern: [("a", "a", "!")],
+    importers._ASSIGNED.pattern: [("a", "a", "!"), ("a=", "a", "/"), ("password", " ", "!"), ("a", "=", "a"),
+                                  ("a", "\"", "!"), ("a", "]", "!")],
+    importers._CAMEL.pattern: [("A", "A", "a"), ("a", "a", "!"), ("1", "1", "a")],
+    importers._TOKEN_SEGMENT.pattern: [("a", "a", "!"), ("a1", "1", ":"), ("a1:", "a", "!")],
+    importers._NAME.pattern: [("a", "a", "!")],
     capture._PATHLIKE.pattern: [("/home", "/", "x")],
-    importers._FOREIGN.pattern: [("C:", "a", "\\"), ("\\\\", "a", "!"), ("/mnt/a/", "a", "!"), ("/home", "/", "x")],
+    importers._FOREIGN.pattern: [("C:", "a", "\\"), ("Users", "\\", "!"), ("file:", "/", "!"), ("C%3", "A", "!"), ("\\\\", "a", "!"), ("/mnt/a/", "a", "!"), ("/home", "/", "x")],
     importers._PATH_END.pattern: [("a", "a", '"')],
     importers._HEX64.pattern: [("0", "0", "!")],
     importers._PACKAGE.pattern: [("package ", "a.", "!"), ("package", " ", "!"), ("package a", ".a", ".")],

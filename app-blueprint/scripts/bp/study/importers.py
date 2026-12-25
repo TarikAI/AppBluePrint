@@ -27,6 +27,7 @@ BY_TOOL = {"jadx": "decompiled by JADX", "apktool": "decoded by apktool"}
 SDK_PREFIXES = ("com/google/firebase", "com/facebook", "io/sentry", "com/stripe", "okhttp3", "retrofit2",
                 "com/onesignal", "io/branch")
 STOPPED = "the reading stopped early; what was not yet read is missing from this study"
+REPLACED = "some values of the result were not stored: a credential, or text that is not a name, a number or a URL"
 
 STRING_MAX = 65536        # a longer string of a bundle is not stored (cleaning it would cost its length again)
 PIECE = 4 * 1024 * 1024   # a longer text is searched for secrets in pieces, the time looked at between them
@@ -39,19 +40,18 @@ VALUE_MAX = 512           # an attribute of a manifest; a longer one is not stor
 LINK_PRODUCT = 500        # scheme x host x path combinations of one intent filter
 LINK_TOTAL = 5000         # and of one manifest
 
-# a path of a computer: a drive, a UNC or device path, a rooted folder of users or of the system
-_FOREIGN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]|\\\\[A-Za-z0-9_.?$-]{1,255}\\"
-                      r"|(?<![\w.])(?:/[A-Za-z]|/mnt/[a-z]|/cygdrive/[a-z])?/(?:home|Users|root|var|tmp|private|mnt"
-                      r"|opt|srv|Volumes)/")
-_PATH_END = re.compile(r"[\"'`<>|\r\n]")
 _HEX64 = re.compile(r"[0-9A-Fa-f]{64}")
 _PACKAGE = re.compile(r"package[ \t]{1,16}([A-Za-z_$][\w$]{0,100}(?:\.[A-Za-z_$][\w$]{0,100}){0,30})")
 _CLASS = re.compile(r"\.class[ \t]{1,16}(?:[a-z-]{1,20}[ \t]{1,16}){0,8}L([^;\s\"]{1,512});")
 _CONST = re.compile(r"const-string(?:/jumbo)?[ \t]{1,16}[vp][0-9]{1,5}[ \t]{0,16},[ \t]{0,16}")
 _STRING_TAG = re.compile(r"<string(?=[\s/>])")
-# user:password@host without its scheme, which no URL rule sees
-_USERPASS = re.compile(r"(?<![\w.%+-])[\w.%+-]{1,64}:[^\s/:@\"'<>]{1,256}@(?=[\w\[])")
-_ASSIGNED = re.compile(r"(?<![A-Za-z0-9_.<-])([A-Za-z0-9_.-]{1,200})([ \t]{0,4}[=:][ \t]{0,4})(?!<)[^\s\"'&;,<>/]{1,2048}")
+_NAME = re.compile(r"[\w.$:<>-]{1,120}")  # a string of a rea result that is kept as it is
+# a key of a rea result whose number or boolean is a count or a time, not the credential it is named after
+_COUNT_WORDS = frozenset(("count", "total", "num", "number", "size", "length", "len", "timeout", "ttl", "expiry",
+                          "expires", "expiration", "age", "time", "duration", "seconds", "ms", "interval", "limit",
+                          "max", "min", "retries"))
+_PLURALS = frozenset(("tokens", "secrets", "passwords", "cookies", "sessions", "credentials"))
+_HEADERS = frozenset(("header", "headers", "cookie", "cookies"))
 _IDENTIFIER = re.compile(r"[\w.$-]{1,512}")
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,63}")
 _HOST = re.compile(r"[\w.*-]{1,255}|\[[0-9A-Fa-f:.]{2,45}\]")
@@ -61,7 +61,65 @@ _LINK = ("scheme", "host", "path", "pathPrefix", "pathPattern")
 _YML = re.compile(r"(minSdkVersion|targetSdkVersion|versionCode|versionName):([^\r\n]{0,200})")
 
 
-# ------------------------------------------------------------------------------------------------ text
+# ------------------------------------------------------------------------------------------------ text rules
+# The same in capture.py and importers.py, which may not import each other (contract 1.2: one rank); a test compares
+# the two copies.
+
+# user:password@host without its scheme, which no URL rule sees
+_USERPASS = re.compile(r"(?<![\w.%+-])[\w.%+-]{1,64}:[^\s/:@\"'<>]{1,256}@(?=[\w\[])")
+# a name and the ':' or '=' after it
+_ASSIGNED = re.compile(r"(?<![A-Za-z0-9_.<-])([A-Za-z0-9_.-]{1,200})([\"'\])]{0,3}[^\S\n]{0,4}[:=][^\S\n]{0,4})")
+_WORDS = frozenset(("pass", "passcode", "passphrase", "pin", "otp", "sid", "auth"))  # credential names as whole words
+_CAMEL = re.compile(r"[A-Z]{1,64}(?![a-z])|[A-Z]?[a-z]{1,64}|[0-9]{1,64}")  # the words of a name
+# a path of a computer: a drive, a UNC or device path, a file: URL, a rooted folder of users or of the system
+_FOREIGN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z](?::[\\/]|%3[Aa](?:[\\/]|%2[Ff]|%5[Cc]))"
+                      r"|\\\\[A-Za-z0-9_.?$-]{1,255}\\"
+                      r"|(?<![A-Za-z0-9])file:/{1,3}"
+                      r"|(?<![A-Za-z0-9_])Users\\"
+                      r"|(?<![\w.])(?:/[A-Za-z]|/mnt/[a-z]|/cygdrive/[a-z]|/usr|/export)?/(?:home|Users|root|var|tmp"
+                      r"|private|mnt|opt|srv|Volumes)/")
+_PATH_END = re.compile(r"[\"'`<>|\r\n]")
+# a path segment that is itself a token: 20 or more base64url characters, or <letters><digits>:<20 or more of them>
+_TOKEN_SEGMENT = re.compile(r"[A-Za-z0-9_-]{20,}|[A-Za-z]{1,40}[0-9]{1,40}:[A-Za-z0-9_-]{20,}")
+
+
+class _Long(float):
+    """A number too long to be held (a very long one is slow to convert on Python 3.10): a number all the same, with
+    its text kept so that nothing is made up in its place."""
+
+    def __new__(cls, text):
+        number = super().__new__(cls, 0)
+        number.text = text
+        return number
+
+
+def _int(text):
+    return int(text) if len(text) <= 30 else _Long(text)
+
+
+def _float(text):
+    return float(text) if len(text) <= 100 else _Long(text)
+
+
+def credential_name(name):
+    """True when a value under this name is a credential: a name of the shared mask (password, token, cookie, ...) or
+    one of the short words, as a whole word of the name."""
+    words = _CAMEL.findall(name)
+    probe = "_".join(words) + '="x"'  # the words alone: an address or a URL in a key is not a credential name
+    return jsscan.mask(probe) != probe or any(word.lower() in _WORDS for word in words)
+
+
+def hide_assigned(text):
+    """text with everything after a credential name and ':' or '=' replaced, to the end of its line, and with the user
+    and password of a URL written without its scheme replaced."""
+    lines = _USERPASS.sub("<redacted>@", text).split("\n")
+    for i, line in enumerate(lines):
+        for found in _ASSIGNED.finditer(line):
+            if found.end() < len(line) and credential_name(found.group(1)):
+                lines[i] = line[:found.end()] + "<redacted>"
+                break
+    return "\n".join(lines)
+
 
 def hide_paths(text):
     """text with every absolute path of a computer replaced by <path>, up to the end of its line or quote (a user name
@@ -77,14 +135,18 @@ def hide_paths(text):
         pos = stop
 
 
-def hide_assigned(text):
-    """text with the value of a bare `password=...` or `token: ...` replaced; jsscan.mask covers the quoted ones."""
-    def keep(found):
-        probe = found.group(1) + '="x"'
-        return found.group(0) if jsscan.mask(probe) == probe else found.group(1) + found.group(2) + "<redacted>"
+def secret_segment(segment):
+    """True for a path segment that is itself a token (a webhook or bot URL is a credential): {id} in a key."""
+    return _TOKEN_SEGMENT.fullmatch(segment) is not None
 
-    return _ASSIGNED.sub(keep, _USERPASS.sub("<redacted>@", text))
 
+def _looks_encoded(text):
+    """A long run of the base64 alphabet with upper case, lower case and digits: key material, never a name."""
+    return (len(text) >= 40 and all(c.isascii() and (c.isalnum() or c in "+/=") for c in text)
+            and any(c.isdigit() for c in text) and any(c.isupper() for c in text) and any(c.islower() for c in text))
+
+
+# ------------------------------------------------------------------------------------------------ text
 
 def _no_files(path):
     """A development server's /@fs/ names a file of its computer: nothing after it is kept."""
@@ -115,12 +177,6 @@ def _url(text):
     return f"{scheme.lower()}://{host}" + hide_paths(keys.path_template(path, concrete=True))
 
 
-def _looks_encoded(text):
-    """A long run of the base64 alphabet with upper case, lower case and digits: key material, not a name."""
-    return (len(text) >= 40 and all(c.isascii() and (c.isalnum() or c in "+/=") for c in text)
-            and any(c.isdigit() for c in text) and any(c.isupper() for c in text) and any(c.islower() for c in text))
-
-
 def clean(value):
     """A foreign string as stored. Secrets are found on the whole string before anything is changed or cut."""
     if len(value) > STRING_MAX:
@@ -130,7 +186,8 @@ def clean(value):
         return "<encoded text not stored>"
     url = _url(safety.scrub(text)[0])  # a URL alone loses its user part and query by being taken apart
     if url is None:
-        url = hide_paths(safety.scrub(jsscan.mask(text))[0])  # mask() covers whole a secret
+        url = safety.one_line(safety.scrub(jsscan.mask(text))[0])  # mask() covers whole a secret; one line first
+        url = hide_paths(url)
     return hide_assigned(url)
 
 
@@ -141,19 +198,28 @@ def _label(value, most=300):
     return safety.one_line(clean(value))[:most] or None
 
 
-def _credential_key(key):
-    """True when a value under this key is a credential by the shared mask's names (password, token, ...)."""
-    probe = key + '="x"'
-    return jsscan.mask(probe) != probe
+def _words(key):
+    return [word.lower() for word in _CAMEL.findall(key)]
+
+
+def _counted(key, value):
+    """True when value may stay under a credential-like key: a number or boolean that counts or times something."""
+    if not isinstance(value, (int, float)):
+        return False
+    words = _words(key)
+    return any(w in _COUNT_WORDS for w in words) or bool(words) and words[-1] in _PLURALS
 
 
 class _Result:
-    """A cut, cleaned copy of a rea normalized_result: only as much as data can hold, in the order of the trim
-    (object keys sorted, list items in order)."""
+    """A cut copy of a rea normalized_result, as much as data can hold, in the order of the trim (object keys sorted,
+    list items in order). No value of unknown meaning is stored as free text: numbers, booleans, null, names, digests,
+    addresses and URLs (host and path template) are kept, any other string is its length; under a credential name
+    everything is replaced."""
 
     def __init__(self, budget, room=ROOM):
         self.budget, self.room = budget, room
         self.cut = False
+        self.replaced = False
         self.dropped = 0      # keys that held a secret
         self.key_open = False  # inside a private-key block that runs over several strings
         self.seen = 0
@@ -165,8 +231,8 @@ class _Result:
             self.key_open = True
 
     def text(self, value):
+        """A line of a limitation: free text, cleaned (the only place a foreign sentence is kept)."""
         if len(value) > STRING_MAX:
-            self.cut = True
             self.budget.check_time()
             return "<long text not stored>"
         if self.key_open:
@@ -174,18 +240,44 @@ class _Result:
                 self.key_open = False
             return safety.PLACEHOLDER
         self.opens_key(value)
-        out = clean(value)
-        if len(out) > max(self.room, 0):
+        return clean(value)
+
+    def name(self, value):
+        """A string of the result as stored: a name, a URL or its length."""
+        if len(value) > STRING_MAX:
             self.cut = True
-            out = safety.final(out[:max(self.room, 0)])
+            self.budget.check_time()
+            out = "<long text not stored>"
+        elif self.key_open:
+            if "-----END " in value:
+                self.key_open = False
+            out = safety.PLACEHOLDER
+        else:
+            self.opens_key(value)
+            out = safety.clean_text(value)
+            scrubbed = safety.scrub(out)[0]
+            url = _url(scrubbed)
+            if url is not None:
+                out = hide_assigned(url)
+            elif _looks_encoded(scrubbed):
+                out = "<encoded text not stored>"
+            elif _NAME.fullmatch(scrubbed) and hide_assigned(scrubbed) == scrubbed:
+                out = scrubbed
+            else:
+                out = f"<text:{len(value)} chars>"
+        if out != value:
+            self.replaced = True
         return out
 
-    def walk(self, v, depth=0):
+    def walk(self, v, depth=0, headed=False):
         self.seen += 1
         if not self.seen % 64:
             self.budget.check_time()
         if isinstance(v, str):
-            out = self.text(v)
+            out = self.name(v)
+            if len(out) > max(self.room, 0):
+                self.cut = True
+                out = safety.final(out[:max(self.room, 0)])
             self.room -= len(out) + 3
             return out
         if isinstance(v, (dict, list)):
@@ -199,35 +291,45 @@ class _Result:
                     if self.room <= 0:
                         self.cut = True
                         break
-                    out.append(self.walk(item, depth + 1))
+                    out.append(self.walk(item, depth + 1, headed))
                 return out
-            out = {}
-            for i, key in enumerate(sorted(v)):
-                if not i % 64:
-                    self.budget.check_time()
-                if self.room <= 0:
-                    self.cut = True
-                    break
-                if len(key) > 200:
-                    self.cut = True
-                    continue
-                if self.key_open or safety.scrub(safety.clean_text(key))[1]:
-                    self.opens_key(key)
-                    self.dropped += 1
-                    continue
-                name = clean(key)
-                self.room -= len(name) + 4
-                if name in out:
-                    self.dropped += 1
-                    continue
-                if _credential_key(name) and isinstance(v[key], (str, int, float)) and not isinstance(v[key], bool):
-                    out[name] = "<redacted>"
-                    self.room -= 12
-                    continue
-                out[name] = self.walk(v[key], depth + 1)
-            return out
+            return self.object(v, depth, headed)
         self.room -= 8
+        if isinstance(v, _Long):
+            self.replaced = True
+            return f"<number:{sum(c.isdigit() for c in v.text)} digits>"
         return v
+
+    def object(self, v, depth, headed):
+        named = any(isinstance(v.get(k), str) and credential_name(v[k][:200]) for k in ("name", "key"))
+        out, repeats = {}, {}
+        for i, key in enumerate(sorted(v)):
+            if not i % 64:
+                self.budget.check_time()
+            if self.room <= 0:
+                self.cut = True
+                break
+            if len(key) > 200:
+                self.cut = True
+                continue
+            if self.key_open or safety.scrub(safety.clean_text(key))[1]:
+                self.opens_key(key)
+                self.dropped += 1
+                continue
+            name = plain = self.name(key)
+            while name in out:  # two keys of one length: both are kept
+                repeats[plain] = repeats.get(plain, 1) + 1
+                name = f"{plain}#{repeats[plain]}"
+            self.room -= len(name) + 4
+            value = v[key]
+            hidden = credential_name(key) or (key.lower() == "value" and (headed or named))
+            if hidden and value is not None and not _counted(key, value):
+                out[name] = "<redacted>"
+                self.replaced = True
+                self.room -= 12
+                continue
+            out[name] = self.walk(value, depth + 1, headed or any(w in _HEADERS for w in _words(key)))
+        return out
 
 
 def _compact(value):
@@ -235,14 +337,6 @@ def _compact(value):
 
 
 # ------------------------------------------------------------------------------------------------ files
-
-def _int(text):
-    return int(text) if len(text) <= 30 else 0.0  # a very long integer is slow to convert on Python 3.10
-
-
-def _float(text):
-    return float(text) if len(text) <= 100 else 0.0
-
 
 def _found(em, text):
     """The names of the secrets of a text, one per match. A large text is taken in pieces, each ending at a quote or a
@@ -455,6 +549,8 @@ class _Rea(_Lane):
             if x:
                 kept.append(x)
         claim = f"rea {operation} on {name}: {_compact(body['result'])}"
+        if result.replaced:
+            lims.append(REPLACED)
         return {"kind": "rea." + core.slug(operation), "key": f"{operation}:{rendered or name}", "claim": claim[:1000],
                 "basis": basis, "artifact": name, "path": path, "offset": offset, "digest": digest, "data": body,
                 "limitations": kept + [NOTE] + lims + ([evidence.DATA_TRIMMED] if result.cut else [])}

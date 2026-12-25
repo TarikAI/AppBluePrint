@@ -48,6 +48,7 @@ NOT_JSON = "body not parseable as JSON; not shaped"
 TOO_DEEP = "body nested deeper than the parser allows; not shaped"
 NOT_BASE64 = "body not valid base64; not shaped"
 NO_LABEL = "a label of this step was not stored"
+REPLACED_LABEL = "part of a label of this step held a credential or a path and was replaced"
 NO_QUERY = "some query names were not recorded"
 NO_KEYS = "some keys were not recorded"
 SOME_LEFT = "some requests or steps were not read; counts and shapes may be incomplete"
@@ -55,9 +56,6 @@ MANY_KEYS = "more than 50 keys in an object; the rest not read"
 STOPPED = "the reading stopped early; what was not yet read is missing from this study"
 TYPED_HOST = "the host held a typed value; it is stored as {host}"
 MANY_VALUES = "over 500 distinct typed values: labels, path segments, query names and key names were not stored"
-# user:password@host without its scheme, which no URL rule sees
-_USERPASS = re.compile(r"(?<![\w.%+-])[\w.%+-]{1,64}:[^\s/:@\"'<>]{1,256}@(?=[\w\[])")
-_ASSIGNED = re.compile(r"(?<![A-Za-z0-9_.<-])([A-Za-z0-9_.-]{1,200})([ \t]{0,4}[=:][ \t]{0,4})(?!<)[^\s\"'&;,<>/]{1,2048}")
 # a key or a query name that is a path of a computer (a file listing may use them)
 _PATHLIKE = re.compile(r"\\|^[A-Za-z]:/|/(?:home|Users|root|var|tmp|private|mnt|opt|srv|Volumes)/")
 _SCHEMES = {"http": "http", "https": "https", "ws": "http", "wss": "https"}  # the same default ports
@@ -107,15 +105,92 @@ SKELETON = {
 }
 
 
-# ------------------------------------------------------------------------------------------------ JSON
+# ------------------------------------------------------------------------------------------------ text rules
+# The same in capture.py and importers.py, which may not import each other (contract 1.2: one rank); a test compares
+# the two copies.
+
+# user:password@host without its scheme, which no URL rule sees
+_USERPASS = re.compile(r"(?<![\w.%+-])[\w.%+-]{1,64}:[^\s/:@\"'<>]{1,256}@(?=[\w\[])")
+# a name and the ':' or '=' after it
+_ASSIGNED = re.compile(r"(?<![A-Za-z0-9_.<-])([A-Za-z0-9_.-]{1,200})([\"'\])]{0,3}[^\S\n]{0,4}[:=][^\S\n]{0,4})")
+_WORDS = frozenset(("pass", "passcode", "passphrase", "pin", "otp", "sid", "auth"))  # credential names as whole words
+_CAMEL = re.compile(r"[A-Z]{1,64}(?![a-z])|[A-Z]?[a-z]{1,64}|[0-9]{1,64}")  # the words of a name
+# a path of a computer: a drive, a UNC or device path, a file: URL, a rooted folder of users or of the system
+_FOREIGN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z](?::[\\/]|%3[Aa](?:[\\/]|%2[Ff]|%5[Cc]))"
+                      r"|\\\\[A-Za-z0-9_.?$-]{1,255}\\"
+                      r"|(?<![A-Za-z0-9])file:/{1,3}"
+                      r"|(?<![A-Za-z0-9_])Users\\"
+                      r"|(?<![\w.])(?:/[A-Za-z]|/mnt/[a-z]|/cygdrive/[a-z]|/usr|/export)?/(?:home|Users|root|var|tmp"
+                      r"|private|mnt|opt|srv|Volumes)/")
+_PATH_END = re.compile(r"[\"'`<>|\r\n]")
+# a path segment that is itself a token: 20 or more base64url characters, or <letters><digits>:<20 or more of them>
+_TOKEN_SEGMENT = re.compile(r"[A-Za-z0-9_-]{20,}|[A-Za-z]{1,40}[0-9]{1,40}:[A-Za-z0-9_-]{20,}")
+
+
+class _Long(float):
+    """A number too long to be held (a very long one is slow to convert on Python 3.10): a number all the same, with
+    its text kept so that nothing is made up in its place."""
+
+    def __new__(cls, text):
+        number = super().__new__(cls, 0)
+        number.text = text
+        return number
+
 
 def _int(text):
-    return int(text) if len(text) <= 30 else 0.0  # a very long integer is slow to convert on Python 3.10
+    return int(text) if len(text) <= 30 else _Long(text)
 
 
 def _float(text):
-    return float(text) if len(text) <= 100 else 0.0
+    return float(text) if len(text) <= 100 else _Long(text)
 
+
+def credential_name(name):
+    """True when a value under this name is a credential: a name of the shared mask (password, token, cookie, ...) or
+    one of the short words, as a whole word of the name."""
+    words = _CAMEL.findall(name)
+    probe = "_".join(words) + '="x"'  # the words alone: an address or a URL in a key is not a credential name
+    return jsscan.mask(probe) != probe or any(word.lower() in _WORDS for word in words)
+
+
+def hide_assigned(text):
+    """text with everything after a credential name and ':' or '=' replaced, to the end of its line, and with the user
+    and password of a URL written without its scheme replaced."""
+    lines = _USERPASS.sub("<redacted>@", text).split("\n")
+    for i, line in enumerate(lines):
+        for found in _ASSIGNED.finditer(line):
+            if found.end() < len(line) and credential_name(found.group(1)):
+                lines[i] = line[:found.end()] + "<redacted>"
+                break
+    return "\n".join(lines)
+
+
+def hide_paths(text):
+    """text with every absolute path of a computer replaced by <path>, up to the end of its line or quote (a user name
+    may hold spaces)."""
+    parts, pos = [], 0
+    while True:
+        m = _FOREIGN.search(text, pos)
+        if m is None:
+            return "".join(parts) + text[pos:] if parts else text
+        end = _PATH_END.search(text, m.end())
+        stop = end.start() if end else len(text)
+        parts += [text[pos:m.start()], "<path>"]
+        pos = stop
+
+
+def secret_segment(segment):
+    """True for a path segment that is itself a token (a webhook or bot URL is a credential): {id} in a key."""
+    return _TOKEN_SEGMENT.fullmatch(segment) is not None
+
+
+def _looks_encoded(text):
+    """A long run of the base64 alphabet with upper case, lower case and digits: key material, never a name."""
+    return (len(text) >= 40 and all(c.isascii() and (c.isalnum() or c in "+/=") for c in text)
+            and any(c.isdigit() for c in text) and any(c.isupper() for c in text) and any(c.islower() for c in text))
+
+
+# ------------------------------------------------------------------------------------------------ JSON
 
 def _parse(text):
     return json.loads(text, parse_int=_int, parse_float=_float)
@@ -141,15 +216,6 @@ def _document(data):
 
 
 # ------------------------------------------------------------------------------------------------ what is stored
-
-def hide_assigned(text):
-    """text with the value of a bare `password=...` or `token: ...` replaced; jsscan.mask covers the quoted ones."""
-    def keep(found):
-        probe = found.group(1) + '="x"'
-        return found.group(0) if jsscan.mask(probe) == probe else found.group(1) + found.group(2) + "<redacted>"
-
-    return _ASSIGNED.sub(keep, _USERPASS.sub("<redacted>@", text))
-
 
 def _low(text):
     """Lower case without moving any offset (a character whose lower case is longer stays)."""
@@ -235,6 +301,8 @@ class _Typed:
 
 def _typed_text(value):
     """What was typed, as text, or None when it has no length to speak of."""
+    if isinstance(value, _Long):
+        return value.text
     if isinstance(value, str):
         return value
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -276,12 +344,6 @@ def _is_id(name):
         any(c.isdigit() for c in name) or all(c in "abcdefABCDEF" for c in name))
 
 
-def _looks_encoded(text):
-    """A long run of the base64 alphabet with upper case, lower case and digits: key material, never a label."""
-    return (len(text) >= 40 and all(c.isascii() and (c.isalnum() or c in "+/=") for c in text)
-            and any(c.isdigit() for c in text) and any(c.isupper() for c in text) and any(c.islower() for c in text))
-
-
 class _Flow:
     """What one capture study keeps: the typed values (to take out of every other text), counts for the notes, the
     aggregated requests."""
@@ -292,6 +354,7 @@ class _Flow:
         self.typed = _Typed()
         self.many = False
         self.unlabelled = 0  # labels not stored
+        self.replaced = 0    # labels stored with part of them replaced
         self.unnamed = 0     # query names not stored
 
     def learn(self, steps):
@@ -397,7 +460,10 @@ class _Flow:
         text = self.untype(text)
         if text is None:
             return None
-        return safety.one_line(redact(hide_assigned(text))) or None
+        kept = hide_assigned(hide_paths(text))
+        if kept != text or "<secret:" in kept or "****" in kept:
+            self.replaced += 1
+        return safety.one_line(redact(kept)) or None
 
     def url(self, url):
         """(host, path template, query names) of an http or websocket URL; None when it is not one; "" when it is one
@@ -713,7 +779,7 @@ def _steps(em, flow, steps, requests, digest, replaced):
         numbers.add(n)
         lims = list(base) + ([MANY_VALUES] if flow.many else [])
         lims += _step_requests(em, flow, step.get("requests"), requests)
-        unlabelled = flow.unlabelled
+        unlabelled, hidden = flow.unlabelled, flow.replaced
         screen = flow.label(step.get("screen"))
         value = _marker(step["value"]) if step.get("value") is not None else None
         if action == "navigate":
@@ -728,6 +794,8 @@ def _steps(em, flow, steps, requests, digest, replaced):
             what = flow.label(step.get("target")) or ""
         if flow.unlabelled > unlabelled:
             lims.append(NO_LABEL)
+        if flow.replaced > hidden:
+            lims.append(REPLACED_LABEL)
         key = f"{n} {action} {what}".rstrip()
         if action == "type":
             claim = f"types {value or '<typed>'}" + (f" into {what}" if what else "")
