@@ -247,7 +247,12 @@ class AxmlTest(unittest.TestCase):
             self.assertEqual(got[0][2], {"a": text})
 
     def test_an_empty_attribute_name_is_found_by_its_id(self):
-        for number, name in axml.ATTRIBUTE_IDS.items():
+        table = {"name": 0x01010003, "label": 0x01010001, "permission": 0x01010006, "exported": 0x01010010,
+                 "scheme": 0x01010027, "host": 0x01010028, "path": 0x0101002A, "pathPrefix": 0x0101002B,
+                 "pathPattern": 0x0101002C, "minSdkVersion": 0x0101020C, "versionCode": 0x0101021B,
+                 "versionName": 0x0101021C, "targetSdkVersion": 0x01010270}  # the 13 rows of contract 6.7
+        self.assertEqual(axml.ATTRIBUTE_IDS, {number: name for name, number in table.items()})
+        for name, number in table.items():
             got = axml.parse(A.make_axml([(0, "manifest", {f"android:@0x{number:08x}": "x"})]))
             self.assertEqual(got[0][2], {"android:" + name: "x"})
             self.assertEqual(A.RES_IDS[name], number)
@@ -282,6 +287,8 @@ class AxmlTest(unittest.TestCase):
             "attributes past the element": document(pool(), element(count=2), END),
             "narrow attributes": document(pool(), element(attrs=[(0, 1, 1, 8, 0, 3, 1)], width=8), END),
             "a short element": document(pool(), chunk(0x0102, b"\0" * 8, 16), END),
+            "one string id more than the chunk holds": document(chunk(1, struct.pack("<6I", 2, 0, 0x100, 28, 0, 0), 28),
+                                                                good, END),
             "string past the pool": document(pool(offsets=[0, 5000]), element(1), END),
             "string ids past the pool": document(chunk(1, struct.pack("<5I", 9999, 0, 0x100, 28, 0), 28), good, END),
             "the string after the last": document(pool(offsets=[4, 4], body=b"\0\0\0\0\1\1m\0"), element(2), END),
@@ -304,6 +311,10 @@ class AxmlTest(unittest.TestCase):
                      document(pool(offsets=[0], body=b"\x08\x08manifest"), element(), END)):
             self.assertEqual(axml.read(data), ([(0, "manifest", {})], []))
 
+    def test_a_pool_that_ends_with_its_table(self):
+        table = chunk(1, struct.pack("<6I", 2, 0, 0x100, 28, 0, 4) + b"\1\1m\0", 28)  # its second entry is the text
+        self.assertEqual(axml.parse(document(table, element(), END))[0][1], "m")
+
     def test_a_chunk_before_the_pool_is_passed_over(self):
         self.assertEqual(axml.parse(document(chunk(0x7777, b"\0" * 40), pool(), element(), END))[0][1], "manifest")
         got = document(chunk(1, struct.pack("<6I", 1, 0, 0x100, 28 + 4, 0, 0) + b"\1\1m\0", 28), element(), END)
@@ -323,6 +334,9 @@ class AxmlTest(unittest.TestCase):
         got, limitations = axml.read(document(strings, ids, element(1, rows), END))
         self.assertEqual((got[0][2], limitations), ({"android:name": "manifest", "{urn:x}name": "manifest",
                                                      "manifest": "manifest"}, []))
+        two = chunk(0x0180, struct.pack("<II", 0x01010003, 0x01010028))
+        got = axml.read(document(pool(("manifest", "")), two, element(0, [(n, 1, 0, 8, 0, 3, 0)]), END))[0]
+        self.assertEqual(got[0][2], {"android:host": "manifest"})
         strings = pool(("manifest", ""))
         got, limitations = axml.read(document(strings, ids, element(0, [(n, 1, 0, 8, 0, 3, 0)]), END))
         self.assertEqual((got[0][2], len(limitations)), ({}, 1))
@@ -538,7 +552,8 @@ class DexTest(unittest.TestCase):
         for name, data in bad.items():
             with self.subTest(name), self.assertRaises(ValueError):
                 dex.strings(data)
-        for name, data in {"type index": changed(0x74, 7), "types in the header": changed(0x44, 0x2C), "no end": raw_dex([b"\1a"], [0]),
+        for name, data in {"type index": changed(0x74, 7), "the index after the last": raw_dex(
+                [b"\1a\0"], [1, 0x7C]), "types in the header": changed(0x44, 0x2C), "no end": raw_dex([b"\1a"], [0]),
                            "endless length": raw_dex([b"\x80" * 6 + b"\0"], [0])}.items():
             with self.subTest(name), self.assertRaises(ValueError):
                 dex.types(data)
@@ -555,6 +570,14 @@ class DexTest(unittest.TestCase):
         self.assertEqual(dex.strings(same), ["abc"] * 50)
         with self.assertRaises(ValueError):
             dex.strings(raw_dex([b"\1" * 500 + b"\0"], offsets=range(400)))
+
+    def test_strings_together_are_no_longer_than_the_file(self):
+        body = b"\1" * 200 + b"\0"                        # two strings that end together: 201 bytes, and
+        size = 0x70 + 2 * 4 + len(body)
+        rest = size - 201
+        self.assertEqual(len(dex.strings(raw_dex([body], offsets=[0, 201 - rest]))), 2)     # all the file has
+        with self.assertRaises(ValueError):
+            dex.strings(raw_dex([body], offsets=[0, 200 - rest]))                           # one byte more
 
     def test_only_wanted_strings_are_decoded(self):
         texts = [b"\1https://a.test/x\0", b"\1other\0", b"\1https://" + b"a" * 99 + b"\0", b"\1Lio/sentry/A;\0",
@@ -871,6 +894,83 @@ class FactsTest(Project):
         records, coverage = self.lane(apk(files={BUNDLE: 'a=`/api/${b+`${c}`}/x`;d="/api/d"'}))
         self.assertEqual(list(facts(records)["mobile.endpoint"]), ["/api/d"])  # a template inside a template
         self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["url"].format(1)])
+
+    def test_a_url_with_a_password_is_kept_without_its_user(self):
+        url, aws = "https://u:" + "planted-url-pw@h.test/q?x=1", SECRETS["aws-key"]  # scan-private: allow
+        records, coverage = self.lane(apk(strings=[url, f"https://{aws}:x@g.test/", f"https://u:x@h.test/{aws}"], types=[]))  # scan-private: allow
+        self.assertEqual(facts(records)["mobile.endpoint"], {"https://h.test/q": {"from": "dex"}})
+        self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["secret"].format(2)])
+        text = f'a="{url}";b=`https://u:planted-url-pw@h.test/${{i}}`;c="https://{aws}:x@g.test/";'  # scan-private: allow
+        records, coverage = self.lane(apk(files={BUNDLE: text}))
+        got = by_key(records, "mobile.endpoint")
+        self.assertEqual(sorted(got), ["https://h.test/q", "https://h.test/{i}"])
+        self.assertRegex(got["https://h.test/q"]["source"]["excerpt"], r"^.https://[^ ]*/q")
+        self.assertNotIn("planted", json.dumps([records, coverage]))
+        self.assertIn(mobile.LEFT_OUT["secret"].format(1), coverage["notes"])
+        want = {"aws-key"} | {"url-password"} & set(safety.SECRET_PATTERNS)
+        self.assertEqual({k.split("@")[0] for k in facts(records)["secret.embedded"]}, want)
+
+    WEB = 'fetch("/api/x");k="' + FT.SECRETS["aws-key"] + '"'
+
+    def test_web_assets_of_android_apps(self):
+        files = {"assets/public/a.js": self.WEB, "assets/www/b/c.MJS": 'x="/api/y"', "assets/public/a.js.map": self.WEB,
+                 "assets/public/index.html": "<script>x=1</script>", "assets/www/b.HTM": "", "assets/public/x.css": self.WEB,
+                 "assets/other/d.js": self.WEB, "assets/capacitor.config.json": '{"k":"' + FT.SECRETS["aws-key"] + '","u":"/api/z"}'}
+        for make, base in ((lambda f: apk(files=f), ""), (lambda f: A.aab_bytes(A.SNAGDESK_MANIFEST, None, None, f), "more/")):
+            records, coverage = self.lane(make({base + k: v for k, v in files.items()}))
+            got = facts(records)
+            self.assertEqual(sorted(got["mobile.endpoint"]), ["/api/x", "/api/y"])
+            self.assertEqual(sorted(got["secret.embedded"]), [f"aws-key@{base}assets/capacitor.config.json",
+                                                              f"aws-key@{base}assets/public/a.js"])
+            self.assertIn("ANY /api/x", got["web.api-call"])
+            self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["html"].format(2)])
+            for key in ("capacitor", "cordova"):
+                r = by_key(records, "mobile.framework")[key]
+                self.assertEqual((r["source"]["digest"], r["limitations"]), (None, [NAME_ONLY]))
+
+    def test_web_assets_of_ios_apps(self):
+        plain = {APP + "Info.plist": plistlib.dumps(A.IPA_INFO), APP + "public/a.js": self.WEB, APP + "www/b.js": 'x="/api/y"',
+                 APP + "x/public/c.js": self.WEB, APP + "public/i.html": "", "Payload/Other.app/public/d.js": self.WEB}
+        for marks, frameworks in (((), []), (("capacitor.config.json",), ["capacitor"]), (("config.xml",), ["cordova"]),
+                                  (("capacitor.config.json", "config.xml"), ["capacitor", "cordova"]),
+                                  (("x/config.xml",), [])):
+            records, coverage = self.lane(stored_zip({**plain, **{APP + m: self.WEB for m in marks}}))
+            got = facts(records)
+            self.assertEqual(sorted(got.get("mobile.framework", {})), frameworks)
+            self.assertEqual(sorted(got.get("mobile.endpoint", {}))[:-1], ["/api/x", "/api/y"] if frameworks else [])
+            self.assertEqual(coverage["notes"], [mobile.LEFT_OUT["html"].format(1)] if frameworks else [])
+            want = [f"aws-key@{APP}capacitor.config.json"] * ("capacitor" in frameworks) + [
+                f"aws-key@{APP}public/a.js"] * bool(frameworks)
+            self.assertEqual(sorted(got.get("secret.embedded", {})), want)
+        no_www = {k: v for k, v in plain.items() if "/www/" not in k}
+        records, _ = self.lane(stored_zip({**no_www, APP + "config.xml": ""}))
+        self.assertNotIn("mobile.framework", facts(records))
+        self.assertIn("/api/x", facts(records)["mobile.endpoint"])
+
+    def test_web_assets_have_the_limits_of_a_bundle(self):
+        name = "assets/www/a.js"
+        _, coverage = self.lane(apk(files={name: "x" * 5001}), textBytes=5000)
+        self.assertEqual(coverage["skipped"], {"too-large": 1})
+        self.assertEqual(coverage["notes"], [mobile.UNREAD.format("a JavaScript bundle", "it is larger than 5,000 bytes",
+                                                                  mobile.JS_LOSS)])
+        self.assertEqual(self.lane(apk(files={name: "x" * 5000}), textBytes=5000)[1]["skipped"], {})
+        with mock.patch.object(mobile, "HINTS_MAX", 3):
+            for path in (name, "assets/capacitor.config.json"):
+                _, coverage = self.lane(apk(files={path: "AKIA" * 4}))
+                self.assertEqual(coverage["skipped"], {"limit": 1})
+        key = SECRETS["private-key"].split("\n")
+        records, _ = self.lane(apk(files={name: "\n".join([key[0], '"/api/no"'] + key[1:]) + '\nx="/api/ok"'}))
+        self.assertEqual(list(facts(records)["mobile.endpoint"]), ["/api/ok"])
+        files = {f"assets/www/{i}.js": f'fetch("/api/p{i}")' for i in range(4)}
+        for most, notes in ((4, 0), (3, 1)):
+            with mock.patch.object(mobile, "WEB_FILES_MAX", most):
+                records, coverage = self.lane(apk(files=files))
+            self.assertEqual(sorted(facts(records)["mobile.endpoint"]), [f"/api/p{i}" for i in range(most)])
+            self.assertEqual(len(coverage["notes"]), notes)
+            web = [r for r in records if r["source"]["digest"] and r["source"]["path"].endswith(".js")]
+            self.assertEqual(len(web), 2 * most)
+            self.assertEqual({(r["coverage"], tuple(r["limitations"])) for r in web},
+                             {("partial", (mobile.WEB_CUT,)) if notes else ("complete", ())})
 
     def test_coverage_of_what_was_not_read_completely(self):
         good = A.make_dex(A.SNAGDESK_STRINGS, A.SNAGDESK_TYPES)
@@ -1471,7 +1571,7 @@ class WrongTypeSweepTest(Project):
         source = OWN_SOURCES[0].read_text(encoding="utf-8")
         read = set(re.findall(r'\.get\("([A-Za-z.-]+)"', source))
         self.assertGreater(len(read), 10)
-        self.assertEqual(read - seen, set())
+        self.assertEqual(read - seen, {"public", "www", "capacitor.config.json"})  # these are names of members
         self.assertGreater(count, 300)
 
     def test_a_bundle_id_is_text(self):
@@ -1544,11 +1644,12 @@ class LimitsTest(Project):
         return stored_zip({AXML: A.make_axml(A.SNAGDESK_MANIFEST), member: data})
 
     def test_texts_that_are_slow_to_scrub(self):
-        n = 30 * safety.MIB
+        n = 16 * safety.MIB
         for piece in (".eyJ", "AKIA", "-----BEGIN PRIVATE KEY-----\n", "eyJ" + "a" * 26 + ".eyJ" + "b" * 40 + " "):  # scan-private: allow
             _, coverage, stopped = self.bounded(self.big(BUNDLE, (piece * (n // len(piece))).encode()))
             self.assertEqual((coverage["skipped"], stopped), ({"limit": 1}, None))
-            self.assertIn("beginnings of credentials", " ".join(coverage["notes"]))
+            self.assertEqual(coverage["notes"], ["a JavaScript bundle was not read: it holds too many beginnings of "
+                                                 "credentials; secrets, endpoints and routes in it are not reported"])
         _, coverage, _ = self.bounded(self.big(BUNDLE, b"a" * (n // 2) + b".eyJ" + b"a" * 9))
         self.assertEqual(coverage["skipped"], {"limit": 1})
         _, coverage, _ = self.bounded(self.big(BUNDLE, b"a.eyJ" + b"a" * (n // 2)))
@@ -1556,6 +1657,28 @@ class LimitsTest(Project):
         records, coverage, _ = self.bounded(self.big(BUNDLE, b'x="' + FT.SECRETS["jwt"].encode() * 3 + b'"'))
         self.assertEqual(coverage["skipped"], {})
         self.assertIn("secret.embedded", facts(records))
+
+    def test_a_bundle_that_is_too_large_has_too_many_lines_or_endpoints(self):
+        def note(why):
+            return mobile.UNREAD.format("a JavaScript bundle", why, mobile.JS_LOSS)
+        text = b'x="/api/a";' + b"a" * (mobile.BUNDLE_MAX - 11)
+        records, coverage, _ = run_lane(self.put("a.apk", self.big(BUNDLE, text)))
+        self.assertIn("/api/a", facts(records)["mobile.endpoint"])
+        self.assertEqual(coverage["skipped"], {})
+        records, coverage, _ = run_lane(self.put("a.apk", self.big(BUNDLE, text + b"a")))
+        self.assertEqual((coverage["skipped"], coverage["notes"]),
+                         ({"too-large": 1}, [note("it is larger than 16,777,216 bytes")]))
+        for lines, skipped in ((mobile.LINES_MAX, {}), (mobile.LINES_MAX + 1, {"limit": 1})):
+            _, coverage, _ = run_lane(self.put("a.apk", self.big(BUNDLE, b"\n" * (lines - 1))))
+            self.assertEqual(coverage["skipped"], skipped)
+        self.assertEqual(coverage["notes"], [note("it has more than 1,000,000 lines")])
+        with mock.patch.object(mobile, "BUNDLE_ENDPOINTS_MAX", 5):
+            for n, notes in ((5, 0), (6, 1)):
+                text = ";".join(f'"/api/{i}";"/api/{i}"' for i in range(n)) + ';"/api/0"'
+                records, coverage, _ = run_lane(self.put("a.apk", self.big(BUNDLE, text.encode())))
+                got = by_key(records, "mobile.endpoint")
+                self.assertEqual((sorted(got), len(coverage["notes"])), ([f"/api/{i}" for i in range(5)], notes))
+                self.assertEqual({r["coverage"] for r in got.values()}, {"partial" if notes else "complete"})
 
     def test_bundles_full_of_matches(self):
         n = 10 * safety.MIB
@@ -1632,6 +1755,55 @@ class LimitsTest(Project):
             (_, coverage, _), mib = peak(lambda: run_lane(path))
             self.assertLess(mib, 40)
             self.assertEqual(len(coverage["notes"]), notes)
+
+    def test_the_caps_at_their_boundary(self):
+        lane = mobile._Lane(mock.Mock(), mock.Mock())
+        with mock.patch.object(mobile, "HINTS_MAX", 3), mock.patch.object(mobile, "TOKENS_MAX", 100):
+            self.assertEqual([lane.crowded("AKIA" * n) for n in (3, 4)], [False, True])
+            self.assertEqual([lane.crowded("a" * n + ".eyJ") for n in (100, 101)], [False, True])
+        for schemes, hosts, want in ((100, 100, 10_000), (73, 137, None)):  # 10,000 and 10,001 links
+            datas = [{"scheme": f"s{i}"} for i in range(schemes)] + [{"host": f"h{i}"} for i in range(hosts)]
+            records, coverage, _ = run_lane(self.put("a.apk", apk(HEAD + filters(*datas))), evidencePerKind=30_000)
+            self.assertEqual(facts(records).get("mobile.deeplink") and len(facts(records)["mobile.deeplink"]), want)
+            self.assertEqual(coverage["notes"], [] if want else [mobile.LEFT_OUT["links"].format(1)])
+        five = [{"scheme": f"s{i}"} for i in range(5)]
+        for most, want in ((10, 10), (9, 5)):
+            with mock.patch.object(mobile, "LINKS_MAX", most):
+                manifest = HEAD + filters(*five) + filters(*[{"scheme": f"t{i}"} for i in range(5)])
+                records, _ = self.lane(apk(manifest))
+            self.assertEqual(len(facts(records)["mobile.deeplink"]), want)
+        for n, want in ((mobile.VALUE_MAX, []), (mobile.VALUE_MAX + 1, [mobile.LEFT_OUT["long"].format(3)])):
+            value = "a" * n
+            manifest = [(0, "manifest", {"package": "a.b", "android:versionName": value}), (1, "uses-permission", {
+                "android:name": value})] + HEAD[1:] + filters({"scheme": "a", "host": value})
+            self.assertEqual(self.lane(apk(manifest))[1]["notes"], want)
+            profile = plistlib.dumps({"Entitlements": {"aps-environment": value}})
+            info = dict(A.IPA_INFO, CFBundleVersion=value, UIBackgroundModes=[value])
+            self.assertEqual(self.ios(info, {"embedded.mobileprovision": profile})[1]["notes"], want)
+        for n, fine in ((991, True), (992, False)):  # with its tag, 1,000 and 1,001 characters
+            text = "<plist><integer>" + "0" * n + "</integer></plist>"
+            if fine:
+                self.assertEqual(mobile._xml_plist(text), 0)
+            else:
+                with self.assertRaises(ValueError):
+                    mobile._xml_plist(text)
+        rows, two = [(axml._NONE, 1, 1, 8, 0, 3, 1)] * 3, document(pool(), element(), element(), END, END)
+        flat = document(pool(), element(attrs=rows), END)
+        proto = A.make_proto_manifest([(d, "a", {}) for d in range(3)])
+        fields = aabproto._Reader(proto, None, None)
+        fields.node(0, len(proto), 0)
+        some = raw_dex([b"\1a\0"], offsets=[0] * 3)
+        for module, cap, n, read in (
+                (axml, "ELEMENTS_MAX", 2, lambda: axml.read(two)[1]), (axml, "ATTRIBUTES_MAX", 3, lambda: axml.read(
+                    document(pool(), element(), element(attrs=rows), END, END))[1]),
+                (axml, "KEY_TEXT_MAX", 3, lambda: axml.read(flat)[1]),
+                (aabproto, "ELEMENTS_MAX", 3, lambda: aabproto.read(proto)[1]),
+                (aabproto, "DEPTH_MAX", 3, lambda: aabproto.read(proto)[1]),
+                (aabproto, "FIELDS_MAX", fields.visited, lambda: aabproto.read(proto)[1]),
+                (dex, "IDS_MAX", 3, lambda: dex.Reader(some, None).limitations)):
+            for most, notes in ((n, 0), (n - 1, 1)):
+                with self.subTest(module=module.__name__, cap=cap, most=most), mock.patch.object(module, cap, most):
+                    self.assertEqual(len(read()), notes)
 
     def test_every_list_of_a_plist_looks_at_the_clock(self):
         class Clock:

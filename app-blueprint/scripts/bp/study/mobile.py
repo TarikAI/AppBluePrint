@@ -3,14 +3,15 @@
 An archive is read in memory through SafeZip; nothing is extracted, run or fetched. From an Android archive come the
 manifest (AXML or aapt2 proto, its rows only through engine.manifest_facts), the string and type tables of every dex
 file and the JavaScript bundle; from an iOS archive the Info.plist, the entitlements of embedded.mobileprovision and
-the bundles; from both, what the names of members show (6.3, name-only facts: no digest).
+the bundles; from both, the scripts among the web assets of Capacitor and Cordova apps, and what the names of members
+show (6.3, name-only facts: no digest).
 
 Names. A name that holds a credential-like string is looked at whole, before anything is cut or taken apart, and is
 left out and counted. A URL or link loses its user part, query, fragment and ';name=value' parameters, as in the web
 lane. Values longer than VALUE_MAX characters are left out.
 
-Not read: resources.arsc, native code, web assets of Capacitor and Cordova apps, app extensions, and archives embedded
-in an app. What was not read, or not completely, is a skip, a limitation or a study note.
+Not read: resources.arsc, native code, the HTML and source maps of web assets, app extensions, and archives embedded in
+an app. What was not read, or not completely, is a skip, a limitation or a study note.
 
 Imports study.engine, study.safety, study.jsscan and the readers axml, aabproto, dex (contract 1.2).
 """
@@ -45,6 +46,10 @@ FILTER_LINKS_MAX = 10_000   # links (scheme x host x path) of one intent filter;
 LINKS_MAX = 20_000          # links of one manifest
 SDK_MAX = 30                # packages in the SDK list (6.7)
 PACKAGES_MAX = 50_000       # packages counted for it
+BUNDLE_MAX = 16 * safety.MIB            # bytes of one JavaScript bundle; a script among web assets: textBytes
+LINES_MAX = 1_000_000                   # lines of one, and
+BUNDLE_ENDPOINTS_MAX = 20_000           # different endpoints taken from it
+WEB_FILES_MAX = 500                     # scripts read among the web assets of one app
 HINTS_MAX = 100_000         # beginnings of credentials in one text, and
 TOKENS_MAX = 4_000_000      # characters of its token-like words: scrub() is slow on them and does not look at the clock
 SDKS = ("com/google/firebase", "com/facebook", "io/sentry", "com/stripe", "okhttp3", "retrofit2", "com/onesignal",
@@ -54,6 +59,9 @@ STOPPED = "the reading stopped inside an archive; not all of its records are sto
 ARSC = "resources.arsc is not decoded; values that are resource references are stored as references"
 SDK_PARTIAL = "not every dex file was read completely"
 LOST = "some values of this file were left out"
+UNREAD = "{} was not read: {}; {} in it are not reported"
+JS_LOSS = "secrets, endpoints and routes"
+WEB_CUT = f"only the first {WEB_FILES_MAX} scripts among the web assets of this app were read"
 LEFT_OUT = {
     "secret": "{} names that hold a credential-like string were not recorded",
     "long": "{} values longer than " + str(VALUE_MAX) + " characters were not recorded",
@@ -62,6 +70,9 @@ LEFT_OUT = {
     "list": "{} lists longer than " + str(FILTER_LINKS_MAX) + " entries were not read to their end",
     "links": "the links of {} intent filters were not recorded: too many combinations",
     "endpoints": "{} dex files hold more than " + str(ENDPOINTS_MAX) + " endpoints; the first ones were kept",
+    "literals": "{} JavaScript files hold more than " + f"{BUNDLE_ENDPOINTS_MAX:,}" + " endpoints; the first ones were kept",
+    "scripts": "{} scripts among web assets were not read: only the first " + str(WEB_FILES_MAX) + " of an app are",
+    "html": "{} HTML files among web assets were not read; scripts inside them are not reported",
     "packages": "{} classes of further SDK packages were not counted",
     "files": "{} path literals that name a file on a computer were not recorded as routes",
 }
@@ -139,6 +150,12 @@ def _secret(text):
     return bool(safety.scrub(safety.clean_text(text))[1])
 
 
+def _secret_url(text):
+    """_secret for a URL as written, whose user part is dropped before it is kept: a password there is no reason to leave
+    the URL out. What is kept is looked at again."""
+    return bool(set(safety.scrub(safety.clean_text(text))[1]) - {"url-password"})
+
+
 class _Member:
     """The member being read: what its records share. It has the emit() engine.manifest_facts calls, and leaves out a
     record whose key holds a credential-like string. While dry is set, nothing is stored (_Lane.told)."""
@@ -163,6 +180,16 @@ class _Member:
         return em.emit(kind, key, claim, path=self.path, digest=self.digest, basis=basis, data=data, excerpt=excerpt,
                        line=line, col=col, limitations=tuple(dict.fromkeys(self.limitations + tuple(limitations))),
                        coverage="partial" if self.partial else "complete", by=by)
+
+
+class _Partial:
+    """The emitter handed to jsscan for a file whose records all have the limitations `cut`."""
+
+    def __init__(self, em, cut):
+        self.budget, self.text, self._emit, self._cut = em.budget, em.text, em.emit, cut
+
+    def emit(self, *args, limitations=(), coverage=None, **fields):
+        return self._emit(*args, limitations=self._cut + tuple(limitations), coverage="partial", **fields)
 
 
 class _Lane:
@@ -238,12 +265,16 @@ class _Lane:
             self.dex_partial = True
             em.skip(prefix + name, e.reason, e.note or f"an APK inside an archive was not read ({e.reason})")
 
-    def read(self, z, name, prefix, cap="memberBytes"):
-        """The bytes of a member, or None when it cannot be read (reported)."""
+    def read(self, z, name, prefix, cap="memberBytes", most=None):
+        """The bytes of a member, or None when it cannot be read (reported). most: a smaller limit, for JavaScript."""
+        cap = min(self.em.budget.limits[cap], most or safety.LIMITS["memberBytes"])
         try:
-            return z.read(name, self.em.budget.limits[cap])
+            return z.read(name, cap)
         except safety.Skip as e:
-            self.em.skip(prefix + name, e.reason, e.note)
+            note = e.note
+            if most and e.reason == "too-large":
+                note = UNREAD.format("a JavaScript bundle", f"it is larger than {cap:,} bytes", JS_LOSS)
+            self.em.skip(prefix + name, e.reason, note)
             return None
 
     def member(self, path, data, limitations=(), partial=False):
@@ -275,7 +306,7 @@ class _Lane:
     # -------------------------------------------------------------------------------------------- Android
 
     def android(self, z, names, prefix, aab):
-        shown, bundles = {}, []
+        shown, bundles, scripts = {}, [], []
         for name in names:
             rel = name.split("/", 1)[-1] if aab else name  # an AAB keeps each module in a folder
             framework = _android_framework(rel)
@@ -287,12 +318,17 @@ class _Lane:
                 self.dex(z, name, prefix)
             elif rel == "assets/index.android.bundle" or name.endswith(".jsbundle"):
                 bundles.append(name)
+            elif rel.startswith(("assets/public/", "assets/www/")):
+                self.web_asset(name, scripts)
+            if rel.endswith("/capacitor.config.json"):
+                self.config(z, name, prefix)
         for name in bundles:
             react = name.endswith("assets/index.android.bundle")
             if self.bundle(z, name, prefix, react):
                 shown.pop("react-native", None)
             elif react:
                 shown.setdefault("react-native", name)
+        self.web(z, scripts, prefix)
         self.frameworks(prefix, shown)
 
     def manifest(self, z, name, prefix):
@@ -403,11 +439,10 @@ class _Lane:
         try:
             reader = dex.Reader(data, self.em.budget)
             for text in reader.strings(_ENDPOINT_HEADS, VALUE_MAX):
-                if _secret(text):
-                    secrets += 1
-                    continue
                 literals = [v for g, end, v in jsscan.endpoint_literals(f'"{text}"') if end - g == len(text) + 2]
-                if not literals:
+                if _secret_url(text) or any(map(_secret, literals)):
+                    secrets += 1
+                elif not literals:
                     unsafe += not any(c.isspace() for c in text)  # a sentence is not a URL
                 elif len(found) < ENDPOINTS_MAX:
                     found[literals[0]] = None
@@ -459,20 +494,24 @@ class _Lane:
 
     # -------------------------------------------------------------------------------------------- JavaScript bundles
 
-    def text(self, path, data, what, whole=None):
+    def text(self, path, data, what, loss, whole=None, script=False, cut=()):
         """(text, member) of a text member, its secret.embedded records emitted before anything else can end the
-        reading; raises Skip. whole: the bytes of the member when the text is a part of it."""
+        reading; raises Skip, with what is lost in its note. whole: the bytes of the member when the text is a part of
+        it. cut: limitations of all its records."""
         text, replaced = safety.decode_text(data)
         text = safety.clean_text(text)
+        if script and text.count("\n") >= LINES_MAX:
+            raise safety.Skip("limit", UNREAD.format(what, f"it has more than {LINES_MAX:,} lines", loss))
         if self.crowded(text):
-            raise safety.Skip("limit", f"{what} holds too many beginnings of credentials to be scanned")
-        member = self.member(path, whole or data, (safety.UTF8_NOTE,) if replaced else (), replaced)
+            raise safety.Skip("limit", UNREAD.format(what, "it holds too many beginnings of credentials", loss))
+        cut = cut + ((safety.UTF8_NOTE,) if replaced else ())
+        member = self.member(path, whole or data, cut, bool(cut))
         names = safety.scrub(text)[1]
         for name in sorted(set(names)):
             self.em.emit("secret.embedded", f"{name}@{path}",
                          f"A credential-like string ({name}) is embedded in {path}.", path=path, digest=member.digest,
                          data={"count": names.count(name)}, limitations=member.limitations,
-                         coverage="partial" if replaced else "complete")
+                         coverage="partial" if member.partial else "complete")
         return text, member
 
     def crowded(self, text):
@@ -489,9 +528,33 @@ class _Lane:
                     total += end - start
         return total > TOKENS_MAX
 
-    def bundle(self, z, name, prefix, react):
-        """One JavaScript bundle; True when it was read (and then shows the framework with its digest)."""
-        data = self.read(z, name, prefix)
+    def web_asset(self, name, scripts):
+        """Sort one file among the web assets: a script is read later, HTML is counted, anything else is passed over."""
+        kind = name.lower().rpartition(".")[2]
+        if kind in ("js", "mjs"):
+            scripts.append(name)
+        elif kind in ("html", "htm"):
+            self.left["html"] += 1
+
+    def web(self, z, scripts, prefix):
+        """The scripts among the web assets of one app, each like a bundle."""
+        cut = (WEB_CUT,) if len(scripts) > WEB_FILES_MAX else ()
+        self.left["scripts"] += max(0, len(scripts) - WEB_FILES_MAX)
+        for name in scripts[:WEB_FILES_MAX]:
+            self.bundle(z, name, prefix, False, self.em.budget.limits["textBytes"], cut)
+
+    def config(self, z, name, prefix):
+        """capacitor.config.json: its secrets, and nothing else."""
+        data = self.read(z, name, prefix, "textBytes")
+        if data is not None:
+            try:
+                self.text(prefix + name, data, "a capacitor.config.json", "secrets")
+            except safety.Skip as e:
+                self.em.skip(prefix + name, e.reason, e.note)
+
+    def bundle(self, z, name, prefix, react, most=BUNDLE_MAX, cut=()):
+        """One JavaScript file; True when it was read (react: it then shows the framework with its digest)."""
+        data = self.read(z, name, prefix, most=most)
         if data is None:
             return False
         path = prefix + name
@@ -501,11 +564,12 @@ class _Lane:
                         limitations=(jsscan.HERMES_NOTE,))
         else:
             try:
-                text, member = self.text(path, data, "a JavaScript bundle")
+                text, member = self.text(path, data, "a JavaScript bundle", JS_LOSS, script=True, cut=cut)
             except safety.Skip as e:
                 self.em.skip(path, e.reason, e.note)
                 return False
-            self.left["files"] += jsscan.analyze(text, path, member.digest, self.em, replaced=member.partial)
+            self.left["files"] += jsscan.analyze(text, path, member.digest, _Partial(self.em, cut) if cut else self.em,
+                                                 replaced=safety.UTF8_NOTE in member.limitations)
             self.bundle_endpoints(text, member)
         if react:
             member.emit("mobile.framework", "react-native", "The app is built with React Native.", data={})
@@ -515,14 +579,14 @@ class _Lane:
         """The URL and API path literals of a bundle, by the web lane's rules."""
         blocks = safety.pem_spans(text)
         starts = [s for s, _ in blocks]
-        found, spans = {}, []
+        found, spans, before = {}, [], dict(self.left)
         line, counted = 1, 0
         for i, (start, end, value) in enumerate(jsscan.endpoint_literals(text)):
             if not i % 256:
                 self.em.budget.check_time()
             raw = text[start:end]
             k = bisect.bisect_left(starts, end) - 1
-            if (k >= 0 and blocks[k][1] > start) or _secret(raw):
+            if (k >= 0 and blocks[k][1] > start) or _secret_url(raw):
                 self.left["secret"] += 1
                 continue
             if raw[0] == "`" and "${" in raw:
@@ -532,12 +596,21 @@ class _Lane:
                     continue
             if value in found:
                 continue
+            if _secret(value):
+                self.left["secret"] += 1
+                continue
+            if len(found) == BUNDLE_ENDPOINTS_MAX:
+                self.left["literals"] += 1
+                break
             line += text.count("\n", counted, start)
             counted = start
             found[value] = (line, start)
             spans.append((start, end))
         self.em.budget.check_time()
         self.em.text(member.path, jsscan.excerpt_copy(text, spans))
+        if self.left != before:
+            member = _Member(self, member.path, member.digest, member.limitations, member.partial)  # not the framework
+            member.lack(LOST)
         for value, (line, start) in found.items():
             member.emit("mobile.endpoint", value, f"The app's JavaScript names {value}.", data={"from": "bundle"},
                         line=line, col=start)
@@ -546,6 +619,7 @@ class _Lane:
 
     def ios(self, z, names, prefix):
         frameworks, sdks, screens = {}, {}, {}
+        apps = {}                   # app folder -> its web assets, and the members that say what they are
         for i, name in enumerate(names):
             if not i % 1024:
                 self.em.budget.check_time()
@@ -563,6 +637,10 @@ class _Lane:
             screen = next((p.rsplit(".", 1)[0] for p in own if p.endswith((".storyboardc", ".nib"))), None)
             if screen:  # the nibs inside a compiled storyboard are parts of it
                 screens.setdefault(screen, (name, f"The app has the screen {screen}."))
+            if parts[2] in ("public", "www") and len(parts) > 3:
+                apps.setdefault(parts[1], {}).setdefault(parts[2], []).append(name)
+            elif parts[2] in ("capacitor.config.json", "config.xml") and len(parts) == 3:
+                apps.setdefault(parts[1], {})[parts[2]] = name
             if _is_info_plist(name):
                 self.info_plist(z, name, prefix)
             elif len(parts) == 3 and parts[2] == "embedded.mobileprovision":
@@ -571,6 +649,17 @@ class _Lane:
                 main = parts[2:] == ["main.jsbundle"]
                 if not self.bundle(z, name, prefix, main) and main:
                     frameworks.setdefault("react-native", name)
+        for _, app in sorted(apps.items()):
+            config, scripts = app.get("capacitor.config.json"), []
+            if config:
+                frameworks.setdefault("capacitor", config)
+                self.config(z, config, prefix)
+            if "config.xml" in app and "www" in app:
+                frameworks.setdefault("cordova", app["config.xml"])
+            if config or "config.xml" in app:
+                for name in app.get("public", []) + app.get("www", []):
+                    self.web_asset(name, scripts)
+                self.web(z, scripts, prefix)
         self.frameworks(prefix, frameworks)
         self.by_name(prefix, "mobile.sdk", sdks, {"classes": None})
         self.by_name(prefix, "mobile.screen", screens, {"exported": None, "launcher": False})
@@ -585,7 +674,7 @@ class _Lane:
                 member = self.member(path, data)
                 doc = _binary_plist(data, self.em.budget)
             else:
-                text, member = self.text(path, data, "an Info.plist")
+                text, member = self.text(path, data, "an Info.plist", "secrets and settings")
                 doc = _xml_plist(text)
             if not isinstance(doc, dict):
                 raise ValueError("not a dictionary")
@@ -669,7 +758,8 @@ class _Lane:
         try:
             if start < 0 or end < 0:
                 raise ValueError("no property list")
-            text, member = self.text(path, data[start:end + len(b"</plist>")], "a provisioning profile", data)
+            text, member = self.text(path, data[start:end + len(b"</plist>")], "a provisioning profile",
+                                     "secrets and entitlements", data)
             doc = _xml_plist(text)
         except safety.Skip as e:
             self.em.skip(path, e.reason, e.note)
