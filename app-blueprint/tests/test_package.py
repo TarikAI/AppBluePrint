@@ -28,7 +28,8 @@ frozen = S.load_frozen()
 goldens = S.load_module(S.DATA_V1 / "make_goldens.py", "bp_make_goldens")
 
 # Contract 1.2, for every module of the 1.1 tree, built or not yet: a module may import only modules of a lower rank;
-# same-rank modules may not import each other (views/* excepted). study/* modules are ranked one by one.
+# same-rank modules may not import each other (views/* excepted). study/* modules are ranked one by one;
+# study.adopt is above study.synth because `study adopt` runs the checks of `study check` (6.13).
 IMPORT_RANK = {
     "version": 0, "core": 1, "globs": 2, "learn": 3, "study": 4, "study.safety": 5, "study.keys": 5,
     "study.jsscan": 6, "study.asar": 6, "study.axml": 6, "study.aabproto": 6, "study.dex": 6,
@@ -36,7 +37,7 @@ IMPORT_RANK = {
     "features": 14, "records": 15, "roadmap": 16, "signals": 17, "study.engine": 18,
     "study.source": 19, "study.trace": 19, "study.web": 19, "study.desktop": 19, "study.mobile": 19,
     "study.datafiles": 19, "study.compare": 19, "study.capture": 19, "study.importers": 19,
-    "study.synth": 20, "study.adopt": 20, "registry": 21, "validate": 22, "views": 23, "export": 24, "install": 24,
+    "study.synth": 20, "study.adopt": 20.5, "registry": 21, "validate": 22, "views": 23, "export": 24, "install": 24,
     "commands": 25, "cli": 26, "api": 27}
 # domain and lane modules: commands/* import them inside their handlers, never at module top (1.2)
 DOMAIN = {"rules", "data", "status", "verify", "evidence", "unknowns", "features", "records", "roadmap", "signals",
@@ -68,6 +69,30 @@ def module_rank(modname):
                              "A module the contract's tree does not name: ask the orchestrator; do not add it here "
                              "yourself.")
     return IMPORT_RANK[key]
+
+
+def import_problems(scripts):
+    """Every import under scripts/bp that breaks the order of contract 1.2, as "<module> imports <module>"."""
+    problems = []
+    for path in sorted((scripts / "bp").rglob("*.py")):
+        rel = path.relative_to(scripts).with_suffix("")
+        me = ".".join(rel.parts[:-1] if rel.name == "__init__" else rel.parts)
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        top = set(tree.body)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("bp"):
+                targets = [node.module] if node.module != "bp" else ["bp." + a.name for a in node.names]
+            elif isinstance(node, ast.Import):
+                targets = [a.name for a in node.names if a.name.startswith("bp")]
+            else:
+                continue
+            for t in targets:
+                same_views = t.startswith("bp.views.") and me.startswith("bp.views.")
+                if module_rank(t) >= module_rank(me) and not same_views:
+                    problems.append(f"{me} imports {t}")
+                if me.startswith("bp.commands.") and t.split(".")[1] in DOMAIN and node in top:
+                    problems.append(f"{me} imports domain module {t} at module top")
+    return problems
 
 
 class NamesAndVersionTest(unittest.TestCase):
@@ -110,26 +135,7 @@ class NamesAndVersionTest(unittest.TestCase):
 
     def test_import_order(self):
         """A module imports only modules above it (1.2); commands import domain modules inside handlers only."""
-        problems = []
-        for path in sorted(S.PACKAGE.rglob("*.py")):
-            rel = path.relative_to(S.SCRIPTS).with_suffix("")
-            me = ".".join(rel.parts[:-1] if rel.name == "__init__" else rel.parts)
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            top = set(tree.body)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("bp"):
-                    targets = [node.module] if node.module != "bp" else ["bp." + a.name for a in node.names]
-                elif isinstance(node, ast.Import):
-                    targets = [a.name for a in node.names if a.name.startswith("bp")]
-                else:
-                    continue
-                for t in targets:
-                    same_views = t.startswith("bp.views.") and me.startswith("bp.views.")
-                    if module_rank(t) >= module_rank(me) and not same_views:
-                        problems.append(f"{me} imports {t}")
-                    if me.startswith("bp.commands.") and t.split(".")[1] in DOMAIN and node in top:
-                        problems.append(f"{me} imports domain module {t} at module top")
-        self.assertEqual(problems, [])
+        self.assertEqual(import_problems(S.SCRIPTS), [])
 
     def test_import_rank_covers_the_contract_tree(self):
         """Every module of contract 1.1 has a rank (modules not built yet included); an unknown one is refused."""
@@ -141,6 +147,23 @@ class NamesAndVersionTest(unittest.TestCase):
         self.assertLess(module_rank("bp.study.engine"), module_rank("bp.study.source"))
         with self.assertRaisesRegex(AssertionError, "ask the orchestrator"):
             module_rank("bp.not_in_the_contract")
+
+    def test_study_adopt_may_import_study_synth(self):
+        """Contract 6.13: adopt runs synth's checks; synth never imports adopt, and registry stays above both."""
+        def problems(module, line):
+            with tempfile.TemporaryDirectory(prefix="bp-rank-") as tmp:
+                path = Path(tmp).joinpath(*module.split(".")).with_suffix(".py")
+                path.parent.mkdir(parents=True)
+                path.write_text(f"def run():\n    {line}\n", encoding="utf-8")
+                return import_problems(Path(tmp))
+
+        adopt, synth = "bp.study.adopt", "bp.study.synth"
+        for form in ("import {}", "from {} import check"):
+            with self.subTest(form=form):
+                self.assertEqual(problems(adopt, form.format(synth)), [])
+                self.assertEqual(problems(synth, form.format(adopt)), [f"{synth} imports {adopt}"])
+                self.assertEqual(problems("bp.registry", form.format(adopt)), [])
+                self.assertEqual(problems(adopt, form.format("bp.registry")), [f"{adopt} imports bp.registry"])
 
 
 class GoldenViewsTest(unittest.TestCase):
