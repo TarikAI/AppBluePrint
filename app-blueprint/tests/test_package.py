@@ -75,10 +75,13 @@ def module_rank(modname):
     return IMPORT_RANK[key]
 
 
-def imported_module(package, name):
-    """What `from <package> import <name>` is ranked as: the module <package>.<name> when it has a rank of its own."""
+def imported_module(scripts, package, name):
+    """What `from <package> import <name>` is ranked as: the module <package>.<name> when it has a rank of its own or
+    is there as a file, so that a module without a rank is refused in this form too."""
     full = f"{package}.{name}"
-    return full if package == "bp" or full[len("bp."):] in IMPORT_RANK else package
+    place = scripts.joinpath(*full.split("."))
+    is_module = full[len("bp."):] in IMPORT_RANK or place.with_suffix(".py").is_file() or place.is_dir()
+    return full if package == "bp" or is_module else package
 
 
 def import_problems(scripts):
@@ -90,10 +93,15 @@ def import_problems(scripts):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         top = set(tree.body)
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("bp"):
-                targets = sorted({imported_module(node.module, a.name) for a in node.names})
+            if isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                if node.level:  # from . import x: one dot is the folder of this file
+                    module = ".".join([*rel.parts[:len(rel.parts) - node.level], *filter(None, [module])])
+                if module.split(".")[0] != "bp":
+                    continue
+                targets = sorted({imported_module(scripts, module, a.name) for a in node.names})
             elif isinstance(node, ast.Import):
-                targets = [a.name for a in node.names if a.name.startswith("bp")]
+                targets = [a.name for a in node.names if a.name.split(".")[0] == "bp"]
             else:
                 continue
             for t in targets:
@@ -179,6 +187,28 @@ class NamesAndVersionTest(unittest.TestCase):
         self.assertEqual(problems(synth, "from bp.study import adopt"), [f"{synth} imports {adopt}"])
         self.assertEqual(problems(synth, "from bp.study import safety, adopt"), [f"{synth} imports {adopt}"])
         self.assertEqual(problems(synth, "from bp.study import NOT_A_MODULE"), [])
+        # a module the table does not name is refused in this form too; relative imports count like the others
+        def with_new(line):
+            with tempfile.TemporaryDirectory(prefix="bp-rank-") as tmp:
+                study = Path(tmp) / "bp" / "study"
+                study.mkdir(parents=True)
+                (study / "newlane.py").write_text("", encoding="utf-8")
+                (study / "newpart").mkdir()
+                (study / "newpart" / "__init__.py").write_text("", encoding="utf-8")
+                (study / "synth.py").write_text(line + "\n", encoding="utf-8")
+                return import_problems(Path(tmp))
+        for line in ("from bp.study import newlane", "from bp.study import safety, newlane as n", "from . import newlane",
+                     "import bp.study.newlane", "from bp.study.newlane import x", "from bp.study import newpart"):
+            with self.subTest(line=line), self.assertRaisesRegex(AssertionError, "bp.study.newlane|bp.study.newpart"):
+                with_new(line)
+        self.assertEqual(with_new("from bp.study import newer"), [])
+        self.assertEqual(problems(synth, "from . import adopt"), [f"{synth} imports {adopt}"])
+        self.assertEqual(problems(synth, "from .adopt import check"), [f"{synth} imports {adopt}"])
+        self.assertEqual(problems(synth, "from .. import registry"), [f"{synth} imports bp.registry"])
+        self.assertEqual(problems(synth, "from ..study.adopt import check"), [f"{synth} imports {adopt}"])
+        self.assertEqual(problems("bp.rules", "from . import data"), ["bp.rules imports bp.data"])
+        self.assertEqual(problems("bp.study.__init__", "from . import adopt"), [f"bp.study imports {adopt}"])
+        self.assertEqual(problems(adopt, "from . import synth"), [])
         # modules of the same rank may not import each other
         self.assertEqual(problems("bp.rules", "import bp.data"), ["bp.rules imports bp.data"])
 
