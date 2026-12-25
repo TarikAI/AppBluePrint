@@ -675,14 +675,19 @@ def _relative(path):
 
 
 def _numbered(seen, kind, key, counts):
-    """key, or key#2, #3, ... for the second and later record of one kind with it, in bundle order: without the
-    number they would be one record wherever the claim is not part of the id."""
-    at = (kind, key[:evidence.KEY_MAX])
-    seen[at] = n = seen.get(at, 0) + 1
-    if n == 1:
-        return key
-    counts["repeats"] += 1
-    return f"{key[:evidence.KEY_MAX - len(str(n)) - 1]}#{n}"
+    """key, or key#2, #3, ... when a record of its kind has it already, in bundle order: without the number they would
+    be one record wherever the claim is not part of the id."""
+    base = key[:evidence.KEY_MAX]
+    n = seen.get((kind, base), 0)
+    while True:  # counts on from the last number given for this key; a key of the bundle may look numbered
+        n += 1
+        out = key if n == 1 else f"{base[:evidence.KEY_MAX - len(str(n)) - 1]}#{n}"
+        if (kind, out[:evidence.KEY_MAX], None) not in seen:
+            break
+    seen[(kind, base)] = n
+    seen[(kind, out[:evidence.KEY_MAX], None)] = True
+    counts["repeats"] += n > 1
+    return out
 
 
 class _Rea(_Lane):

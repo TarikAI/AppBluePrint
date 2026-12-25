@@ -2842,5 +2842,20 @@ class CommonWordTest(Project):
         self.assertEqual((screen["coverage"], screen["limitations"]), ("partial", [capture.TYPED_PART]))
 
 
+class FreeKeyTest(Project):
+    """A numbered key never takes one that is taken (S6)."""
+
+    def test_every_record_keeps_its_own_key(self):
+        def at(n, address):
+            return rec(n, locations=[{"kind": "address", "address": address}])
+
+        _, records = self.rea([at(1, "x"), at(2, "x"), at(3, "x#2"), at(4, "x")],
+                              [{"unknown_id": u, "question": "q"} for u in ("u", "u", "u#2", "u")])
+        got = by_kind(records)
+        self.assertEqual(sorted(got["rea.list-strings"]),
+                         ["list_strings:x", "list_strings:x#2", "list_strings:x#2#2", "list_strings:x#3"])
+        self.assertEqual(sorted(got["rea.unknown"]), ["u", "u#2", "u#2#2", "u#3"])
+
+
 if __name__ == "__main__":
     unittest.main()
