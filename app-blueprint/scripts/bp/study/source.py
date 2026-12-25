@@ -26,7 +26,7 @@ from bisect import bisect_left, bisect_right
 from bp import core, data as data_scan, evidence, plan as plan_module
 from bp.globs import glob_match, pattern_instance_rx
 from bp.status import folder_rule_segments
-from bp.study import keys, safety
+from bp.study import jsscan, keys, safety
 
 LANE = "source"
 KINDS = {
@@ -47,10 +47,15 @@ JS_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")   # also the order exten
 UNCLOSED = "input ends inside an unclosed block"          # reading rule 2
 VCS = frozenset(safety.VCS_FOLDERS)
 LITERAL_MAX = 2048                                        # reading rule 7
+EXCERPT_FROM = 1024    # characters of a line an excerpt is made from
 CALL_MAX = 4096        # how far into a call its methods= argument is looked for
 ALIAS_MAX = 1000       # tsconfig path aliases read per file
+TARGETS_MAX = 20       # and paths of one alias
+METHODS_MAX = 16       # methods of one route: each is a key that holds the whole path
+METHOD_LEN = 20
 FIRST = ("package.json", "tsconfig.json", "go.mod")
 GIT_GONE = "git lists files that are not in the folder (deleted, or a name this tool cannot read); they were not read"
+GRAPH = "graph.json"
 GIT_EMPTY = "git lists no file here (a repository around it may ignore the folder); it was listed instead"
 
 
@@ -456,11 +461,11 @@ def _masked(text):
     letters = (chr(c) for c in range(0x4E00, 0x9FA6) if chr(c) not in used)
     for name in safety.SECRET_PATTERNS:
         parts, last, letter = [], 0, None
-        for start, end in safety._spans(name, text):
+        for start, end in safety.pattern_spans(name, text):
             if set(text[start:end]) <= {mark for mark, _ in marks}:
                 continue            # a key used as a password keeps its own name
             letter = letter or next(letters, chr(0x4E00))
-            end = safety._PEM_HEAD.match(text, start).end() if name == "private-key" else end
+            end = safety.PEM_HEAD.match(text, start).end() if name == "private-key" else end
             parts += [text[last:start], "\n".join(letter * len(x) for x in text[start:end].split("\n"))]
             last = end
         if letter:
@@ -476,6 +481,27 @@ def _masked(text):
                 name = re.sub(letter + "+", f"<secret:{secret}>", name)
         return name
     return text, back
+
+
+def _clean(name):
+    """An import specifier or a route path as it may be stored: a URL in it without its user part, no query, no
+    fragment, no ';name=value' parameter, and a segment that holds an e-mail address as {id} (jsscan.path_of).
+    None when it cannot be told where a user part ends. Of a data: URL only the media type stays."""
+    if name[:5].lower() == "data:":
+        return name.partition(",")[0].partition(";")[0]
+    first, *rest = ("x:" + name if name.startswith("//") and "@" in name else name).split("://")
+    parts = [first]
+    for part in rest:
+        if "@" in part:
+            url = jsscan._split_url("x://" + part)
+            if url is None:
+                return None
+            part = url[1] + url[2]
+        parts.append(part)
+    out = "://".join(parts).partition("?")[0]
+    if out.startswith("x://") and name.startswith("//"):
+        out = out[2:]
+    return jsscan.path_of(out[:1] + out[1:].partition("#")[0])      # "#name" is a package's own import
 
 
 def _py_literal(code, pos):
@@ -527,6 +553,12 @@ def _wanted(rel):
     """A file the lane reads as text (6.4)."""
     name = rel.rpartition("/")[2]
     return (_suffix(rel) in data_scan.SCAN_EXT or _suffix(rel) in MANIFEST_EXT or name in MANIFEST_NAMES
+            or (name.startswith("requirements") and name.endswith(".txt")) or name.startswith("build.gradle"))
+
+
+def _names_frameworks(name):
+    """True for a file whose framework names the lane reads."""
+    return (name in ("package.json", "pyproject.toml", "Cargo.toml") or name in MANIFEST_NAMES
             or (name.startswith("requirements") and name.endswith(".txt")) or name.startswith("build.gradle"))
 
 
@@ -721,8 +753,8 @@ def js_routes(src):
 
 
 def _flask_methods(src, start, close):
-    """The methods= argument of a call: the names, [] when there is none, None when it is not a list of literals or the
-    call is too long to say."""
+    """The methods= argument of a call: the names, [] when there is none, None when it is not a short list of literals
+    or the call is too long to say."""
     code, pos = src.code, start
     limit = min(close, start + CALL_MAX)
     while True:
@@ -742,11 +774,9 @@ def _flask_methods(src, start, close):
             if code[pos:pos + 1] in ("]", ")", "}"):
                 return names or None
             got = _py_literal(code, pos)
-            if got is None or not got[0].isalpha():
+            if got is None or not got[0].isalpha() or len(got[0]) > METHOD_LEN or len(names) >= METHODS_MAX:
                 return None
             names.append(got[0])
-            if not len(names) & 255:
-                src.check()
             pos = _skip_space(code, got[1])
             pos += code.startswith(",", pos)
 
@@ -905,24 +935,36 @@ def line_frameworks(name, src):
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 
 
-def launchers(text):
-    """The names of the activities with action MAIN and category LAUNCHER of a text Android manifest."""
+_CLASS_NAME = re.compile(r"[\w.$]{1,500}")
+
+
+def launchers(text, check=lambda: None):
+    """(the class names of the activities with action MAIN and category LAUNCHER of a text Android manifest, how many of
+    them have a name that is no class name). A name is looked at once, however many filters the activity has."""
     if "<!DOCTYPE" in text or "<!ENTITY" in text:
         raise safety.Skip("malformed", "DOCTYPE or ENTITY refused")
     root = ET.fromstring(text)
     package = root.get("package") or ""
-    out = []
-    for activity in [a for app in root.findall("application") for a in app
-                     if a.tag in ("activity", "activity-alias")]:
-        for f in activity.findall("intent-filter"):
-            actions = [x.get(ANDROID_NS + "name") for x in f.findall("action")]
-            categories = [x.get(ANDROID_NS + "name") for x in f.findall("category")]
-            name = activity.get(ANDROID_NS + "name")
-            if name and "android.intent.action.MAIN" in actions and "android.intent.category.LAUNCHER" in categories:
-                if package and (name.startswith(".") or "." not in name):
-                    name = package + ("" if name.startswith(".") else ".") + name
-                out.append(name)
-    return list(dict.fromkeys(out))
+    out, odd = {}, 0
+
+    def has(element, tag, name):
+        return any(x.get(ANDROID_NS + "name") == name for x in element.findall(tag))
+
+    for activity in (a for app in root.findall("application") for a in app if a.tag in ("activity", "activity-alias")):
+        check()
+        if not any(has(f, "action", "android.intent.action.MAIN")
+                   and has(f, "category", "android.intent.category.LAUNCHER") for f in activity.findall("intent-filter")):
+            continue
+        name = activity.get(ANDROID_NS + "name") or ""
+        whole = _CLASS_NAME.fullmatch(name) is not None
+        if whole and package and (name.startswith(".") or "." not in name):
+            whole = _CLASS_NAME.fullmatch(package) is not None
+            name = package + ("" if name.startswith(".") else ".") + name if whole else name
+        if whole:
+            out[name] = True
+        else:
+            odd += 1
+    return list(out), odd
 
 
 # ------------------------------------------------------------------------------------------------ tables
@@ -997,20 +1039,24 @@ class _Study:
         self.root = opts["projectRoot"]
         self.kept, self.prune = _ignore_filter(self.root) if opts.get("isProjectRoot") else (None, frozenset())
         self.files, self.known = [], set()
-        self.hidden = set()                 # files whose own path names a folder of this machine: known, never read
         self.languages = {}
         self.listed = False
+        self.unlisted = 0                   # entries the listing skipped (links, names no path can have)
         self.pending = 0                    # files that should be read and were not looked at yet
         self.read_count = 0
         self.go_files = {}                  # folder -> its .go files that are no tests
+        self.unread_manifests = 0           # files that can name a framework and were not read, or not to the end
         self.package_json = {}              # folder -> names next (True, False), None when it could not be read
         self.aliases = {}                   # folder -> [(prefix, suffix, [target patterns])] of its tsconfig.json
+        self.cut_aliases = set()            # folders whose tsconfig.json was not read, or not all of its aliases
         self.go_modules = {}                # folder -> module path
         self.entries = {}                   # path -> via, from package.json
         self.frameworks = {}                # id -> [manifest paths]
         self.tables = {}                    # table -> its Prisma models
         self.imports, self.unresolved, self.routes, self.tests = {}, {}, {}, []
         self.secret_specs = 0               # import specifiers left out because they touch a secret
+        self.unclean = {}                   # what -> how many texts held an address that cannot be taken out
+        self.room = em.budget.limits["laneFileBytes"]   # what is left of the cap of graph.json
         self.left_out = {}                  # what -> how many texts named a path on this machine
         self._local = {}
         self.forms = evidence.known_folders(self.root, target.folders)  # evidence.machine_path, built once
@@ -1019,7 +1065,7 @@ class _Study:
 
     def list(self):
         """Every file of the target, sorted, with the languages counted (6.4)."""
-        target, em, names = self.target, self.em, None
+        target, em, names, gone = self.target, self.em, None, 0
         if self.kept is not None:
             names = core.git_ls_files(self.root)
             if names == []:
@@ -1041,6 +1087,7 @@ class _Study:
                 except safety.Skip as e:
                     if names and e.reason == safety.MISSING:
                         em.skip(rel, "error", GIT_GONE)
+                        gone += 1
                     else:
                         em.skip(rel, e.reason, e.note)
                     continue
@@ -1049,14 +1096,12 @@ class _Study:
                 count[0] += 1
                 count[1] += size
             self.known.add(rel)
-            if self.on_machine(rel):    # backup/home/<login>/x.js: one such text costs the whole graph (6.3)
-                self.hidden.add(rel)
-                self.left_out["files"] = self.left_out.get("files", 0) + 1
-                em.skip(rel, "unsafe-path")
-            else:
-                self.files.append(rel)
+            self.files.append(rel)
             if rel.endswith(".go") and not rel.endswith("_test.go"):
                 self.go_files.setdefault(_folder(rel), []).append(rel)
+        self.unlisted = em.coverage["filesSkipped"] - gone
+        for files in self.go_files.values():
+            files.sort()
         self.listed = True
 
     # ---- reading
@@ -1076,6 +1121,10 @@ class _Study:
                 text, replaced = safety.decode_text(raw)
             except safety.Skip as e:
                 self.em.skip(rel, e.reason, e.note or f"{rel} was not read: {e.reason}")
+                self.unread_manifests += _names_frameworks(name)
+                if name == "tsconfig.json":
+                    self.aliases[_folder(rel)] = []
+                    self.cut_aliases.add(_folder(rel))
             else:
                 _File(self, rel, name, text, replaced, self.target.digest_of(rel, raw)).facts()
                 self.read_count += 1
@@ -1092,16 +1141,45 @@ class _Study:
         return stored != text and evidence.names_folder(stored, self.forms)
 
     def local(self, text, what):
-        """True for a text that names a folder of this machine: it is not stored, and counted under what. The emitter
-        and Emitter.file refuse such a text too, but with the whole record, or the whole graph."""
+        """True for a text that names a folder of this machine: it is not stored, and counted under what. Only for a
+        text that would cost more than its own record: the engine refuses a graph, or a list in a record, as a whole."""
         if "/" not in text and "\\" not in text:
             return False
         if text not in self._local:
             self.em.budget.check_time()
+            if len(self._local) >= 10_000:
+                self._local.clear()
             self._local[text] = self.on_machine(text)
         if self._local[text]:
             self.left_out[what] = self.left_out.get(what, 0) + 1
         return self._local[text]
+
+    def paths(self, files, what):
+        """(files as the records name them, limitations): one that names a folder of this machine is left out."""
+        shown = [self.em.shown_path(f) for f in sorted(files)]
+        kept = [f for f in shown if not self.local(f, what)]
+        less = len(shown) - len(kept)
+        return kept, [f"{less} paths that name a folder of this machine were left out"] if less else []
+
+    def clean(self, name, what):
+        """_clean(name); None is counted under what."""
+        out = _clean(name)
+        if out is None:
+            self.unclean[what] = self.unclean.get(what, 0) + 1
+        return out
+
+    def keep(self, part, rel, items):
+        """Add items under rel to a part of the graph. When they alone are more than graph.json may hold, nothing of the
+        graph is kept any longer: an import of a Go package stands for all its files, so the graph can be far larger
+        than the folder."""
+        if self.room < 0 or not items:
+            return
+        have = part.setdefault(rel, set())
+        self.room -= sum(len(x) + 2 for x in items if x not in have)
+        have.update(items)
+        if self.room < 0:
+            for each in (self.imports, self.unresolved, self.routes):
+                each.clear()
 
     def resolve_js(self, folder, spec):
         """A path taken from folder: as written, with each extension, then its index file (6.4)."""
@@ -1141,7 +1219,7 @@ class _Study:
         if not module or not (spec == module or spec.startswith(module + "/")):
             return []
         path = _join(nearest, spec[len(module):])
-        return sorted(self.go_files.get(path, [])) if path is not None else []
+        return self.go_files.get(path, []) if path is not None else []
 
     def next_segments(self, rel):
         """The path of a file below its Next.js app/ or pages/ folder as ("app" or "pages", [parts]), or None. When
@@ -1159,18 +1237,27 @@ class _Study:
 
     def finish(self):
         em = self.em
+        gaps = [] if self.listed else ["the listing of the folder was stopped by a limit"]
+        if self.unlisted:
+            gaps.append(f"{self.unlisted} entries of the folder were skipped when it was listed")
         for language in sorted(self.languages):
             files, size = self.languages[language]
             em.emit("source.language", language, f"The folder holds {language} files.", path=None, digest=None,
-                    data={"files": files, "bytes": size}, coverage="complete" if self.listed else "partial",
-                    limitations=() if self.listed else ["the listing of the folder was stopped by a limit"])
+                    data={"files": files, "bytes": size}, coverage="partial" if gaps else "complete", limitations=gaps)
+        if self.pending:
+            gaps.append("not every file of the folder was read")
+        if self.unread_manifests:
+            gaps.append(f"{self.unread_manifests} manifests were not read, or not to the end")
         for framework in sorted(self.frameworks):
+            named, less = self.paths(set(self.frameworks[framework]), "manifest paths")
             em.emit("source.framework", framework, f"A manifest of the folder names the framework {framework}.",
-                    path=None, digest=None, data={"from": sorted(set(self.frameworks[framework]))},
-                    coverage="partial" if self.pending else "complete",
-                    limitations=["not every file of the folder was read"] if self.pending else ())
+                    path=None, digest=None, data={"from": named}, limitations=gaps + less,
+                    coverage="partial" if gaps or less else "complete")
         for what in sorted(self.left_out):
             em.note(f"{self.left_out[what]} {what} name a path on this machine and were left out", force=True)
+        for what in sorted(self.unclean):
+            em.note(f"{self.unclean[what]} {what} hold an address that could not be taken out and were left out",
+                    force=True)
         if self.target.pruned:
             em.note(f"{self.target.pruned} folders that the plan's ignore rules drop (node_modules and the like) were "
                     "not listed", force=True)
@@ -1187,7 +1274,11 @@ class _Study:
             em.note(f"the import graph covers the {self.read_count} files that were read to the end; {self.pending} "
                     "more were listed and not read" + ("" if self.listed else "; the listing of the folder was not "
                                                        "finished"), force=True)
-        em.file("graph.json", {
+        if self.room < 0:                   # as the engine says it
+            em.note(f"{GRAPH} is larger than {em.budget.limits['laneFileBytes'] // safety.MIB} MiB and was not stored",
+                    force=True)
+            return
+        em.file(GRAPH, {
             "files": sorted(self.files), "imports": {k: sorted(v) for k, v in sorted(self.imports.items()) if v},
             "unresolved": {k: sorted(v) for k, v in sorted(self.unresolved.items()) if v},
             "routes": {k: sorted(v) for k, v in sorted(self.routes.items()) if v}, "tests": sorted(self.tests)})
@@ -1199,7 +1290,7 @@ class _File:
     def __init__(self, study, rel, name, text, replaced, digest):
         self.study, self.em, self.rel, self.name = study, study.em, rel, name
         self.text, self.digest, self.suffix = text, digest, _suffix(rel)
-        self.shown = self.em._shown_path(rel)   # as the records name it: a key that holds a path uses source.path (6.3)
+        self.shown = self.em.shown_path(rel)   # as the records name it: a key that holds a path uses source.path (6.3)
         self.limits = [safety.UTF8_NOTE] if replaced else []
         family = "js" if self.suffix in JS_EXT else "c" if name.startswith("build.gradle") \
             else _FAMILY_OF.get(self.suffix)
@@ -1208,14 +1299,15 @@ class _File:
             self.cut_short()
         self.is_code = self.suffix in data_scan.SCAN_EXT
         self.seen = set()
+        self.secrets = self.keys = None     # secret_spans() of the whole text, and those that are more than a password
 
     def cut_short(self):
         self.limits.append(UNCLOSED)
         self.em.note(f"{self.rel}: {UNCLOSED}; what stands in that block was not read")
 
-    def emit(self, kind, key, claim, data=None, at=None, line=None):
-        """One record of this file, once per kind and key. at is an offset: the record then has a line, and an excerpt
-        unless that line names a place on this machine."""
+    def emit(self, kind, key, claim, data=None, at=None, line=None, limits=(), names=None):
+        """One record of this file, once per kind and key. at is an offset: the record then has a line and an excerpt,
+        in which the literals of names are shown."""
         if (kind, key) in self.seen:
             return
         self.seen.add((kind, key))
@@ -1224,55 +1316,72 @@ class _File:
         if line is not None:
             at = self.line_offset(line)
         if at is not None:
-            number, start = self.src.line_start(at)
-            col = start if at - start < 100 else at
-            extra = {"line": number, "col": col}
-            excerpt, more = self.excerpt(col)
-            what = "excerpts of lines that"
-            if self.study.local(excerpt, what) or self.study.local(more, what):
-                extra = {"line": number, "excerpt": ""}
-        self.em.emit(kind, key, claim, path=self.rel, digest=self.digest, data=data, limitations=self.limits,
-                     coverage="partial" if self.limits else "complete", **extra)
+            extra = {"line": self.src.line_start(at)[0], "excerpt": self.excerpt(at, names or {})}
+        limits = [*self.limits, *limits]
+        self.em.emit(kind, key, claim, path=self.rel, digest=self.digest, data=data, limitations=limits,
+                     coverage="partial" if limits else "complete", **extra)
+
+    def spans(self):
+        if self.secrets is None:
+            self.secrets = safety.Prepared(self.text).secret_spans()
+            self.keys = [s for s in self.secrets if s[2] != "url-password"]
+        return self.secrets
 
     def in_secret(self, start, end):
-        """True when text[start:end] touches a secret of the whole text."""
-        prepared = self.em._texts[self.rel]
-        spans = prepared.secret_spans()
-        k = bisect_left(spans, (end,)) - 1
-        return k >= 0 and spans[k][1] > start
+        """True when text[start:end] touches a secret of the whole text. The password of a URL is none here: _clean
+        takes the user part off."""
+        self.spans()
+        k = bisect_left(self.keys, (end,)) - 1
+        return k >= 0 and self.keys[k][1] > start
 
-    def excerpt(self, col):
-        """(the excerpt the emitter will store for col, the same text up to about 1,024 characters): secrets are
-        replaced in both, so a long one does not hide what stands behind it. The second shows what an excerpt cut in
-        the middle of a path was cut from."""
-        prepared = self.em._texts[self.rel]
-        excerpt = prepared.at(col)
-        end = self.text.find("\n", col)
-        end = len(self.text) if end < 0 else end
-        if end - col < safety.LIMITS["excerpt"] or excerpt == safety.PLACEHOLDER:
-            return excerpt, excerpt
-        parts, pos, room, spans = [], col, 1024, prepared.secret_spans()
-        k = max(0, bisect_left(spans, (col + 1,)) - 1)
+    def excerpt(self, at, names):
+        """The line that holds at, from its start or from at when that is far in, as evidence of the fact and of nothing
+        else: a default password, an address or a token beside it is not stored. Comments are gone, a string literal
+        shows its text only when names ({text: what is shown}) has it or it is an HTTP method, a secret of the whole
+        text is its placeholder, and jsscan.mask takes what looks like a credential in the code that is left."""
+        src, spans = self.src, self.spans()
+        number, start = src.line_start(at)
+        pos = start if at - start < 100 else at
+        end = src._lines[number] - 1 if number < len(src._lines) else len(self.text)
+        room, parts = EXCERPT_FROM, []
+        s, k = max(0, bisect_right(src.starts, pos) - 1), max(0, bisect_left(spans, (pos + 1,)) - 1)
         while pos < end and room > 0:
+            room -= 8                               # a piece that shows nothing costs too
+            while s < len(src.starts) and src.ends[s] <= pos:
+                s += 1
             while k < len(spans) and spans[k][1] <= pos:
                 k += 1
-            start, stop, name = spans[k] if k < len(spans) and spans[k][0] < end else (end, end, "")
-            if start > pos:
-                parts.append(self.text[pos:min(start, pos + room)])
-                room -= start - pos
-            if name and room > 0:
-                parts.append(f"<secret:{name}>")
-                room -= len(name) + 9
+            first, last = (src.starts[s], src.ends[s]) if s < len(src.starts) else (end, end)
+            if first <= pos < last:
+                text = self.text[first + 1:last - 1] if first == pos and last - first <= LITERAL_MAX + 2 else ""
+                shown = names.get(text, text if text.upper() in keys.METHODS else None) if text else None
+                if shown is not None:
+                    parts.append(self.text[pos] + shown + self.text[pos])
+                    pos = last
+                    continue
+            if k < len(spans) and spans[k][0] <= pos:
+                if not src.code[pos].isspace():     # else it stands in a comment
+                    parts.append(f"<secret:{spans[k][2]}>")
+                pos = spans[k][1]                   # however long it is: what stands behind it is judged as well
+                continue
+            stop = min(end, pos + max(room, 1), spans[k][0] if k < len(spans) else end)
+            if first <= pos < last:
+                stop = min(stop, last)
+                inner = range(max(pos, first + 1), min(stop, last - 1))
+                parts += [self.text[pos:inner.start], "*" * len(inner), self.text[max(inner.stop, inner.start):stop]]
+            else:
+                stop = min(stop, first)
+                parts.append(src.code[pos:stop])
+            room -= stop - pos
             pos = stop
-        return excerpt, "".join(parts)
+        return jsscan.mask("".join(parts))
 
     def line_offset(self, number):
         self.src.line_start(0)
         return self.src._lines[number - 1]
 
     def facts(self):
-        em, rel, study = self.em, self.rel, self.study
-        em.text(rel, self.text)
+        rel, study = self.rel, self.study
         names = safety.scrub(self.text)[1]
         for name in sorted(set(names)):
             self.emit("secret.embedded", f"{name}@{self.shown}",
@@ -1296,18 +1405,22 @@ class _File:
 
     def manifest(self):
         study, name, folder, src = self.study, self.name, _folder(self.rel), self.src
-        found = []
+        found, whole = [], False
         try:
             if name == "package.json":
                 found = self.package_json(_json(self.text), folder)
             elif name == "tsconfig.json":
                 study.aliases[folder] = []
+                study.cut_aliases.add(folder)
                 study.aliases[folder] = self.tsconfig(_json(self.text, comments=True), folder)
             elif name == "AndroidManifest.xml":
-                for activity in launchers(self.text):
-                    if not study.local(activity, "activity names"):
-                        self.emit("source.entry", f"{self.shown}#{activity}",
-                                  f"The Android app starts with the activity {activity}.", {"via": "android-launcher"})
+                names, odd = launchers(self.text, src.check)
+                for activity in names:
+                    self.emit("source.entry", f"{self.shown}#{activity}",
+                              f"The Android app starts with the activity {activity}.", {"via": "android-launcher"})
+                if odd:
+                    self.em.note(f"{self.rel}: {odd} launcher activities without a class name were left out")
+            whole = not self.limits
         except safety.Skip as e:
             self.em.skip(self.rel, e.reason, f"{self.rel}: {e.note}")
         except RecursionError:
@@ -1323,6 +1436,7 @@ class _File:
             found = cargo_frameworks(src)
         elif name in MANIFEST_NAMES or name.startswith("build.gradle"):
             found = line_frameworks(name, src)
+        study.unread_manifests += _names_frameworks(name) and not whole
         for framework in found:
             study.frameworks.setdefault(framework, []).append(self.rel)
 
@@ -1342,7 +1456,7 @@ class _File:
             if isinstance(path, str) and path:
                 named.append(("bin", path))
         start = scripts.get("start") if isinstance(scripts, dict) else None
-        for token in start.split() if isinstance(start, str) else ():
+        for token in self.src.ticks(start.split() if isinstance(start, str) else ()):
             path = _join(folder, token.strip("\"'"))
             if path in study.known and not token.strip("\"'").startswith("/"):
                 named.append(("scripts.start", token.strip("\"'")))
@@ -1358,17 +1472,31 @@ class _File:
         options = obj.get("compilerOptions") if isinstance(obj, dict) else None
         options = options if isinstance(options, dict) else {}
         base, paths, out = options.get("baseUrl"), options.get("paths"), []
-        base = _join(folder, base if isinstance(base, str) else ".")
-        for alias, to in paths.items() if isinstance(paths, dict) and base is not None else ():
-            if alias.count("*") != 1 or not isinstance(to, list) or len(alias) > LITERAL_MAX:
+        base, short = base if isinstance(base, str) else ".", True
+        if len(base) > LITERAL_MAX:         # it stands in every path of every alias
+            self.em.note(f"{self.rel}: its baseUrl is too long, so its path aliases were not read")
+            return []
+        base = _join(folder, base)
+        for alias, to in self.src.ticks(paths.items() if isinstance(paths, dict) and base is not None else ()):
+            if alias.count("*") != 1 or not isinstance(to, list):
                 continue
             if len(out) >= ALIAS_MAX:
                 self.em.note(f"{self.rel}: only the first {ALIAS_MAX} path aliases were read")
+                short = False
                 break
+            if len(alias) > LITERAL_MAX or len(to) > TARGETS_MAX \
+                    or any(isinstance(p, str) and len(p) > LITERAL_MAX for p in to):
+                self.em.note(f"{self.rel}: a path alias is too long, or has more than {TARGETS_MAX} paths, and was not "
+                             "read to the end")
+                short = False
+            if len(alias) > LITERAL_MAX:
+                continue
             prefix, _, tail = alias.partition("*")
-            joined = [_join(base, p) for p in to[:20]
+            joined = [_join(base, p) for p in to[:TARGETS_MAX]
                       if isinstance(p, str) and p.count("*") <= 1 and len(p) <= LITERAL_MAX]
             out.append((prefix, tail, [p for p in joined if p]))
+        if short:
+            self.study.cut_aliases.discard(folder)
         return sorted(out, key=lambda a: (-len(a[0]), a[0], -len(a[1]), a[1]))
 
     # ---- code
@@ -1385,11 +1513,14 @@ class _File:
                 continue
             if self.study.local(name, "table names") or self.study.local(info.get("written") or "", "table names"):
                 continue
+            if jsscan.hide_emails(name) != name:
+                self.study.unclean["table names"] = self.study.unclean.get("table names", 0) + 1
+                continue
             models = self.study.tables.setdefault(name, [])
             if info.get("model") and info["model"] not in models:
                 models.append(info["model"])
             self.emit("source.table", name, f"{self.shown} defines the {info['kind']} {name}.", {"access": None},
-                      line=line)
+                      line=line, names={name: name, info.get("written"): name})
 
     def imports(self):
         """Resolve this file's imports into the graph; the source.test record. Returns the spans of the module names."""
@@ -1397,10 +1528,10 @@ class _File:
         read = IMPORTS.get(self.suffix)
         found = read(self.src) if read else []
         resolved, missing, done, judged = set(), set(), {}, set()
-        for _, spec, start, end in found:
+        for _, spec, start, end in self.src.ticks(found):
             if spec not in done:
-                done[spec] = study.resolve(rel, spec)
-                resolved.update(set(done[spec]) - study.hidden)
+                done[spec] = study.resolve(rel, spec) or ("?" in spec and study.resolve(rel, spec.partition("?")[0]))
+                resolved.update(done[spec] or ())
                 study.em.budget.check_time()
             if done[spec] or spec in judged:
                 continue
@@ -1408,26 +1539,31 @@ class _File:
                 study.secret_specs += 1
                 continue
             judged.add(spec)
-            if not study.local(spec, "import specifiers"):
-                missing.add(spec)
-        if resolved:
-            study.imports[rel] = resolved
-        if missing:
-            study.unresolved[rel] = missing
+            name = study.clean(spec, "import specifiers")
+            if name and not study.local(name, "import specifiers"):
+                missing.add(name)
+        study.keep(study.imports, rel, resolved)
+        study.keep(study.unresolved, rel, missing)
         if is_test(rel):
             study.tests.append(rel)
-            self.emit("source.test", self.shown, f"{self.shown} is a test file.",
-                      {"imports": sorted(map(self.em._shown_path, resolved))})
+            shown, less = study.paths(resolved, "imported paths")
+            nearest = next((f for f in _ancestors(_folder(rel)) if f in study.aliases), None)
+            if self.suffix in JS_EXT and nearest in study.cut_aliases:
+                less.append("the path aliases of its tsconfig.json were not all read")
+            self.emit("source.test", self.shown, f"{self.shown} is a test file.", {"imports": shown}, limits=less)
         return [(start, end) for _, _, start, end in found]
 
     def route(self, method, path, at=None):
         masked, back = _masked(path)
+        masked = self.study.clean(masked, "route paths")
+        if masked is None:
+            return
         key = back(keys.route_key(safety.final(method), masked))
         # the key too: a route group or a double slash inside a path is gone in it
         if self.study.local(path, "route paths") or self.study.local(key.partition(" ")[2], "route paths"):
             return
-        self.study.routes.setdefault(self.rel, set()).add(key)
-        self.emit("source.route", key, f"{self.shown} declares the route {key}.", {}, at=at)
+        self.study.keep(self.study.routes, self.rel, (key,))
+        self.emit("source.route", key, f"{self.shown} declares the route {key}.", {}, at=at, names={path: back(masked)})
 
     def route_facts(self):
         src, rel = self.src, self.rel
@@ -1480,7 +1616,8 @@ class _File:
             return
         found = sorted((at, m.group(1)) for rx in data_scan._ENV_USE for at, m in self.src.matches(rx))
         for at, name in found:
-            self.emit("source.env", name, f"{self.shown} reads the environment variable {name}.", {}, at=at)
+            self.emit("source.env", name, f"{self.shown} reads the environment variable {name}.", {}, at=at,
+                      names={name: name})
 
     def table_use(self, spans):
         """data.code_refs for every table a schema file defines. The module names of imports are blanked first: `from

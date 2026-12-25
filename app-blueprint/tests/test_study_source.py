@@ -649,7 +649,6 @@ class LimitsTest(Base):
                 (source.go_imports, "go", 'import (' + '"a"\n' * n), (source.rust_imports, "rust", "mod a;" * n),
                 (source.js_routes, "js", "app.get('/a', h);" * n), (lambda s: source.py_routes(s, "a.py"), "python", "@a.get('/a')\n" * n),
                 (lambda s: source.py_routes(s, "urls.py"), "python", "path('a', b)\n" * n),
-                (lambda s: source.py_routes(s, "a.py"), "python", "@a.route('/a', methods=[" + "'get'," * n + "])"),
                 (source.rust_routes, "rust", '.route("/a", get(b))' * n),
                 (lambda s: source.ruby_routes(s, "config/routes.rb"), "hash", "get '/a'\n" * n),
                 (source.next_exports, "js", "export const GET;" * n), (source.prisma_tables, "c", "model A {\n}\n" * n),
@@ -662,10 +661,119 @@ class LimitsTest(Base):
             src.check = lambda looks=looks: looks.append(1)
             fn(src)
             self.assertGreaterEqual(len(looks), n // 256, text[:20])
+        looks, ns = [], 'xmlns:android="http://schemas.android.com/apk/res/android"'
+        source.launchers(f"<manifest {ns}><application>" + "<activity/>" * n + "</application></manifest>", lambda: looks.append(1))
+        self.assertEqual(len(looks), n)
         for family in list(source._FAMILIES) + ["js"]:
             looks = []
             source._scan("'a' /* */ # \n -- \n" * 40000, family, lambda looks=looks: looks.append(1))
             self.assertGreater(len(looks), 8, family)
+
+    def test_long_loops_over_a_manifest_look_at_the_time(self):
+        for name, text, call in (("package.json", "", lambda f: f.package_json({"scripts": {"start": "x " * 5000}}, "")),
+                                 ("tsconfig.json", "", lambda f: f.tsconfig({"compilerOptions": {"paths": {f"{i}": [] for i in range(5000)}}}, "")),
+                                 ("a.py", "import a\n" * 5000, lambda f: f.imports())):
+            em = engine.Emitter(SID, ".", safety.Budget(), "tool:source@0")
+            study = source._Study(types.SimpleNamespace(path=self.repo, folders=()), em, {"projectRoot": self.root})
+            f = source._File(study, name, name, text, 0, None)
+            looks = []
+            f.src.check = lambda looks=looks: looks.append(1)
+            call(f)
+            self.assertGreaterEqual(len(looks), 5000 // 256, name)
+
+    def test_a_route_with_many_methods_is_not_multiplied(self):
+        path = "/" + "p" * 2000
+        for names, want in ((["m" * i for i in range(1, 17)], 16), (["m" * i for i in range(1, 18)], 1), (["m" * 20], 1), (["m" * 21], 1)):
+            got = source.py_routes(scan(f"@a.route('{path}', methods={names})", "python"), "a.py")
+            self.assertEqual(len(got), want)
+            self.assertEqual({m for _, m, _ in got}, {"ANY"} if len(names) == 17 or len(names[0]) == 21 else set(names))
+
+    def test_a_graph_larger_than_its_file_is_dropped_while_it_grows(self):
+        go = {"go.mod": "module m.test/a", **{f"p/f{i:02}.go": "" for i in range(40)}, **{f"q/g{i:02}.go": 'import "m.test/a/p"' for i in range(40)}}
+        files, sizes, real = {**go, "z.js": "app.get('/z', h); import 'z'"}, [], source._Study.keep
+
+        def keep(study, part, rel, items):
+            real(study, part, rel, items)
+            sizes.append(sum(len(x) for v in study.imports.values() for x in v))
+        for cap, stored in ((40 * 40 * 11 + 10_000, True), (4000, False)):
+            sizes.clear()
+            with mock.patch.dict(safety.LIMITS, laneFileBytes=cap), mock.patch.object(source._Study, "keep", keep):
+                if stored:
+                    with mock.patch.dict(safety.LIMITS, laneFileBytes=10 * cap):
+                        self.lane(files)
+                    self.assertEqual(sum(map(len, self.graph["imports"].values())), 1600)
+                    continue
+                self.lane(files)
+            self.assertIsNone(self.graph)
+            self.assertLessEqual(max(sizes), cap)
+            self.assertEqual(sizes[-1], 0)
+            self.note("graph.json is larger than 0 MiB and was not stored")
+            self.one("source.route", "GET /z")
+            self.assertIn("larger than 32 MiB and was not stored", self.fails("target-unsupported", self.trace, "z.js").message
+                          .replace("than 0", "than 32"))
+
+    def test_a_folder_of_the_config_is_not_multiplied(self):
+        def aliases(base):
+            self.lane({"tsconfig.json": json.dumps({"compilerOptions": {"baseUrl": base, "paths": {"@/*": ["src/*"]}}}), "src/x.ts": "",
+                       "a.test.ts": "import '@/x'"})
+            return self.graph["imports"].get("a.test.ts", [])
+        self.assertEqual(aliases("./" * 1024), ["src/x.ts"])
+        self.assertEqual(self.one("source.test", "a.test.ts")["coverage"], "complete")
+        self.assertEqual(aliases("./" * 1024 + "."), [])
+        self.note("tsconfig.json: its baseUrl is too long, so its path aliases were not read")
+        self.assertEqual(self.one("source.test", "a.test.ts")["coverage"], "partial")
+
+    def test_the_bounds_on_class_names(self):
+        def names(package, name, filters=1):
+            flt = ('<intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/>'
+                   '</intent-filter>')
+            return source.launchers('<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="%s"><application><activity '
+                                    'android:name="%s">%s</activity></application></manifest>' % (package, name, flt * filters))
+        self.assertEqual(names("a.b", ".C", 3), (["a.b.C"], 0))
+        self.assertEqual(names("p" * 500, ".C"), (["p" * 500 + ".C"], 0))
+        self.assertEqual(names("p" * 501, ".C"), ([], 1))
+        self.assertEqual(names("p" * 501, "x.C"), (["x.C"], 0))
+        for bad in ("", "n" * 501, "x@y", "/a/b", "a b"):
+            self.assertEqual(names("a.b", bad), ([], 1), bad)
+
+    def test_a_record_that_may_lack_something_is_partial(self):
+        react = '{"dependencies": {"react": 1}}'
+        bad = {"b/package.json": "{", "b/requirements.txt": "x" * (5 * 1024 * 1024 + 1), "b/pyproject.toml": "a = '\'\'\'\n",
+               "b/Cargo.toml": b"\xff", "b/build.gradle": "/* x"}
+        for rel, text in bad.items():
+            shutil.rmtree(self.repo)
+            self.repo.mkdir()
+            if isinstance(text, bytes):
+                (self.repo / "b").mkdir()
+                (self.repo / rel).write_bytes(text)
+                text = None
+            self.lane({"package.json": react, **({rel: text} if text else {})})
+            rec = self.one("source.framework", "react")
+            self.assertEqual(rec["coverage"], "partial", rel)
+            self.assertEqual(rec["limitations"], ["1 manifests were not read, or not to the end"], rel)
+        self.lane({"b/build.gradle": "", "b/Cargo.toml": "", "c.json": "{", "d.js": "/* x"})
+        self.assertEqual(self.one("source.framework", "react")["coverage"], "complete")
+        for config, whole in (('{"compilerOptions": {"paths": {"@/*": ["s/*"]}}}', True), ("{", False), ("x" * (5 * 1024 * 1024 + 1), False),
+                              (json.dumps({"compilerOptions": {"paths": {"@/*": ["s/*"] * 21}}}), False)):
+            shutil.rmtree(self.repo)
+            self.lane({"tsconfig.json": config, "a/b.test.ts": "import '@/x'", "a/b_test.py": ""})
+            rec = self.one("source.test", "a/b.test.ts")
+            self.assertEqual((rec["coverage"], rec["limitations"]), ("complete", []) if whole else
+                             ("partial", ["the path aliases of its tsconfig.json were not all read"]), config[:40])
+            self.assertEqual(self.one("source.test", "a/b_test.py")["coverage"], "complete")
+
+    def test_entries_the_listing_skipped_are_said(self):
+        self.put("package.json", '{"dependencies": {"react": 1}}', self.repo)
+        real = engine.Target.files
+
+        def files(target, prune=()):
+            yield from real(target, prune)
+            target.on_skip("x.js", "symlink", None)
+        with mock.patch.object(engine.Target, "files", files):
+            self.lane({"a.js": ""})
+        for kind, key in (("source.language", "JavaScript"), ("source.framework", "react")):
+            rec = self.one(kind, key)
+            self.assertEqual((rec["coverage"], rec["limitations"]), ("partial", ["1 entries of the folder were skipped when it was listed"]))
 
     def test_the_bounds_on_names(self):
         for fn, text in ((js, "import '%s'"), (js, "import('%s')"), (py, "import %s"), (py, "from %s import b"), (go, 'import "%s"')):
@@ -900,10 +1008,9 @@ class LeakTest(Base):
         self.note("2 import specifiers name a path on this machine and were left out")
         self.note("1 route paths name a path on this machine and were left out")
         self.note("1 table names name a path on this machine and were left out")
-        self.note("1 activity names name a path on this machine and were left out")
+        self.note("AndroidManifest.xml: 1 launcher activities without a class name were left out")
         self.assertEqual((self.keys("source.table"), self.keys("source.entry")), ([], []))
-        self.note("1 excerpts of lines that name a path on this machine and were left out")
-        self.assertIsNone(self.one("source.route", "GET /ok")["source"]["excerpt"])
+        self.assertEqual(self.one("source.route", "GET /ok")["source"]["excerpt"], "app.get('/ok', h)")
         stored = "".join(TC.project_text(self.root).values())
         machine = TC.machine_strings(self.tmp)
         self.assertFalse([m for m in machine if m in stored])
@@ -942,14 +1049,15 @@ class LeakTest(Base):
         self.assertIn(body[0][5:12], "\n".join(lines))  # positive control
 
     LOGIN = "fixturelogin"
+    HOMES = "/c/home" if os.name == "nt" else "/home"  # a folder on a drive is known with its drive only
 
     def person(self, tail):
         """A path in this user's home folder (a made-up one, which is not on the disk)."""
-        home = os.path.abspath("/".join(("", "home", self.LOGIN)))
+        home = os.path.abspath("/".join(("C:" if os.name == "nt" else "", "home", self.LOGIN)))
         env = mock.patch.dict(os.environ, HOME=home, USERPROFILE=home)
         env.start()
         self.addCleanup(env.stop)
-        return "/".join(("", "home", self.LOGIN, tail))
+        return home.replace("\\", "/") + "/" + tail
 
     def stored(self):
         return "".join(TC.project_text(self.root).values())
@@ -958,42 +1066,44 @@ class LeakTest(Base):
         jwt = "eyJ" + "a" * 1200 + ".eyJ" + "b" * 40 + "." + "c" * 40
         for secret, name in ((jwt, "jwt"), ("Bearer " + "t" * 1500, "bearer")):
             for path in (self.person("work/private.txt"), self.root.as_posix() + "/private.txt"):
-                self.lane({"a.js": f"app.get('/x', h) // {secret} {path}", "b.js": f"app.get('/y', h) // {secret} docs/a.txt"})
-                self.assertIsNone(self.one("source.route", "GET /x")["source"]["excerpt"])
-                self.assertEqual(self.one("source.route", "GET /y")["source"]["excerpt"],
-                                 f"app.get('/y', h) // <secret:{name}> docs/a.txt")
+                self.lane({"a.py": f"os.environ['A'] {secret} {path}", "b.py": f"os.environ['B'] {secret} docs/a.txt"})
+                self.assertIsNone(self.one("source.env", "A")["source"]["excerpt"])
+                self.assertEqual(self.one("source.env", "B")["source"]["excerpt"], f"os.environ['B'] <secret:{name}> docs/a.txt")
                 self.assertNotIn(path, self.stored())
-                self.note("1 excerpts of lines that name a path on this machine and were left out")
+                self.note("1 excerpt named a folder of this machine and was left out")
 
     def test_a_path_cut_by_the_end_of_an_excerpt(self):
         path = self.person("work/private.txt")
-        self.lane({f"a{n}.js": f"app.get('/r{n}', h) // {'a' * n} {path}" for n in range(105, 140)})
-        for n in range(105, 140):
-            self.assertIsNone(self.one("source.route", f"GET /r{n}")["source"]["excerpt"], n)
-        self.assertNotIn(path[:9], self.stored())
+        name = path.index(self.LOGIN)
+        self.lane({f"a{n}.py": f"os.environ['K{n}'] {'a' * n} {path}" for n in range(105, 145)})
+        for n in range(105, 145):
+            shown = 160 - len(f"os.environ['K{n}'] {'a' * n} ")  # of the path
+            self.assertIs(self.one("source.env", f"K{n}")["source"]["excerpt"] is None, shown > name, n)
+        self.assertNotIn(path[:name + 1], self.stored())
 
     def test_which_part_of_a_line_counts(self):
         path = self.person("work/private.txt")
         far = "x" * 120
-        self.lane({"before.js": f"/* {path} */ {far}; app.get('/before', h)", "after.js": f"/* {far} */ app.get('/after', h) // {path}",
-                   "near.js": f"/* {path} */ app.get('/near', h)", "next.js": f"app.get('/next', h)\n// {path}"})
-        got = {k: self.one("source.route", f"GET /{k}")["source"]["excerpt"] for k in ("before", "after", "near", "next")}
-        self.assertEqual(got, {"before": ".get('/before', h)", "after": None, "near": None, "next": "app.get('/next', h)"})
+        self.lane({"a.py": f"{path} {far} os.environ['BEFORE']\n{far} os.environ['AFTER'] {path}\n{path} os.environ['NEAR']\n"
+                           f"os.environ['NEXT']\n{path}\nos.environ['COMMENT'] # {path}\nos.environ['TEXT'], '{path}'"})
+        got = {r["key"]: r["source"]["excerpt"] for r in self.recs if r["kind"] == "source.env"}
+        self.assertEqual(got, {"BEFORE": "os.environ['BEFORE']", "AFTER": None, "NEAR": None, "NEXT": "os.environ['NEXT']",
+                               "COMMENT": "os.environ['COMMENT']", "TEXT": f"os.environ['TEXT'], '{'*' * len(path)}'"})
         self.assertNotIn(path, self.stored())
 
     def test_a_route_that_names_a_path_once_it_is_a_key(self):
         self.person("")
-        me = self.LOGIN
-        self.lane({"a.js": f"app.get('/home/(g)/{me}/(g)/proj', h)\napp.get('/home//////{me}//////proj', h)\napp.get('/ok', h)\n"
-                           f"app.get('/file?of=/home/{me}/proj', h)",
-                   f"app/home/(g)/{me}/(g)/proj/page.tsx": "", "app/homes/(g)/other/page.tsx": ""})
+        me, up = self.LOGIN, self.HOMES
+        self.lane({"a.js": f"app.get('{up}/(g)/{me}/(g)/proj', h)\napp.get('{up}//////{me}//////proj', h)\napp.get('/ok', h)\n"
+                           f"app.get('/file?of={up}/{me}/proj', h)",
+                   f"app{up}/(g)/{me}/(g)/proj/page.tsx": "", "app/homes/(g)/other/page.tsx": ""})
         self.assertEqual(self.keys("source.route"), ["GET /homes/other", "GET /ok"])
         self.assertEqual(sorted(k for v in self.graph["routes"].values() for k in v), ["GET /homes/other", "GET /ok"])
         self.note("4 route paths name a path on this machine and were left out")
 
     def test_a_table_name_is_checked_before_it_is_lower_cased(self):
         with mock.patch.object(evidence, "known_folders", lambda root, folders=(): ("/Home/Some",)), \
-                mock.patch.object(evidence, "names_folder", lambda text, forms: forms[0] in text):
+                mock.patch.object(evidence, "names_folder", lambda text, forms, cut=False: forms[0] in text):
             self.lane({"s.prisma": 'model A {\n  @@map("/Home/Some/x")\n}\nmodel B {\n}'})
         self.assertEqual(self.keys("source.table"), ["b"])
 
@@ -1040,11 +1150,69 @@ class LeakTest(Base):
         self.lane({"a.prisma": f'model A {{\n  @@map("{url}")\n}}', "a.js": f"app.get('/go/{url}/x', h); import '{url}/m.js'; import 'a'",
                    "b.prisma": 'model A {\n  @@map("%s")\n}' % url.replace(word, FT.SECRETS["aws-key"])})
         self.assertNotIn(word.lower(), self.stored().lower())
-        shown = url.replace(word, "<secret:url-password>")
-        self.assertEqual(self.keys("source.table", "a.prisma"), [shown])
+        self.assertEqual(self.keys("source.table", "a.prisma"), [url.replace(word, "<secret:url-password>")])
         self.assertEqual(self.keys("source.table", "b.prisma"), [url.replace(word, "<secret:aws-key>")])
-        self.assertEqual(self.keys("source.route"), ["GET /go/" + shown.replace("//", "/") + "/x"])
-        self.assertEqual(self.graph["unresolved"], {"a.js": ["a"]})
+        clean = url.replace("bob:" + word + "@", "")
+        self.assertEqual(self.keys("source.route"), ["GET /go/" + clean.replace("//", "/") + "/x"])
+        self.assertEqual(self.graph["unresolved"], {"a.js": ["a", clean + "/m.js"]})
+        self.assertEqual(self.keys("secret.embedded", "a.js"), ["url-password@a.js"])
+        self.assertEqual(self.one("secret.embedded", "url-password@a.js")["data"], {"count": 2})
+        self.assertFalse([n for n in self.cov["notes"] if "left out" in n])
+
+    def test_what_an_address_is_stored_as(self):
+        at, mail = "@", "bob.smith" + "@" + "corp.test"
+        for name, want in (
+                ("./a", "./a"), ("react", "react"), ("@scope/pkg/x", "@scope/pkg/x"), ("#internal/x", "#internal/x"), ("node:fs", "node:fs"),
+                ("https://h.test/x.js", "https://h.test/x.js"), ("https://h.test/oak@v10.6.0/mod.ts", "https://h.test/oak@v10.6.0/mod.ts"),
+                ("https://tok" + at + "h.test/x.js", "https://h.test/x.js"), ("https://u:p" + at + "h.test:81/x", "https://h.test:81/x"),
+                ("//u:p" + at + "h.test/x", "//h.test/x"), ("//h.test/x", "//h.test/x"), ("raw!https://u:p" + at + "h.test/x", "raw!https://h.test/x"),
+                ("https://a.test/https://tok" + at + "b.test/x", "https://a.test/https://b.test/x"),
+                ("https://h.test/x.js?token=abc#t=1", "https://h.test/x.js"), ("https://h.test/#t=1", "https://h.test/"),
+                ("./a.svg?token=abc", "./a.svg"), ("./a.svg#t=1", "./a.svg"), ("./a;sid=1/b", "./a/b"),
+                (f"./{mail}/x", "./{id}/x"), (f"https://h.test/{mail}", "https://h.test/{id}"), ("file:///srv/x.js", "file:///srv/x.js"),
+                ("data:text/javascript;base64,QUJD", "data:text/javascript"), ("DATA:,x", "DATA:"), ("virtual://a b/c", "virtual://a b/c"),
+                ("https://u:p/w" + at + "h.test/x", None), ("https://u:1?p" + at + "h.test/x", None), ("//u:p/w" + at + "h.test/x", None), ("", "")):
+            self.assertEqual(source._clean(name), want, name)
+
+    def test_no_address_token_or_mail_of_the_target_is_stored(self):
+        at = "@"
+        never = ("tokvalue1", "tokvalue2", "tokvalue3", "tokvalue4", "tokvalue5", "tokvalue6", "bob.smith", "alice.jones")
+        self.lane({"a.js": f"import 'https://h.test/a.js?k={never[0]}'; import 'https://{never[1]}{at}h.test/b.js'; import './{never[6]}{at}corp.test/c'\n"
+                           f"import 'https://u:{never[2]}/x{at}h.test/d.js'; app.get('https://x', h)\n"
+                           f"app.get('/cb;s={never[3]}/{never[6]}{at}corp.test', h)\napp.get('//u:p/{never[4]}{at}h.test', h)\n"
+                           f"const db = process.env.DB_PASSWORD || '{never[5]}'; // {never[7]}{at}corp.test\n",
+                   "s.prisma": f'model A {{\n  @@map("{never[6]}{at}corp.test")\n}}\nmodel B {{\n}}'})
+        self.assertEqual(self.graph["unresolved"], {"a.js": ["./{id}/c", "https://h.test/a.js", "https://h.test/b.js"]})
+        self.assertEqual(self.graph["routes"], {"a.js": ["GET /cb/{id}"]})
+        self.assertEqual(self.keys("source.table"), ["b"])
+        self.assertEqual("const db = process.env.DB_PASSWORD || '*********';", self.one("source.env", "DB_PASSWORD")["source"]["excerpt"])
+        for what in ("import specifiers", "route paths", "table names"):
+            self.note(f"1 {what} hold an address that could not be taken out and were left out")
+        self.assertEqual([x for x in never if x in self.stored()], [])
+        self.assertTrue(all(x in (self.repo / "a.js").read_text("utf-8") for x in never))  # positive control
+
+    def test_what_an_excerpt_shows(self):
+        key, word, at = FT.SECRETS["aws-key"], "Fixture-Pass" + "Word", "@"
+        for text, want in (
+                ("a('x', process.env.A, `y${b}z`) // c", "a('*', process.env.A, `**{b}*`)"),
+                ("x = os.getenv('A', 'hunter2')", "x = os.getenv('A', '*******')"),
+                (f"f('{key}', os.getenv('A'), {key})", "f('<secret:aws-key>', os.getenv('A'), <secret:aws-key>)"),
+                (f"os.getenv('A'); /* {key} */ b", "os.getenv('A'); b"),
+                (f"os.getenv('A'); u = q://u:{word}{at}h.test", "os.getenv('A'); u = q:"),
+                (f"os.getenv('A'); u = '{'z' * 2000}'; v", "os.getenv('A'); u = '" + "*" * 139),
+                ("z" * 200 + "; os.getenv('A')", "getenv('A')"), ("os.getenv('A', \"get\", 'getx', '')", "os.getenv('A', \"get\", '****', '')")):
+            self.lane({"a.js": text})
+            got = self.one("source.env", "A")["source"]["excerpt"]
+            self.assertEqual(got, want)
+        self.lane({"s.sql": "create table \"mynotes\" (a text default 'hunter2'); -- x\n", "p.prisma": 'model A {\n  @@map("Odd")\n}'})
+        self.assertEqual(self.one("source.table", "mynotes")["source"]["excerpt"], "create table \"mynotes\" (a text default '*******');")
+        self.lane({"a.js": "app.get('/x;s=tok/y?z', auth('tok'), h)", "b.py": "\n@app.route('/z', methods=['PUT'])"})
+        self.assertEqual(self.one("source.route", "GET /x/y")["source"]["excerpt"], "app.get('/x/y', auth('***'), h)")
+        self.assertEqual(self.one("source.route", "PUT /z")["source"]["excerpt"], "@app.route('/z', methods=['PUT'])")
+
+    def test_an_import_with_a_query_names_its_file(self):
+        self.lane({"a.js": "import './b.svg?raw'; import './c?x=1'; import './no?x'", "b.svg": "", "c.js": ""})
+        self.assertEqual((self.graph["imports"], self.graph["unresolved"]), ({"a.js": ["b.svg", "c.js"]}, {"a.js": ["./no"]}))
 
     def test_a_path_that_is_nowhere_on_the_disk_is_left_out_all_the_same(self):
         shallow = os.path.abspath("/t")  # else the temp folder these tests run in would cover the project root
@@ -1062,35 +1230,41 @@ class LeakTest(Base):
                        "s.prisma": f'model A {{\n  @@map("{path}")\n}}\nmodel B {{\n}}'})
             self.assertEqual((self.graph["unresolved"], self.graph["routes"]), ({"a.js": ["ok"]}, {"a.js": ["GET /ok"]}))
             self.assertEqual(self.keys("source.table"), ["b"])
-            self.assertIsNone(self.one("source.route", "GET /ok")["source"]["excerpt"])
-            for n, what in ((3, "import specifiers"), (1, "route paths"), (1, "table names"), (1, "excerpts of lines that")):
+            for n, what in ((3, "import specifiers"), (1, "route paths"), (1, "table names")):
                 self.note(f"{n} {what} name a path on this machine and were left out")
             self.assertFalse([n for n in self.cov["notes"] if "not stored" in n])  # the engine's guard had nothing to do
 
     def test_a_placeholder_that_ends_a_folder_name(self):
-        path = self.person("")[:-1] + FT.SECRETS["aws-key"]
-        self.lane({"a.js": f"import '{path}/x'; import 'ok'; app.get('{path}', h)", f"backup{path}/b.js": ""})
+        self.person("")
+        path = f"{self.HOMES}/{self.LOGIN}" + FT.SECRETS["aws-key"]
+        self.lane({"a.js": f"import '{path}/x'; import 'ok'; app.get('{path}', h)"})
         self.assertEqual(self.graph, {"files": ["a.js"], "imports": {}, "routes": {}, "tests": [], "unresolved": {"a.js": ["ok"]}})
 
     def test_a_file_whose_own_path_names_a_folder_of_this_machine(self):
+        """A path of the target is relative to it: it stays in the graph; only a record that says it is judged."""
         self.person("")
-        inside = f"backup/home/{self.LOGIN}"
-        self.lane({f"{inside}/x.js": "app.get('/x', h)", f"{inside}/package.json": '{"dependencies": {"react": 1}}',
-                   "backup/home/a.js": f"import './{self.LOGIN}/x'; import './b'; import 'c'", "backup/home/b.js": "", f"home/{self.LOGIN}2/y.js": ""})
-        self.assertEqual(self.graph["files"], ["backup/home/a.js", "backup/home/b.js", f"home/{self.LOGIN}2/y.js"])
-        self.assertEqual(self.graph["imports"], {"backup/home/a.js": ["backup/home/b.js"]})
-        self.assertEqual(self.graph["unresolved"], {"backup/home/a.js": ["c"]})
-        self.assertEqual((self.graph["routes"], self.keys("source.framework")), ({}, []))
-        self.note("2 files name a path on this machine and were left out")
-        self.assertEqual((self.cov["filesSkipped"], self.cov["skipped"]), (2, {"unsafe-path": 2}))
-        self.assertEqual(self.one("source.language", "JavaScript")["data"]["files"], 4)
+        plain, odd = f"backup{self.HOMES}/{self.LOGIN}", f".backup{self.HOMES}/{self.LOGIN}"
+        self.lane({f"{plain}/x.js": "app.get('/x', h)", f"{plain}/package.json": '{"dependencies": {"react": 1}}',
+                   f"{odd}/y.js": "app.get('/y', h)", f"{odd}/package.json": '{"dependencies": {"react": 1}}',
+                   "a.test.js": f"import './{plain}/x'; import './{odd}/y'; import 'c'"})
+        self.assertEqual(self.graph["files"], sorted(["a.test.js"] + [f"{d}/{n}" for d in (plain, odd) for n in ("package.json", "x.js" if d == plain else "y.js")]))
+        self.assertEqual(self.graph["imports"], {"a.test.js": [f"{odd}/y.js", f"{plain}/x.js"]})
+        self.assertEqual(self.graph["routes"], {f"{plain}/x.js": ["GET /x"], f"{odd}/y.js": ["GET /y"]})
+        less = "1 paths that name a folder of this machine were left out"
+        for kind, key, name, kept in (("source.framework", "react", "from", f"{plain}/package.json"), ("source.test", "a.test.js", "imports", f"{plain}/x.js")):
+            rec = self.one(kind, key)
+            self.assertEqual((rec["data"], rec["coverage"], rec["limitations"]), ({name: [kept]}, "partial", [less]))
+        self.assertEqual(self.keys("source.route"), ["GET /x"])
+        self.note("1 record that named a folder of this machine was not stored")
+        self.assertEqual(self.cov["filesSkipped"], 0)
 
     def test_what_is_on_the_disk_changes_nothing(self):
         """Only the project and the studied folder count as known here, so a path in the temp folder can come and go."""
         there = self.tmp / "else where" / "x.js"
         files = {"a.js": f"import '{there.as_posix()}'; import '/etc/hosts'\napp.get('/etc/hosts', h)\napp.get('/users/public', h)\n"
                          f"app.get('/dev/null', h) // {there.as_posix()}\napp.get('/usr/bin/env', h)"}
-        with mock.patch.object(evidence, "known_folders", lambda root, folders=(): evidence.folder_forms([root, *folders])):
+        with mock.patch.object(evidence, "known_folders", lambda root, folders=(): evidence.folder_forms([root, *folders])), \
+                mock.patch.object(evidence, "_USER_FOLDER", re.compile("(?!)")):  # the temp folder is in the user's home
             stored = []
             for _ in range(2):
                 self.lane(files)
@@ -1130,19 +1304,20 @@ class LeakTest(Base):
 
     def test_a_path_with_backslashes_only(self):
         self.person("")
-        path = "\\".join(("", "home", self.LOGIN, "work", "a.txt"))
-        self.lane({"a.py": f"os.environ['A']  # {path}", "s.prisma": f'model A {{\n  @@map("{path}")\n}}\nmodel B {{\n}}'})
+        path = self.person("work/a.txt").replace("/", "\\")
+        self.lane({"a.py": f"os.environ['A']  {path}", "s.prisma": f'model A {{\n  @@map("{path}")\n}}\nmodel B {{\n}}'})
         self.assertIsNone(self.one("source.env", "A")["source"]["excerpt"])
         self.assertEqual(self.keys("source.table"), ["b"])
         self.assertNotIn(self.LOGIN, self.stored())
 
     def test_a_studied_folder_at_the_top_of_the_disk_is_no_prefix(self):
         top = Path(os.path.abspath("/fixture-top"))  # every route below /fixture-top would be lost
-        for folder, want in ((top, False), (top / "deep" / "er", True)):
+        for folder, deep in ((top, False), (top / "deep" / "er", True)):
             study = source._Study(types.SimpleNamespace(path=folder, folders=(str(folder),)), engine.Emitter(SID, ".", safety.Budget(), "tool:source@0"),
                                   {"projectRoot": self.root})
             route = folder.as_posix().removeprefix(folder.drive) + "/x.js"
-            self.assertIs(study.local(route, "x"), want)
+            self.assertIs(study.local(route, "x"), deep and not folder.drive)
+            self.assertIs(study.local(folder.as_posix() + "/x.js", "x"), deep or bool(folder.drive))
 
     def test_the_letters_a_secret_is_masked_with_are_not_in_the_text(self):
         key = FT.SECRETS["aws-key"]
@@ -1460,8 +1635,58 @@ class TraceTest(Base):
             path = evidence.study_dir(self.root, SID) / "graph.json"
             path.write_text(json.dumps(dict(self.graph, files=names)), encoding="utf-8")
             looks.clear()
-            trace._Graph(self.root, SID)
+            trace._Graph(self.root, SID, {})
             self.assertGreaterEqual(len(looks), 300)
+            looks.clear()
+            trace._route_keys(types.SimpleNamespace(routes={"a.js": [f"GET /{i}" for i in range(3000)]}), "/x", [])
+            self.assertGreaterEqual(len(looks), 3000 // 256)
+
+    def test_a_route_search_that_runs_out_of_time(self):
+        limits, real = [], safety.Budget
+        with mock.patch.object(safety, "Budget", lambda: real(clock=Clock(3))):
+            got = trace._route_keys(types.SimpleNamespace(routes={n: ["GET /x"] for n in "abc"}), "/x", limits)
+        self.assertEqual((got, limits), ({"GET /x"}, ["the search for the route was stopped by the time-limit"]))
+
+    def test_a_graph_that_was_refused_is_said(self):
+        def refuse(em, name, data):
+            em._add_note(f"graph.json named a folder of this machine in 2 strings, the first in the entry of a.js, and was not stored", True)
+        with mock.patch.object(engine.Emitter, "file", refuse):
+            self.lane({"a.js": "x"})
+        self.assertIsNone(self.graph)
+        e = self.fails("target-unsupported", self.trace, "a.js")
+        self.assertIn("it named a folder of this machine and was not stored", e.message)
+        self.assertNotIn("run study source on its target first", e.message)
+        path = evidence.study_dir(self.root, SID) / "study.json"
+        study = json.loads(path.read_text("utf-8"))
+        first = "run study source on its target first"
+        for notes, want in ((["graph.json is larger than 32 MiB and was not stored"], "it was larger than 32 MiB and was not stored"),
+                            (["x", 5, None, {}], first), ([], first), ("graph.json named a folder of this machine in it was not stored", first),
+                            (["graph.json x was not stored"], first), (None, first)):
+            study["coverage"]["notes"] = notes
+            with mock.patch.object(evidence, "load_study", lambda root, sid: study):
+                self.assertIn(want, self.fails("target-unsupported", self.trace, "a.js").message, notes)
+        for coverage in (None, [], 5):
+            self.assertIsNone(trace._refused_graph({"coverage": coverage}))
+
+    def test_a_graph_the_engine_really_refuses(self):
+        with mock.patch.object(source._Study, "local", lambda *a: False):
+            self.lane({"a.js": f"import '{self.root.as_posix()}/x'"})
+        self.assertIsNone(self.graph)
+        self.assertIn("it named a folder of this machine", self.fails("target-unsupported", self.trace, "a.js").message)
+
+    def test_links_are_not_multiplied(self):
+        self.lane({"a.js": "import './b'\n" + "\n".join(f"app.get('/x/:p{i}', h)" for i in range(25)), "b.js": ""})
+        self.assertIn("25 route records match the seed; each record links to the first 20", self.trace("GET /x/:id")["limitations"])
+        links = [r["links"] for r in evidence.load(self.root, SID) if r["kind"] == "trace.file"]
+        self.assertEqual([len(x) for x in links], [20, 20])
+
+    def test_a_seed_with_an_address_is_looked_for_and_not_stored(self):
+        mail, word = "bob.smith" + "@" + "corp.test", "tokvalue1"
+        self.lane({"a.js": f"x = '{mail}'; y = 'https://h.test/a?k={word}'; app.get('/cb', h)"})
+        for seed in (mail, f"https://h.test/a?k={word}", f"/cb?k={word}"):
+            self.assertEqual([f["path"] for f in self.trace(seed)["files"]], ["a.js"], seed)
+        text = "".join(TC.project_text(self.root).values()) + " ".join(TC.project_text(self.root))
+        self.assertEqual([x for x in ("bob.smith", "bob-smith", word) if x in text], [])
 
     def test_the_lock_is_held_while_the_trace_is_written(self):
         self.lane({"a.js": "x"})
@@ -1737,7 +1962,7 @@ class PackageTest(unittest.TestCase):
                 self.assertNotIn(bad, src, f"{path.name}: {bad}")
             self.assertIsNone(re.search(r"(?<![\w.])(exec|eval|compile|__import__)\(", src), path.name)
             self.assertEqual(len(re.findall(r"git_ls_files\(", src)), 1 if path.name == "source.py" else 0)
-            self.assertNotRegex(src, r"(?m)^\s*(from|import) .*\b(web|jsscan|desktop|mobile|datafiles|asar|dex)\b")
+            self.assertNotRegex(src, r"(?m)^\s*(from|import) .*\b(web|desktop|mobile|datafiles|asar|dex)\b")
         self.assertNotIn("source", re.findall(r"(?m)^from bp\.study import (.*)$", OWN_SOURCES[1].read_text("utf-8"))[0])
 
     def test_python_3_10_can_read_the_files(self):
@@ -1775,6 +2000,7 @@ REGEX_CASES = {
     r"module\s+[\"`]?([^\s\"`]+)": ("match", "module ", " ", "a"), r"gem\s*(?:\(\s*)?[\"']rails[\"']": ("match", "gem", " ", "'rails'"),
     r"flutter\s*:|sdk\s*:\s*[\"']?flutter\b": ("match", "sdk", " ", ": flutter"),
     r"(?:model|view)\s+\w+\s*\{": ("match", "model ", "a", "{"),
+    r"[\w.$]{1,500}": ("match", "a", "a", " "),
     r"\bif\s*(?:\(\s*)?__name__\s*==\s*[\"']__main__[\"']": ("scan", "if ", " ", "__name__"),
     r"\bfn\s+main\s*\(": ("scan", "fn main", " ", "("), r"\bfunc\s+main\s*\(": ("scan", "func main", " ", "("),
     r"(?:([A-Za-z]{1,10})[ \t]{1,20})?(/\S{0,500})": ("match", "GET ", "/", " "),
