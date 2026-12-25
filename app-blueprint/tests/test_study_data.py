@@ -2445,7 +2445,9 @@ class StatementTimeTest(ChildProject):
                         "CREATE INDEX i ON zz (\"é \ud7ff\")")
         here = datafiles._schema_here(path, safety.Budget())
         self.assertEqual(_SCHEMA(path, safety.Budget()), here)
-        self.assertEqual(_SCHEMA(os.path.relpath(path), safety.Budget()), here)     # the child works elsewhere
+        self.addCleanup(os.chdir, os.getcwd())     # a relative path is this process's: the child works elsewhere
+        os.chdir(self.tmp)      # not from the checkout: on Windows that may be on another drive
+        self.assertEqual(_SCHEMA(path.relative_to(self.tmp), safety.Budget()), here)
         self.study(path)
         want = self.records()
         with mock.patch.object(datafiles, "_schema", datafiles._schema_here):
