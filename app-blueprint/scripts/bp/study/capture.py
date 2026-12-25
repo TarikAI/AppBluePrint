@@ -119,7 +119,9 @@ SKELETON = {
 _USERPASS = re.compile(r"(?<![\w.%+-])[\w.%+-]{1,64}:[^\s/:@\"'<>]{1,256}@(?=[\w\[])")
 # a name and the ':' or '=' after it
 _ASSIGNED = re.compile(r"(?<![A-Za-z0-9_.<-])([A-Za-z0-9_.-]{1,200})([\"'\])]{0,3}[^\S\n]{0,4}[:=][^\S\n]{0,4})")
-_WORDS = frozenset(("pass", "passcode", "passphrase", "pin", "otp", "sid", "auth"))  # credential names as whole words
+_WORDS = frozenset(("pass", "passcode", "passphrase", "pin", "otp", "sid", "auth", "bearer", "jwt", "pw", "psk", "totp",
+                    "creds", "csrf", "sig", "signature", "dbpass", "userpass", "accesskey"))  # names, as whole words
+_WORD_PAIRS = frozenset(("accesskey", "signingkey", "encryptionkey"))  # and as two words side by side
 _CAMEL = re.compile(r"[A-Z]{1,64}(?![a-z])|[A-Z]?[a-z]{1,64}|[0-9]{1,64}")  # the words of a name
 # a path of a computer: a drive, a UNC or device path, a file: URL, a rooted folder of users or of the system
 _FOREIGN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z](?::[\\/]|%3[Aa](?:[\\/]|%2[Ff]|%5[Cc]))"
@@ -154,7 +156,9 @@ def credential_name(name):
     one of the short words, as a whole word of the name."""
     words = _CAMEL.findall(name)
     probe = "_".join(words) + '="x"'  # the words alone: an address or a URL in a key is not a credential name
-    return jsscan.mask(probe) != probe or any(word.lower() in _WORDS for word in words)
+    low = [word.lower() for word in words]
+    return jsscan.mask(probe) != probe or any(word in _WORDS for word in low) \
+        or any(a + b in _WORD_PAIRS for a, b in zip(low, low[1:]))
 
 
 def hide_assigned(text):

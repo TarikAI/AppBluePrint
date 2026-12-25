@@ -1700,7 +1700,7 @@ class CredentialTest(Project):
                              name)
         for name in ("_USERPASS", "_ASSIGNED", "_CAMEL", "_FOREIGN", "_PATH_END", "_RUN", "_AUTHORITY"):
             self.assertEqual(getattr(capture, name).pattern, getattr(importers, name).pattern, name)
-        self.assertEqual(capture._WORDS, importers._WORDS)
+        self.assertEqual((capture._WORDS, capture._WORD_PAIRS), (importers._WORDS, importers._WORD_PAIRS))
 
 
 SLACK = "https://hooks.slack.com/services/T0000AAAA/B0000BBBB/" + "abCd1fGh2jKl3nOp" + "4qRs5tUv"
@@ -2726,6 +2726,34 @@ class RouteInResultTest(Project):
         with mock.patch.object(evidence, "known_folders", lambda *a: tuple(evidence.path_forms("/api/12345/app"))):
             _, records = self.rea([rec(1, ["/api/12345/app/x", "/api/password=abc"])])
         self.assertEqual(records[0]["data"]["result"], ["<path>", "<text:17 chars>"])
+
+
+class CredentialBesideTest(Project):
+    """A value that a name beside it makes a credential (S2)."""
+
+    def test_in_every_shape_it_takes(self):
+        pw = PASSWORD
+        shapes = [{"Name": "password", "Value": pw}, {"header": "Authorization", "value": pw},
+                  {"id": "password", "value": pw}, {"Field": "secret", "value": pw}, {"param": "token", "Val": pw},
+                  {"key": "password", "val": pw}, ["--password", pw], ["password", pw], ["mysql", "-u", "a:" + pw, "db"],
+                  ["run", "--password", pw, "x"], {"headers": [["Authorization", pw]]}, {"headers": [["X-Custom", pw]]},
+                  {"headers": {"X-Custom": pw}}, {"cookies": [pw]}, {"headers": pw}, {"Cookies": [{"name": "a", "v": pw}]},
+                  {"request": {"headers": {"a": {"b": pw}}}}]
+        shapes += [{word: pw} for word in ("bearer", "jwt", "pw", "psk", "totp", "creds", "csrf", "sig", "signature",
+                                           "access_key", "AccessKeyId", "signingKey", "encryptionKey", "dbpass",
+                                           "userpass")]
+        _, records = self.rea([rec(i, shape) for i, shape in enumerate(shapes)])
+        self.assertEqual(len(records), len(shapes))
+        for record in records:
+            self.assertNotIn(PASSWORD, json.dumps(record), record["claim"])
+
+    def test_the_names_stay(self):
+        result = {"headers": [["Accept", "x"], {"name": "Host", "value": "y"}], "pair": ["width", "height"],
+                  "darkMode": True, "list": ["a", "b", "c"]}
+        _, records = self.rea([rec(1, result)])
+        self.assertEqual(records[0]["data"]["result"], {
+            "headers": [["Accept", "<redacted>"], {"name": "Host", "value": "<redacted>"}],
+            "pair": ["width", "height"], "darkMode": True, "list": ["a", "b", "c"]})
 
 
 if __name__ == "__main__":

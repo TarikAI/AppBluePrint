@@ -75,6 +75,9 @@ _COUNT_WORDS = frozenset(("count", "total", "num", "number", "size", "length", "
                           "max", "min", "retries"))
 _PLURALS = frozenset(("tokens", "secrets", "passwords", "cookies", "sessions", "credentials"))
 _HEADERS = frozenset(("header", "headers", "cookie", "cookies"))
+_NAMERS = frozenset(("name", "key", "header", "id", "field", "param"))  # a key under which a value names another
+_VALUES = frozenset(("value", "val"))
+_FLAGS = ("-p", "-u")  # options of a command whose value is a credential
 _EMBEDDED = re.compile(r"(?<![A-Za-z])(?:https?|wss?)://[^\s\"'<>`]{1,4096}")  # a URL among other words
 _IDENTIFIER = re.compile(r"[\w.$-]{1,512}")
 # the rule of the mobile lane (a placeholder too): Google's client ids are long and hold dots
@@ -100,7 +103,9 @@ _ANDROID = "{http://schemas.android.com/apk/res/android}"
 _USERPASS = re.compile(r"(?<![\w.%+-])[\w.%+-]{1,64}:[^\s/:@\"'<>]{1,256}@(?=[\w\[])")
 # a name and the ':' or '=' after it
 _ASSIGNED = re.compile(r"(?<![A-Za-z0-9_.<-])([A-Za-z0-9_.-]{1,200})([\"'\])]{0,3}[^\S\n]{0,4}[:=][^\S\n]{0,4})")
-_WORDS = frozenset(("pass", "passcode", "passphrase", "pin", "otp", "sid", "auth"))  # credential names as whole words
+_WORDS = frozenset(("pass", "passcode", "passphrase", "pin", "otp", "sid", "auth", "bearer", "jwt", "pw", "psk", "totp",
+                    "creds", "csrf", "sig", "signature", "dbpass", "userpass", "accesskey"))  # names, as whole words
+_WORD_PAIRS = frozenset(("accesskey", "signingkey", "encryptionkey"))  # and as two words side by side
 _CAMEL = re.compile(r"[A-Z]{1,64}(?![a-z])|[A-Z]?[a-z]{1,64}|[0-9]{1,64}")  # the words of a name
 # a path of a computer: a drive, a UNC or device path, a file: URL, a rooted folder of users or of the system
 _FOREIGN = re.compile(r"(?<![A-Za-z0-9])[A-Za-z](?::[\\/]|%3[Aa](?:[\\/]|%2[Ff]|%5[Cc]))"
@@ -135,7 +140,9 @@ def credential_name(name):
     one of the short words, as a whole word of the name."""
     words = _CAMEL.findall(name)
     probe = "_".join(words) + '="x"'  # the words alone: an address or a URL in a key is not a credential name
-    return jsscan.mask(probe) != probe or any(word.lower() in _WORDS for word in words)
+    low = [word.lower() for word in words]
+    return jsscan.mask(probe) != probe or any(word in _WORDS for word in low) \
+        or any(a + b in _WORD_PAIRS for a, b in zip(low, low[1:]))
 
 
 def hide_assigned(text):
@@ -432,7 +439,8 @@ class _Result:
             self.replaced = True
         return out
 
-    def walk(self, v, depth=0, headed=False):
+    def walk(self, v, depth=0, headed=False, listed=False):
+        """headed: v stands under headers or cookies; listed: it is an item of a list."""
         self.seen += 1
         if not self.seen % 64:
             self.budget.check_time()
@@ -450,11 +458,23 @@ class _Result:
             self.room -= 2
             if isinstance(v, list):
                 out = []
-                for item in v:
+                pair = len(v) == 2
+                before = None
+                for i, item in enumerate(v):
                     if self.room <= 0:
                         self.cut = True
                         break
-                    out.append(self.walk(item, depth + 1, headed))
+                    flagged = isinstance(before, str) and len(before) <= 200 and not any(map(str.isspace, before)) \
+                        and (before in _FLAGS or (pair or before.startswith("-")) and credential_name(before))
+                    before = item
+                    # under headers every value is hidden; of a [name, value] pair in the list, the name stays
+                    if item is not None and not isinstance(item, bool) and (flagged or headed and not (
+                            isinstance(item, (dict, list)) or listed and pair and not i)):
+                        out.append("<redacted>")
+                        self.replaced = True
+                        self.room -= 12
+                        continue
+                    out.append(self.walk(item, depth + 1, headed, True))
                 return out
             return self.object(v, depth, headed)
         self.room -= 8
@@ -464,7 +484,13 @@ class _Result:
         return v
 
     def object(self, v, depth, headed):
-        named = any(isinstance(v.get(k), str) and credential_name(v[k][:200]) for k in ("name", "key"))
+        named = paired = False
+        for i, (key, value) in enumerate(v.items()):
+            if not i % 1024:
+                self.budget.check_time()
+            low = key.lower() if len(key) <= 8 else ""
+            paired = paired or low in _VALUES
+            named = named or low in _NAMERS and isinstance(value, str) and credential_name(value[:200])
         out, repeats = {}, {}
         for i, key in enumerate(sorted(v)):
             if not i % 64:
@@ -485,13 +511,15 @@ class _Result:
                 name = f"{plain}#{repeats[plain]}"
             self.room -= len(name) + 4
             value = v[key]
-            hidden = credential_name(key) or (key.lower() == "value" and (headed or named))
+            low, inside = key.lower(), any(w in _HEADERS for w in _words(key))
+            hidden = credential_name(key) or (low in _VALUES and named) or not isinstance(value, (dict, list)) and (
+                headed and not (paired and low in _NAMERS) or inside and low not in _NAMERS)
             if hidden and value is not None and not _counted(key, value):
                 out[name] = "<redacted>"
                 self.replaced = True
                 self.room -= 12
                 continue
-            out[name] = self.walk(value, depth + 1, headed or any(w in _HEADERS for w in _words(key)))
+            out[name] = self.walk(value, depth + 1, headed or inside)
         return out
 
 
