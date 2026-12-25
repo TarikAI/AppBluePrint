@@ -16,6 +16,7 @@ note per reason; what an excerpt hides is in no key, claim or data.
 Imports evidence (machine_path) and study.asar, study.jsscan and study.safety.
 """
 import bisect
+import html
 import itertools
 import json
 import re
@@ -46,6 +47,8 @@ SHARED = "members that ask for far more bytes than the archive holds were not re
 STOPPED = "the reading stopped inside a file; not all of its records are stored"
 DEEPER = "{} app.asar files lie deeper in the folder and were not read"
 NOT_IN_APP = "this file was not found in the app"
+STRAY_SCRIPT = "the page also names a script by a path that leads out of the app; it was left out"
+STRAY_MAIN = "main names a file by a path that leads out of the app; it was left out"
 DEPENDENCY = "this belongs to a dependency of the app (node_modules), not to the app itself"
 SIDE_NAMED = "the side is told by a webPreferences object that names this file as preload script"
 SIDE_BRIDGE = "the side is told by the call of contextBridge.exposeInMainWorld in this file"
@@ -113,6 +116,8 @@ _SCRIPT_SRC = re.compile(r'''(?i)src\s{0,8}=\s{0,8}(?:"([^"\n]{0,2048})"|'([^'\n
 UPDATERS = {"electron-updater": "The app updates itself with electron-updater.",
             "autoUpdater": "The app sets the address autoUpdater asks for updates."}
 _TAG_MAX = 8192
+_BLANK = "".join(map(chr, range(33)))    # what a browser cuts off an address ...
+_BREAKS = dict.fromkeys(map(ord, "\t\n\r"))  # ... and leaves out inside it
 _VALUE_MAX = 2048        # characters of the value of preload
 _BRANCHES = 32           # steps while it is split
 _ENDINGS = ("", ".js", ".json", ".node")            # what Node tries behind a name
@@ -424,11 +429,29 @@ class _File:
         return k < len(self._spans) and self._spans[k][0] < end
 
     def local(self, value):
-        """True for a value that is a path on a computer: a drive, a file: URL, a backslash, or a folder of this one."""
-        if "\\" in value or value[:5].lower() == "file:" or (value[1:2] in (":", "|") and value[2:3] == "/"
-                                                              and value[:1].isalpha()):
-            return True
-        return "/" in value and evidence.machine_path(self.lane.root, value, folders=self.lane.target.folders)
+        """True for a value that is a path on a computer, as it stands or once it is decoded: a drive, a file: URL, a
+        backslash, or a folder of this one."""
+        for v in _readings(value):
+            if v is None or "\\" in v or v[:5].lower() == "file:" or (v[1:2] in (":", "|") and v[2:3] == "/"
+                                                                      and v[:1].isalpha()):
+                return True
+            if "/" in v and evidence.machine_path(self.lane.root, v, folders=self.lane.target.folders):
+                return True
+        return False
+
+    def strays(self, path, based=False):
+        """True when path, the final text that names a file, is no path inside the app: local(), or in any reading of
+        it absolute or on a drive. based: it is read below a known folder, where a '/' before it means nothing."""
+        for v in _readings(path):
+            if v is None or self.local(v):
+                return True
+            while v.startswith("./"):
+                v = v[2:]
+            parts = v.split("/")
+            if (v.startswith("/") and not based) or v.lstrip("/")[:5].lower() == "file:" \
+                    or any(p[1:2] in (":", "|") and p[0].isalpha() and (len(p) == 2 or p is parts[0]) for p in parts):
+                return True
+        return False
 
     def leave(self, why, count=1):
         self.lane.left[why] += count
@@ -551,7 +574,7 @@ class _File:
     def emit(self, kind, key, claim, data, limitations=(), **place):
         if _dependency(self.path) or (kind == "desktop.process" and _dependency(key.partition(":")[2])):
             limitations = (*limitations, DEPENDENCY)
-        partial = self.replaced or not {CUT_OBJECT, UNSURE, MORE}.isdisjoint(limitations)
+        partial = self.replaced or not {CUT_OBJECT, UNSURE, MORE, STRAY_SCRIPT}.isdisjoint(limitations)
         self.em.emit(kind, key, claim, path=self.stored, digest=self.digest, data=data,
                      limitations=tuple(limitations) + ((safety.UTF8_NOTE,) if self.replaced else ()),
                      coverage="partial" if partial else "complete", **place)
@@ -808,7 +831,12 @@ class _File:
             return "local"
         if any("${" in v for v, _, _ in values):
             return "built"
-        return bases, "/".join(v for v, _, _ in values), [(s, e) for _, s, e in values], sure
+        joined = "/".join(v for v, _, _ in values)
+        if _url(joined):
+            return "url"
+        if self.strays(joined, len(bases) == 1):
+            return "local"
+        return _unfit(joined) or (bases, joined, [(s, e) for _, s, e in values], sure)
 
     def stored_folder(self):
         """The folder of this file in the app."""
@@ -944,6 +972,19 @@ def _joins(callee):
     head, _, last = callee.rpartition(".")
     known = "".join(head.split()) in _PATH_MODULES and last.strip() or (_names(callee) or [""])[-1]
     return known if known in ("join", "resolve") else ""
+
+
+def _readings(value):
+    """value, and what it becomes when its %XX and HTML entities are decoded, up to three times; None behind them when
+    that still changes it."""
+    yield value
+    for i in range(4):
+        if "%" not in value and "&" not in value:
+            return
+        value, before = _decoded(html.unescape(value)), value
+        if value == before:
+            return
+        yield value if i < 3 else None
 
 
 def _decoded(value):
@@ -1282,12 +1323,20 @@ def _package(f, preloads):
         if dependency is not None:
             names.append(dependency)
     limits = () if version else (NO_VERSION,)
+    place = None
+    if raw and main is None and f.strays(raw):
+        limits += (STRAY_MAIN,)
+    elif main:
+        place = None if f.strays(main) else f.resolve(("",), main)
+        if place is None:
+            f.leave("local" if f.strays(main) else "built")
+            main, limits = None, limits + (STRAY_MAIN,)
     if name and version and ":" in name[1:-1]:  # with the '@' of the key it reads like user:password@host
         f.leave("secret")
         name = None
     if name and version and len(name) + 1 + len(version) > NAME_MAX:
         f.leave("long")
-        version, limits = None, (LONG_VERSION,)
+        version, limits = None, (LONG_VERSION,) + limits
     if over:
         f.leave("names", over)
         limits += (f"{over} more dependency names not kept",)
@@ -1296,14 +1345,11 @@ def _package(f, preloads):
         f.em.emit("desktop.package", key, f"The app is {key}.", path=f.stored, digest=f.digest,
                   data={"main": main, "dependencies": names},
                   limitations=limits + ((safety.UTF8_NOTE,) if f.replaced else ()),
-                  coverage="partial" if f.replaced or over else "complete")
+                  coverage="partial" if f.replaced or over or STRAY_MAIN in limits else "complete")
     else:
         f.em.note("package.json gives no usable name; its package record was not stored")
-    if main:
-        place = f.resolve(("",), main)
-        if place is None:
-            f.leave("built")
-        elif safety.scrub(place[0])[1]:
+    if place:
+        if safety.scrub(place[0])[1]:
             f.leave("secret")
         elif _unfit(place[0]):
             f.leave(_unfit(place[0]))
@@ -1463,18 +1509,8 @@ def _scheme(f, scheme, offset, spans, limits=()):
 def _page(f, preloads):
     """The page itself, the scripts it loads, and its inline scripts, read like any JavaScript."""
     f.secrets()
-    if safety.scrub(f.stored)[1]:
-        f.leave("secret")
-    elif _unfit(f.stored):
-        f.leave(_unfit(f.stored))
-    elif len("renderer:") + len(f.stored) > NAME_MAX:
-        f.leave("long")
-    else:
-        owner = "A dependency of the app" if _dependency(f.path) else "The app"
-        f.emit("desktop.process", f"renderer:{f.stored}", f"{owner} has the page {f.stored}.", {})
-    jsscan.framework_markers(f.text, f.stored, f.digest, f.em, source="html", replaced=f.replaced)
     text, code, pos, inline = f.text, [], 0, []
-    end = 0
+    end, stray = 0, False
     for g, m in f.matches(_SCRIPT_OPEN):
         if g < end:
             continue
@@ -1489,7 +1525,7 @@ def _page(f, preloads):
         found = _SCRIPT_CLOSE.search(text, close + 1)
         end = found.start() if found else len(text)
         tag = text[g:min(close + 1, g + _TAG_MAX)]
-        _loads(f, tag, g)
+        stray = _loads(f, tag, g) or stray
         kind = _SCRIPT_TYPE.search(tag)
         if "__NEXT_DATA__" in tag or (kind and kind.group(1).lower() not in _SCRIPT_TYPES):
             continue
@@ -1497,6 +1533,17 @@ def _page(f, preloads):
         pos = end
         if text[close + 1:end].strip():
             inline.append((close + 1, end))
+    if safety.scrub(f.stored)[1]:
+        f.leave("secret")
+    elif _unfit(f.stored):
+        f.leave(_unfit(f.stored))
+    elif len("renderer:") + len(f.stored) > NAME_MAX:
+        f.leave("long")
+    else:
+        owner = "A dependency of the app" if _dependency(f.path) else "The app"
+        f.emit("desktop.process", f"renderer:{f.stored}", f"{owner} has the page {f.stored}.", {},
+               (STRAY_SCRIPT,) if stray else ())
+    jsscan.framework_markers(f.text, f.stored, f.digest, f.em, source="html", replaced=f.replaced)
     if inline:
         _facts(f, "".join(code) + _spaces(text[pos:]), inline, preloads)
     f.flush()
@@ -1511,7 +1558,7 @@ def _spaces(text):
 
 
 def _loads(f, tag, offset):
-    """The script a <script src> names, when it is a file of the app."""
+    """The script a <script src> names, when it is a file of the app. True when its path leads out of the app."""
     for m in _SCRIPT_SRC.finditer(tag):
         if tag[m.start() - 1:m.start()].isspace() or tag[m.start() - 1:m.start()] in ("\"", "'", "/"):
             break
@@ -1519,27 +1566,31 @@ def _loads(f, tag, offset):
         return
     k = next(i for i in (1, 2, 3) if m.group(i) is not None)
     value, s, e = m.group(k), offset + m.start(k), offset + m.end(k)
-    path = value.split("#", 1)[0].split("?", 1)[0]
+    address = html.unescape(value).strip(_BLANK).translate(_BREAKS)  # as a browser reads it
+    path = address.split("#", 1)[0].split("?", 1)[0]
     if f.secret(s, e):
         f.leave("secret")
-        return
+        return False
     if not path:
-        return
-    if f.local(path):
+        return False
+    name, rooted = _decoded(path), path.startswith("/")
+    if f.strays(path, rooted) or (name.startswith("/") and not rooted):
         f.leave("local")
-        return
-    if path.startswith("//") or ":" in path.partition("/")[0]:
+        return True
+    if path.startswith("//") or ":" in path.partition("/")[0] or _url(name):
         f.leave("url")
-        return
+        return False
     if _unfit(path):
         f.leave(_unfit(path))
-        return
-    here, name = f.stored_folder(), _decoded(path)
-    place = f.resolve(("", here) if path.startswith("/") else (here,), name, exact=True)
-    if place is None:
-        f.leave("built")
-        return
+        return False
+    here = f.stored_folder()
+    place = f.resolve(("", here) if rooted else (here,), name, exact=True)
+    if place is None or (rooted and not place[1]):  # from the root of the app, or of the computer
+        f.leave("local" if place else "built")
+        return True
     if place[1]:
         f.app.loaded.add(place[0])
-    f.process("renderer", place[0], place[1], offset,
-              [(offset, offset + len("<script")), (offset + m.start(), s), (s, s + len(path))])
+    at = s + value.find(path)
+    f.process("renderer", place[0], place[1], offset, [(offset, offset + len("<script")), (offset + m.start(), s)]
+              + ([(at, at + len(path))] if at >= s else []))
+    return False

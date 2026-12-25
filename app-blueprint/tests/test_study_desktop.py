@@ -1557,7 +1557,7 @@ class PrivacyTest(Project):
 
     def test_no_folder_of_this_machine_is_stored(self):
         for i, folder in enumerate((self.root, Path(tempfile.gettempdir()), Path.home())):
-            if len(folder.parts) < 3:  # /tmp, /root: by the engine's rule D they name no machine
+            if not folder.drive and len(folder.parts) < 3:  # /tmp, /root (not C:/Temp): engine rule D, they name no machine
                 self.assertFalse(evidence.machine_path(self.root, folder.as_posix() + "/x"))
                 continue
             for form in (folder.as_posix(), str(folder), folder.as_posix().upper()):
@@ -1573,6 +1573,69 @@ class PrivacyTest(Project):
                 found = leaks(self.stored(), machine)
                 self.assertEqual(found, [], f"{i} {form}")
         self.assertTrue(leaks(self.stored() + str(self.root), machine_strings(self.root)))
+
+    def test_a_path_that_shows_only_when_it_is_decoded_or_joined(self):
+        """On every system: what is looked at is the final path, and each step on the way to it."""
+        def pct(path, times=1):
+            for _ in range(times):
+                path = "".join(c if c.isalnum() else "".join(f"%{b:02X}" for b in c.encode()) for c in path)
+            return path
+
+        def entities(path):
+            return "".join(c if c.isalnum() else f"&#{ord(c)};" for c in path)
+        folders = ["/ho" + "me/jordan7/proj", "/Us" + "ers/jordan7/proj", "C:/Us" + "ers/jordan7/proj", "//srv/jordan7/x",
+                   "D:\\jordan7\\x", "\\\\srv\\jordan7", "file:///ho" + "me/jordan7", "/C:/Us" + "ers/jordan7"]
+        home = self.tmp / "ho" / "jordan7"
+        home.mkdir(parents=True)
+        with mock.patch("os.path.expanduser", return_value=str(home)):
+            for folder in folders + [home.as_posix(), str(home)]:
+                forms = [pct(folder), pct(folder, 2), pct(folder, 3), pct(folder, 5), entities(folder),
+                         entities(pct(folder)), folder.replace("jordan7", "jordan7%20x"), " " + folder,
+                         folder.replace("/", "&#x2F;").replace("\\", "&#92;"), "./" + pct(folder)]
+                for form in forms:
+                    with self.subTest(form=form):
+                        cov, records = self.app({"package.json": package(), "p.html": f'<script src="{form}/a.js"></script>'})
+                        self.assertNotIn("jordan7", self.stored())
+                        self.assertEqual(keys(records, "desktop.process"), ["renderer:p.html"])
+                        self.assertEqual(len(cov["notes"]), 1)
+                        self.assertIn(cov["notes"][0], (desktop.LEFT["local"].format(1), desktop.LEFT["url"].format(1)))
+                        r = one(records, "desktop.process")
+                        if cov["notes"][0] == desktop.LEFT["local"].format(1):
+                            self.assertEqual((r["coverage"], r["limitations"]), ("partial", [desktop.STRAY_SCRIPT]))
+                for text in (f"ipcMain.on('{pct(folder)}/x')", f"ipcMain.on('see {pct(folder, 2)}/x')"):
+                    if home.as_posix() in (folder, folder.replace("\\", "/")):
+                        self.js(text)
+                        self.assertNotIn("jordan7", self.stored(), text)
+            for value in ("path.join('C:', 'Users', 'jordan7', 'p.js')", "path.resolve(__dirname, 'C:', 'jordan7', 'p.js')",
+                          "path.join('.', '/Users" + "/jordan7/p.js')", "path.join('', '/home" + "/jordan7', 'p.js')",
+                          "path.join('./.', '/jordan7/p.js')", "'.//jordan7/p.js'", "path.join(__dirname, 'c:', 'jordan7')",
+                          "path.join('file:', '', '', 'jordan7', 'p.js')", "path.join('C%3A', 'jordan7', 'p.js')",
+                          "path.join(__dirname, '../../..', 'jordan7/p.js')", "'%2Fhome%2Fjordan7/p.js'",
+                          "path.join('https:', '//jordan7/p.js')", "path.join('u:jordan7', '@h/p.js')"):
+                with self.subTest(value=value):
+                    cov, records = self.js("ipcMain.on('x');" + window("preload: " + value))
+                    self.assertNotIn("jordan7", self.stored())
+                    self.assertEqual((keys(records, "desktop.process"), len(cov["notes"])), ([], 1))
+            for main in (".//jordan7/m.js", "./C:/jordan7/m.js", "./file:/jordan7/m.js", "../../jordan7/m.js", "C:jordan7/m.js",
+                         "%2Fhome%2Fjordan7%2Fm.js", ".\\\\jordan7\\m.js"):
+                with self.subTest(main=main):
+                    cov, records = self.app({"package.json": json.dumps({"name": "a", "version": "1", "main": main})})
+                    self.assertNotIn("jordan7", self.stored())
+                    r = one(records, "desktop.package")
+                    self.assertEqual((keys(records, "desktop.process"), len(cov["notes"]), r["coverage"], r["limitations"]),
+                                     ([], 1, "partial", [desktop.STRAY_MAIN]))
+            self.js("ipcMain.on('jordan7')")  # it is found where it is stored
+            self.assertIn("jordan7", self.stored())
+
+    def test_a_script_named_from_the_root_counts_when_the_app_has_it(self):
+        files = {"package.json": package(), "ui/p.html": "<script src='/assets/a.js'></script><script src='/gone.js'></script>"
+                 "<script src=' d.js '></script>\n<script src='b&amp;c.js'></script>",
+                 "assets/a.js": "", "ui/b&c.js": "", "ui/d.js": ""}
+        cov, records = self.app(files)
+        self.assertEqual(keys(records, "desktop.process"), ["renderer:assets/a.js", "renderer:ui/b&c.js", "renderer:ui/d.js",
+                                                            "renderer:ui/p.html"])
+        self.assertEqual(cov["notes"], [desktop.LEFT["local"].format(1)])
+        self.assertEqual(one(records, "desktop.process", "renderer:ui/b&c.js")["source"]["excerpt"], "<script src='")
 
     def test_the_studied_folder_is_no_name(self):
         target = self.tmp / "in/own app"
