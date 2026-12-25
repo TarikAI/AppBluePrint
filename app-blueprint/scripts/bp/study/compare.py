@@ -35,6 +35,7 @@ BEHAVIOUR_FIELDS = ("given", "when", "then", "mustNot")
 PARTIAL_FILE_NOTE = "one of the studies did not read all of that file"
 TRUNCATED_NOTE = "one side was truncated; a missing fact may only be unscanned"
 UNREAD_NOTE = "the side without this fact did not read everything; it may only be unread"
+FOLDER_STATEMENT = "statement not copied: it names a folder of this machine"
 DAMAGED_NOTE = "one side holds evidence that cannot be read; a missing fact may only be unread"
 CATEGORIES = ("added", "removed", "changed")
 
@@ -45,12 +46,15 @@ def _not_authorized(sid):
                           next="study it again with --authorization or --own, then run the same command again")
 
 
-def _statement(study, sid):
-    """The stored statement, on one line and cut to 180 characters, scrubbed before and after the cut."""
+def _statement(study, sid, forms):
+    """The stored statement, on one line and cut to 180 characters, scrubbed before and after the cut. One
+    that names a folder of this machine is not copied; the text as it was stored is what is looked at."""
     auth = study.get("authorization")
     text = auth.get("statement") if isinstance(auth, dict) else None
     if not isinstance(text, str) or len(text) > STATEMENT_READ or not any(c.isalnum() for c in text):
         raise _not_authorized(sid)      # invisible characters and punctuation say nothing
+    if evidence.names_folder(text, forms):
+        return FOLDER_STATEMENT
     text = redact(safety.final(safety.one_line(safety.clean_text(text))))
     return safety.final(safety.one_line(text)[:STATEMENT_CUT])
 
@@ -385,7 +389,8 @@ def command(sub, args, root):
         raise BlueprintError("compare-mismatch", f"study {ida} is a {a['kind']} study and {idb} a {b['kind']} study; "
                              "only studies of one kind can be compared",
                              next=f"{core.AGAIN} with two studies of one kind")
-    statements = _statement(a, ida), _statement(b, idb)
+    forms = evidence.known_folders(root)
+    statements = _statement(a, ida, forms), _statement(b, idb, forms)
     wanted = args.id if args.id is not None else _default_id(ida, idb)
     if wanted in (ida, idb):
         raise BlueprintError("usage", "--id names one of the two studies compared, which the comparison would "

@@ -2777,6 +2777,18 @@ class CompareFolderTest(CompareBase):
         self.assertEqual(records, [])
         self.left_out(records, coverage, 1, "data.table")
 
+    def test_a_statement_that_names_a_folder_is_not_copied(self):
+        fact = [("data.table", "ok", "a.db", {})]
+        for folder in self.folders():
+            for sid in ("S-a", "S-b"):
+                self.make(sid, fact, authorization={"statement": f"{sid} from {folder}/x, checked", "by": None,
+                                                    "at": "2026-01-01T00:00:00Z"})
+            self.compare(replace=True)
+            stored = json.dumps(self.study_json("S-a-vs-b"))
+            for spelling in self.folders():
+                for form in walk_strings(spelling):
+                    self.assertNotIn(form, stored, folder)
+
     def test_a_comparison_without_folders_leaves_nothing_out(self):
         records, coverage = self.compared([], [("data.table", self.PLAIN, "a.db", {"v": "x" * 5000})])
         self.assertEqual((len(records), coverage["missing"]), (1, []))
