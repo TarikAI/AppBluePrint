@@ -2129,6 +2129,35 @@ class ShouldFixTest(Project):
         self.assertEqual((sdk["coverage"], sdk["data"]["classes"]), ("partial", 2))
 
 
+class SchemeTest(Project):
+    """One rule with the mobile lane for the scheme of a deep link."""
+
+    def links(self, *schemes):
+        datas = "".join('<data android:scheme="%s"/>' % s for s in schemes)
+        study, records = self.tree("jadx", {"resources/AndroidManifest.xml": manifest(
+            '<application><activity android:name=".A">%s</activity></application>' % intent(datas))})
+        return study, by_kind(records).get("mobile.deeplink", {}), by_kind(records)
+
+    def test_the_schemes_that_are_kept(self):
+        google = "com.googleusercontent.apps.123456789012-" + "abcdefghij0123456789klmnopqrstuv"
+        self.assertEqual(len(google), 72)
+        kept = [google, "my_app", "${appScheme}", "@string/scheme"]
+        for scheme in kept:
+            _, links, _ = self.links(scheme)
+            self.assertEqual(list(links), [scheme + "://"], scheme)
+            self.assertEqual(links[scheme + "://"]["coverage"], "complete", scheme)
+        _, links, _ = self.links("s" * 255)  # the longest; the emitter cuts so long a key
+        self.assertEqual([r["coverage"] for r in links.values()], ["complete"])
+
+    def test_a_bad_scheme_costs_only_itself(self):
+        for bad in ("s" * 256, "1app", "_app", "a b", "https://h.test", "password=Hunter22secret"):
+            study, links, records = self.links("good", bad)
+            self.assertEqual(list(links), ["good://"], bad)
+            self.assertEqual(links["good://"]["coverage"], "partial", bad)
+            self.assertIn("some values of the manifest were not read", links["good://"]["limitations"], bad)
+            self.assertEqual(list(records["mobile.screen"]), ["com.x.A"], bad)
+
+
 class CommandOutputTest(Project):
     def test_a_stopped_study_says_so_and_both_commands_return_0(self):
         study = {"id": "S-x", "coverage": {"skipped": {}, "truncated": True, "stoppedBy": "time-limit"},
