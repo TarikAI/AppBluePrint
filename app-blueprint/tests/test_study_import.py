@@ -1898,6 +1898,45 @@ class OneLineTest(Project):
         self.assertEqual(list(by_kind(records)["mobile.sdk"]), ["io/sentry"])
 
 
+class BundleLimitTest(Project):
+    """A rea bundle is bounded before it is parsed, and the parse counts against the time limit (PR #33, M8)."""
+
+    def bundle(self):
+        return self.put("b.json", {"evidence_format": 2, "records": [], "x": [{}, [], "[{"]})
+
+    def refused(self, path):
+        with self.assertRaises(BlueprintError) as ctx:
+            self.study("rea", path)
+        self.assertEqual(ctx.exception.error, "target-unsupported")
+        self.assertIn("at most 16 MiB and 2,000,000 '[' and '{'", ctx.exception.message)
+
+    def test_the_two_limits(self):
+        self.assertEqual((importers.REA_MAX, importers.BRACKETS_MAX), (16 * 1024 * 1024, 2_000_000))
+        path = self.bundle()
+        size, brackets = path.stat().st_size, sum(path.read_bytes().count(c) for c in (b"[", b"{"))
+        with mock.patch.object(importers, "REA_MAX", size), mock.patch.object(importers, "BRACKETS_MAX", brackets):
+            self.study("rea", path)
+        for name, value in (("REA_MAX", size - 1), ("BRACKETS_MAX", brackets - 1)):
+            with mock.patch.object(importers, name, value), mock.patch.object(importers, "_bundle") as parse:
+                self.refused(path)
+                parse.assert_not_called()
+
+    def test_a_file_over_16_mib(self):
+        self.refused(self.put("big.json", b'{"evidence_format": 2, "records": []}' + b" " * importers.REA_MAX))
+
+    def test_the_parse_counts_against_the_time_limit(self):
+        real = importers._bundle
+
+        def slow(data):
+            time.sleep(1.2)
+            return real(data)
+
+        path = self.put("b.json", {"evidence_format": 2, "records": [rec(1)]})
+        with mock.patch.object(importers, "_bundle", slow):
+            study, records = self.study("rea", path, time_limit=1)
+        self.assertEqual((study["coverage"]["stoppedBy"], records), ("time-limit", []))
+
+
 class CommandOutputTest(Project):
     def test_a_stopped_study_says_so_and_both_commands_return_0(self):
         study = {"id": "S-x", "coverage": {"skipped": {}, "truncated": True, "stoppedBy": "time-limit"},
@@ -1948,7 +1987,7 @@ PLACES = {"capture._har": 1, "capture._secrets": 1, "capture._step_requests": 1,
           "importers._facts": 1, "importers._found": 1, "importers._modules": 1, "importers._node": 1,
           "importers._record": 2, "importers._records": 1, "importers._strings": 1, "importers._unknowns": 1,
           "importers.endpoints": 2, "importers.read": 1, 
-          "importers.name": 1, "importers.object": 1, "importers.walk": 1, "importers.yml": 1}
+          "importers.name": 1, "importers.run": 1, "importers.object": 1, "importers.walk": 1, "importers.yml": 1}
 
 
 # ------------------------------------------------------------------------------------------------ generated sweeps

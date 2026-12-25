@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import time
 import xml.etree.ElementTree
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -30,6 +31,8 @@ YML_PARTLY = "some values of apktool.yml were not read"
 STOPPED = "the reading stopped early; what was not yet read is missing from this study"
 REPLACED = "some values of the result were not stored: a credential, or text that is not a name, a number or a URL"
 
+REA_MAX = 16 * 1024 * 1024  # a larger bundle is not read: parsed, it takes many times its size in memory
+BRACKETS_MAX = 2_000_000    # '[' and '{' in its bytes: each list or object costs far more than its two bytes
 STRING_MAX = 65536        # a longer string of a bundle is not stored (cleaning it would cost its length again)
 PIECE = 4 * 1024 * 1024   # a longer text is searched for secrets in pieces, the time looked at between them
 ROOM = 3200               # characters of a rea result kept, so data stays under 4,096 bytes
@@ -478,26 +481,35 @@ class _Rea(_Lane):
                                  "rea.unknown": "an open question of a rea bundle",
                                  "secret.embedded": "a credential-like string embedded in a file"},
                          "a rea evidence bundle: a JSON object with \"records\" and \"evidence_format\", at most "
-                         "64 MiB")
+                         "16 MiB and 2,000,000 '[' and '{' together")
         self._cache = None  # (sha256 of the bytes, what _bundle gave): detect and run parse the file once
+        self._parsed = 0.0  # the seconds that parse took, before the study's clock started
 
     def _read(self, data):
         key = hashlib.sha256(data).digest()
         if self._cache is None or self._cache[0] != key:
+            if data.count(b"[") + data.count(b"{") > BRACKETS_MAX:  # counted in strings too: the safe side
+                return None
+            started = time.monotonic()
             self._cache = (key, _bundle(data))
+            self._parsed = time.monotonic() - started
         return self._cache[1]
 
     def detect(self, path):
+        self._parsed = 0.0
         try:
-            data = safety.read_file(path, safety.LIMITS["reaBundleBytes"], safety.Budget())
+            data = safety.read_file(path, min(REA_MAX, safety.LIMITS["reaBundleBytes"]), safety.Budget())
         except (safety.Skip, safety.Stop, OSError):
             return False
         return self._read(data) is not None
 
     def run(self, target, em, opts):
+        em.budget.started -= self._parsed  # the time limit includes the parse that detection did
+        self._parsed = 0.0
         try:
-            data = target.read(".", em.budget.limits["reaBundleBytes"])
+            data = target.read(".", min(REA_MAX, em.budget.limits["reaBundleBytes"]))
             found = self._read(data)
+            em.budget.check_time()
         finally:
             self._cache = None
         if found is None:
