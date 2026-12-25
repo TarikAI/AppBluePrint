@@ -300,6 +300,9 @@ class CaptureFixtureTest(Project):
                               study["coverage"]["notes"])
         _, records = self.cap([step(1, requests={"a": 1})])
         self.assertEqual(by_kind(records)["flow.step"]["1 click"]["limitations"], [capture.NOT_REQUEST])
+        study, _ = self.cap([step(1, requests={"a": 1})])
+        self.assertEqual(study["coverage"]["notes"],
+                         ["1 requests of the capture were not understood and were skipped"])
 
     def test_shapes(self):
         deep = {"a": {"b": {"c": {"d": 1}}}}
@@ -323,6 +326,7 @@ class CaptureFixtureTest(Project):
                          {"{id}": {"x": "number", "y": "number", "z": "number"}, "n": [{"3fa85f64-5717-4562": "number"}],
                           "shippingAddressLineOne": "number", "a/1": "number"})
         self.assertEqual(shapes["GET a.test/s3 response"]["data"]["shape"], {"new": "string"})
+        self.assertNotIn("GET a.test/s2 response", shapes)  # a shape that is a word is not a shape
         self.assertIn("GET a.test/s4 response", shapes)
         flow = by_kind(records)["flow.step"]["1 click"]
         self.assertEqual(flow["limitations"], [capture.NOT_SHAPE])
