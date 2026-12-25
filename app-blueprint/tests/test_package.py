@@ -1017,58 +1017,204 @@ class InstallHelpersTest(unittest.TestCase):
         self.assertIn("init --refresh-tool", err.getvalue())
 
 
-# Every way the standard library starts a program, for the source check below.
-SUBPROCESS_STARTS = {"run", "Popen", "call", "check_call", "check_output"}
-OS_STARTS = re.compile(r"system|popen|startfile|(posix_)?spawn\w*|exec[lv]\w*")
-SHELL_STARTS = {("bp/records.py", "_run_command"), ("bp/verify.py", "run_check")}  # the plan's own check commands
+# The source check: outside the files named here nothing may import or reach a module that can start a program, and
+# inside them every start has one of three forms.
+#   "program"  subprocess.run([name, ...]) where name is set once, from core.program("..."), in the same function
+#   "python"   subprocess.Popen([sys.executable, ...])
+#   "shell"    shell=True, in the one function of SHELL_STARTS: the plan's own check commands
+# (run or Popen, called directly, the list written in the call; no executable=, preexec_fn=, startupinfo= or **.)
+STARTS = {"bp/core.py": {"program"}, "bp/records.py": {"program", "shell"}, "bp/verify.py": {"shell"},
+          "bp/study/datafiles.py": {"python"},  # the SQLite child of the data lane
+          "bp/api.py": set(), "bp/status.py": set()}  # they name the module (a 1.x binding, its errors), no start
+SHELL_STARTS = {"bp/records.py": "_run_command", "bp/verify.py": "run_check"}
+CTYPES = {"bp/core.py": {"ctypes.create_unicode_buffer", "ctypes.windll.kernel32.GetSystemDirectoryW"},
+          "bp/evidence.py": {"ctypes.create_unicode_buffer", "ctypes.windll.kernel32.GetShortPathNameW"}}
+IMPORTLIB = {"importlib.import_module", "importlib.util.find_spec"}
+IMPORTLIB_FILES = {"bp/install.py", "bp/registry.py"}
+SUBPROCESS_NAMES = {"PIPE", "DEVNULL", "STDOUT", "SubprocessError", "TimeoutExpired", "CalledProcessError",
+                    "CompletedProcess"}
+PLATFORM_NAMES = {"python_version", "system"}  # processor() and architecture() run uname and file by bare name
+GUARDED = {"subprocess", "ctypes", "importlib", "os", "sys", "shutil", "platform"}
+NEVER = {"asyncio", "multiprocessing", "pty", "webbrowser", "runpy", "shlex", "uuid", "nt", "posix", "builtins", "pdb",
+         "pydoc", "venv", "ensurepip", "distutils", "imp", "cffi", "_winapi", "_posixsubprocess", "_ctypes",
+         "_multiprocessing", "win32api", "win32process", "win32com"}
+THROUGH = (GUARDED | {"asyncio", "multiprocessing", "webbrowser", "runpy", "_winapi", "_posixsubprocess"}) - {"platform"}
+OS_STARTS = re.compile(r"system|popen|startfile|(posix_)?spawn\w*|exec[lv]\w*|fork\w*|_exec\w*")
+BUILTINS = {"__import__", "eval", "exec", "compile", "globals", "vars", "__builtins__", "breakpoint"}
+HIDDEN = {"ProcessPoolExecutor", "__dict__", "__getattribute__", "__globals__", "__builtins__", "__subclasses__"}
 
 
 def program_start_problems(rel, source):
-    """Program starts in one source file that do not name a trusted program: the first item must be sys.executable or
-    a name set from core.program(...) in the same function; shell=True only where the plan's commands are run."""
+    """Everything in one source file that starts a program, or could, and is not one of the forms above."""
     problems, tree = [], ast.parse(source)
+    parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    kinds, shells = STARTS.get(rel), []
 
-    def is_attr(node, module, name):
-        return isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
-            and (node.value.id, node.attr) == (module, name)
+    def scopes(node):
+        """The functions and classes around node, the outermost first."""
+        out = []
+        while node in parent:
+            node = parent[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                out.insert(0, node)
+        return out
 
-    def visit(node, function, trusted):
-        def bad(what):
-            problems.append(f"{rel}:{node.lineno} {function or 'module level'}: {what}")
+    def where(node):
+        return ".".join(s.name for s in scopes(node))
 
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and function is None:
-            function = node.name
-            trusted = {t.id for a in ast.walk(node) if isinstance(a, ast.Assign) and isinstance(a.value, ast.Call)
-                       and (is_attr(a.value.func, "core", "program") or getattr(a.value.func, "id", "") == "program")
-                       for t in a.targets if isinstance(t, ast.Name)}
-        if isinstance(node, ast.ImportFrom) and node.module in ("subprocess", "os", "shutil"):
-            for a in node.names:
-                if node.module == "subprocess" or OS_STARTS.fullmatch(a.name) or a.name == "which":
-                    bad(f"from {node.module} import {a.name}")
+    def bad(node, what):
+        problems.append(f"{rel}:{node.lineno} {where(node) or 'module level'}: {what}")
+
+    def chain(node):
+        if isinstance(node, ast.Attribute):
+            base = chain(node.value)
+            return base and base + "." + node.attr
+        return node.id if isinstance(node, ast.Name) else ""
+
+    def literal(call, i):
+        arg = call.args[i] if len(call.args) > i else None
+        return arg.value if isinstance(arg, ast.Constant) and isinstance(arg.value, str) else None
+
+    def is_program_call(node):
+        return isinstance(node, ast.Call) and chain(node.func) in ("program", "core.program")
+
+    def from_program(name):
+        """The name has one binding in its function, and that is name = core.program(...)."""
+        around = scopes(name)
+        if not around:
+            return False
+        bindings = [n for n in ast.walk(around[0]) if name.id in (
+            n.id if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load) else None, getattr(n, "arg", None),
+            getattr(n, "asname", None), n.name if isinstance(n, (ast.ExceptHandler, ast.alias)) else None)
+            and not isinstance(n, ast.keyword)]
+        up = parent[bindings[0]] if len(bindings) == 1 else None
+        return isinstance(up, ast.Assign) and up.targets == bindings and is_program_call(up.value)
+
+    def check_start(call, name):
+        keywords = {k.arg for k in call.keywords}
+        if name not in ("run", "Popen") or keywords & {None, "executable", "preexec_fn", "startupinfo"}:
+            return bad(call, f"subprocess.{name} in a form that is not allowed")
+        if "shell" in keywords:
+            shells.append(call)
+            if SHELL_STARTS.get(rel) != where(call):
+                bad(call, "shell=")
+            return None
+        first = call.args[0].elts[0] if call.args and isinstance(call.args[0], ast.List) and call.args[0].elts else None
+        if not ("python" in kinds and chain(first) == "sys.executable"
+                or "program" in kinds and isinstance(first, ast.Name) and from_program(first)):
+            bad(call, "starts " + (ast.unparse(first) if first is not None else "something not written in the call"))
+        return None
+
+    for node in ast.walk(tree):
+        up = parent.get(node)
         if isinstance(node, ast.Import):
             for a in node.names:
-                if a.name in ("subprocess", "os", "shutil") and a.asname:
-                    bad(f"import {a.name} as {a.asname}")
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            if (node.value.id == "os" and OS_STARTS.fullmatch(node.attr)) or is_attr(node, "shutil", "which") \
-                    or (node.value.id == "subprocess" and node.attr.startswith("get")):
-                bad(f"{node.value.id}.{node.attr}")
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
-                and is_attr(node.func, "subprocess", node.func.attr) and node.func.attr in SUBPROCESS_STARTS:
-            keywords = {k.arg: k.value for k in node.keywords}
-            argv = node.args[0] if node.args else keywords.get("args")
-            first = argv.elts[0] if isinstance(argv, (ast.List, ast.Tuple)) and argv.elts else None
-            if "shell" in keywords:
-                if (rel, function) not in SHELL_STARTS:
-                    bad("shell=")
-            elif "executable" in keywords or not (is_attr(first, "sys", "executable")
-                                                  or isinstance(first, ast.Name) and first.id in trusted):
-                bad("starts " + (ast.unparse(first if first is not None else argv) if argv is not None else "?"))
-        for child in ast.iter_child_nodes(node):
-            visit(child, function, trusted)
-
-    visit(tree, None, set())
+                top = a.name.split(".")[0]
+                if top in NEVER or a.name == "concurrent.futures.process" or (top in GUARDED and a.asname) \
+                        or (top == "subprocess" and kinds is None) or (top == "ctypes" and (rel not in CTYPES or a.name != top)) \
+                        or (top == "importlib" and rel not in IMPORTLIB_FILES):
+                    bad(node, f"import {a.name}" + (f" as {a.asname}" if a.asname else ""))
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            for a in node.names:
+                refused = module.split(".")[0] in NEVER | {"subprocess", "ctypes", "importlib", "sys"} \
+                    or a.name in NEVER | GUARDED | HIDDEN or module == "concurrent.futures.process" \
+                    or (module == "os" and OS_STARTS.fullmatch(a.name)) or (module, a.name) == ("shutil", "which") \
+                    or (module == "platform" and a.name not in PLATFORM_NAMES) \
+                    or (a.name == "*" and (rel, module) != ("blueprint.py", "bp.api"))
+                if refused:
+                    bad(node, f"from {module} import {a.name}")
+        elif isinstance(node, ast.Name):
+            if node.id in BUILTINS or node.id in HIDDEN:
+                bad(node, node.id)
+            elif node.id in GUARDED and not isinstance(up, ast.Attribute):
+                asks = isinstance(up, ast.Call) and chain(up.func) in ("getattr", "hasattr") and up.args[0] is node
+                if not (asks and node.id in ("os", "sys") and literal(up, 1)):  # the name asked for: see ast.Call
+                    bad(node, f"{node.id} used as a value")
+            elif node.id == "program" and rel == "bp/core.py" and not (isinstance(up, ast.Call) and up.func is node):
+                bad(node, "program used as a value")
+        elif isinstance(node, ast.Call):
+            if chain(node.func) in ("getattr", "setattr", "delattr"):
+                name = literal(node, 1) or ""
+                if name in THROUGH | HIDDEN | NEVER or OS_STARTS.fullmatch(name) or name == "program":
+                    bad(node, f"{chain(node.func)} of {name}")
+            elif is_program_call(node):
+                name = literal(node, 0)
+                if name is None or (name == "git" and (rel, where(node)) != ("bp/core.py", "run_git")):
+                    bad(node, f"program({name!r}): git is started by core.run_git only")
+        elif isinstance(node, ast.Attribute):
+            full = chain(node)
+            top, _, rest = full.partition(".")
+            whole = not isinstance(up, ast.Attribute)
+            if node.attr in THROUGH | HIDDEN:
+                bad(node, f"{full or '...'}: {node.attr} reached through another object")
+            elif node.attr == "program" and top == "core" and not (isinstance(up, ast.Call) and up.func is node):
+                bad(node, "core.program used as a value")
+            elif top == "subprocess":
+                if rest not in SUBPROCESS_NAMES and not (kinds and isinstance(up, ast.Call) and up.func is node):
+                    bad(node, full)
+                elif rest not in SUBPROCESS_NAMES:
+                    check_start(up, rest)
+            elif (top == "os" and OS_STARTS.fullmatch(rest)) or full == "shutil.which" \
+                    or (full == "sys.modules" and rel != "blueprint.py") \
+                    or (full == "sys.executable" and not isinstance(node.ctx, ast.Load)) \
+                    or (top == "platform" and rest not in PLATFORM_NAMES) \
+                    or (whole and top == "ctypes" and full not in CTYPES.get(rel, ())) \
+                    or (whole and top == "importlib" and full not in IMPORTLIB):
+                bad(node, full)
+    if len(shells) > 1:
+        bad(shells[1], "a second shell= start")
     return problems
+
+
+# Ways to start a program, planted one by one (review of PR 34). "import *" is planted at module level.
+PLANTS = {
+    "run": 'subprocess.run(["git"])', "Popen": 'subprocess.Popen(["git"])', "call": 'subprocess.call(["git"])',
+    "check_call": 'subprocess.check_call(["git"])', "check_output": 'subprocess.check_output(["git"])',
+    "getoutput": 'subprocess.getoutput("git")', "getstatusoutput": 'subprocess.getstatusoutput("git")',
+    "os.system": 'os.system("git")', "os.popen": 'os.popen("git")', "os.execv": 'os.execv("git", [])',
+    "os.execlp": 'os.execlp("git", "git")', "os.spawnv": 'os.spawnv(0, "git", [])',
+    "os.spawnlp": 'os.spawnlp(0, "git", "git")', "os.posix_spawnp": 'os.posix_spawnp("git", [], {})',
+    "os.startfile": 'os.startfile("x")', "os.fork": "os.fork()", "shell string": 'subprocess.run("git", shell=True)',
+    "list in a variable": 'cmd = ["git"]\n    subprocess.run(cmd)',
+    "shutil.which": 'g = shutil.which("git")\n    subprocess.run([g])',
+    "** executable": 'subprocess.run([sys.executable], **{"executable": "git"})',
+    "asyncio exec": 'import asyncio\n    asyncio.create_subprocess_exec("git")',
+    "asyncio shell": 'import asyncio\n    asyncio.create_subprocess_shell("git")',
+    "multiprocessing": 'import multiprocessing as m\n    m.get_context("spawn").Process(target=print).start()',
+    "set_executable": 'import multiprocessing\n    multiprocessing.set_executable("git")',
+    "process pool": "from concurrent.futures import ProcessPoolExecutor\n    ProcessPoolExecutor()",
+    "process pool by name": "import concurrent.futures\n    concurrent.futures.ProcessPoolExecutor()",
+    "webbrowser": 'import webbrowser\n    webbrowser.open("x")',
+    "CreateProcess": 'import ctypes\n    ctypes.windll.kernel32.CreateProcessW(None, "git")',
+    "ShellExecute": 'import ctypes\n    ctypes.windll.shell32.ShellExecuteW(0, "open", "git", None, None, 1)',
+    "libc.system": 'import ctypes\n    ctypes.CDLL(None).system(b"git")',
+    "find_library": 'import ctypes.util\n    ctypes.util.find_library("c")',
+    "_winapi": 'import _winapi\n    _winapi.CreateProcess(None, "git", None, None, 0, 0, None, None, None)',
+    "_posixsubprocess": "import _posixsubprocess\n    _posixsubprocess.fork_exec()",
+    "pty": 'import pty\n    pty.spawn("git")', "nt": 'import nt\n    nt.system("git")',
+    "posix": 'import posix\n    posix.system("git")', "uuid.getnode": "import uuid\n    uuid.getnode()",
+    "runpy": 'import runpy\n    runpy.run_path("x.py")', "shlex": 'import shlex\n    shlex.split("git x")',
+    "platform.processor": "import platform\n    platform.processor()",
+    "alias of run": 'r = subprocess.run\n    r(["git"])', "partial": 'functools.partial(subprocess.run, ["git"])()',
+    "getattr subprocess": 'getattr(subprocess, "run")(["git"])', "getattr os": 'getattr(os, "system")("git")',
+    "getattr by a variable": 'n = "sys" + "tem"\n    getattr(os, n)("git")', "os as a value": 'o = os\n    o.system("git")',
+    "__import__": '__import__("subprocess").run(["git"])', "eval": 'eval("1")',
+    "importlib": 'import importlib\n    importlib.import_module("subprocess").run(["git"])',
+    "sys.modules": 'sys.modules["subprocess"].run(["git"])', "os.__dict__": 'os.__dict__["system"]("git")',
+    "from os import *": "from os import *", "from subprocess import *": "from subprocess import *",
+    "from os import system": 'from os import system\n    system("git")',
+    "import as": 'import subprocess as s\n    s.run(["git"])', "core.subprocess": 'core.subprocess.run(["git"])',
+    "from bp.core import subprocess": 'from bp.core import subprocess\n    subprocess.run(["git"])',
+    "trusted name set again": 'kill = core.program("taskkill")\n    kill = "git"\n    subprocess.run([kill])',
+    "trusted name as a loop variable": 'kill = core.program("taskkill")\n    for kill in ["git"]:\n        subprocess.run([kill])',
+    "or fallback": 'kill = core.program("taskkill") or "git"\n    subprocess.run([kill])',
+    "executable=": 'subprocess.Popen(executable="git", args=[sys.executable])',
+    "sys.executable replaced": 'sys.executable = "git"',
+    "git outside run_git": 'git = core.program("git")\n    subprocess.run([git, "status"])',
+    "a computed name": 'kill = core.program("g" + "it")\n    subprocess.run([kill])',
+    "program as a value": 'p = core.program\n    git = p("git")\n    subprocess.run([git])',
+}
 
 
 class ProgramSourceTest(unittest.TestCase):
@@ -1081,24 +1227,31 @@ class ProgramSourceTest(unittest.TestCase):
             problems += program_start_problems(rel, path.read_text(encoding="utf-8"))
         self.assertEqual(problems, [])
 
-    def test_what_the_check_refuses_and_accepts(self):
-        def problems(line, rel="bp/x.py", name="f"):
-            return program_start_problems(rel, f"def {name}():\n    {line}\n")
+    def test_every_planted_start_is_refused(self):
+        """In a file that may start nothing, and in the ones that may start something."""
+        for rel in ("bp/data.py", "bp/core.py", "bp/records.py", "bp/verify.py", "bp/status.py", "bp/study/datafiles.py"):
+            for name, body in PLANTS.items():
+                source = body + "\n" if "import *" in body else f"def planted():\n    {body}\n"
+                with self.subTest(file=rel, plant=name):
+                    self.assertNotEqual(program_start_problems(rel, source), [])
 
-        for line in ('subprocess.run(["git", "status"])', 'subprocess.Popen(("git",))', 'subprocess.run("git")',
-                     'subprocess.run(args=["git"])', 'subprocess.check_output([git, "x"])', "subprocess.run(cmd)",
-                     'subprocess.run(["x"], executable=sys.executable)', "subprocess.run(cmd, shell=True)",
-                     'subprocess.getoutput("git")', 'os.system("git")', 'os.popen("git")', 'os.execvp("git", [])',
-                     'os.startfile("x")', 'os.posix_spawn("git", [], {})', 'shutil.which("git")',
-                     "from subprocess import run", "import subprocess as sp", "from os import system",
-                     'git = shutil.which("git"); subprocess.run([git])'):
-            with self.subTest(line=line):
-                self.assertNotEqual(problems(line), [])
-        for line in ('subprocess.run([sys.executable, "-c", "x"])', 'git = program("git", root); subprocess.run([git, *a])',
-                     'kill = core.program("taskkill"); subprocess.Popen([kill, "/F"])', "os.path.join(a, b)"):
-            with self.subTest(line=line):
-                self.assertEqual(problems(line), [])
-        self.assertEqual(problems("subprocess.run(cmd, shell=True)", "bp/verify.py", "run_check"), [])
+    def test_the_forms_that_are_allowed(self):
+        kill = 'def f(p):\n    kill = core.program("taskkill")\n    if kill:\n        subprocess.run([kill, "/PID", str(p)])\n'
+        self.assertEqual(program_start_problems("bp/records.py", kill), [])
+        self.assertNotEqual(program_start_problems("bp/data.py", kill), [])
+        child = ("import subprocess\nimport sys\ndef read(left):\n    child = subprocess.Popen(\n"
+                 '        [sys.executable, "-I", "-B", "-c", _CHILD, str(core.TOOL_HOME), repr(left)], cwd=folder,\n'
+                 "        env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)\n"
+                 "    try:\n        child.wait(left)\n    except subprocess.TimeoutExpired:\n        child.kill()\n")
+        self.assertEqual(program_start_problems("bp/study/datafiles.py", child), [])
+        self.assertNotEqual(program_start_problems("bp/study/source.py", child), [])
+        shell = "def run_check(cmd):\n    subprocess.run(cmd, shell=True)\n"
+        self.assertEqual(program_start_problems("bp/verify.py", shell), [])
+        for other in (shell + "    subprocess.run(cmd, shell=True)\n", shell.replace("run_check", "other"),
+                      "class A:\n    def run_check(self, cmd):\n        subprocess.run(cmd, shell=True)\n"):
+            self.assertNotEqual(program_start_problems("bp/verify.py", other), [])
+        for line in ('getattr(os, "O_BINARY", 0)', "os.path.join(a, b)", "os.kill(1, 9)", "platform.system()"):
+            self.assertEqual(program_start_problems("bp/data.py", f"def f():\n    {line}\n"), [])
 
 
 GIT = shutil.which("git")
@@ -1255,7 +1408,7 @@ class PlantedProgramTest(PlantedProgramBase):
                 os.environ["PATH"] = os.pathsep.join([entry, str(good.parent)])
                 self.assertEqual(core.program("git", self.root), str(good))
         os.environ["PATH"] = str(good.parent)
-        whole = Path(self.base.anchor)  # a project that is a whole drive (or /) does not hide every program
+        whole = Path(self.base.anchor)  # a project that is a whole disk does not hide every program
         self.assertEqual(core.program("git", whole), str(good))
         os.environ["PATH"] = ""
         self.assertIsNone(core.program("git", self.root))
@@ -1263,25 +1416,120 @@ class PlantedProgramTest(PlantedProgramBase):
         self.assertIsNone(core.git_head(self.root))
         self.assertEqual(core._git(self.root, "status"), "")
 
-    def test_a_link_into_the_project_is_followed(self):
+    def link(self, place, target):
+        """A link to a folder: a junction on Windows, where a symbolic link needs a special right."""
+        place.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(target), str(place))
+            self.addCleanup(os.rmdir, place)
+        else:
+            place.symlink_to(target)
+        return place
+
+    def assert_refused(self, entry, *untrusted):
+        from bp import core
+        os.environ["PATH"] = str(entry)
+        self.assertTrue(os.path.isfile(os.path.join(str(entry), "git" + self.EXE)), "the case is not set up")
+        self.assertIsNone(core.program("git", *(untrusted or (self.root,))))
+
+    def test_links_into_out_of_and_through_the_project(self):
+        """Review M1: a link's own place counts, not only where it leads."""
         from bp import core
         name = "git" + self.EXE
         self.plant(self.root / "bin", name)
-        entries = [self.base / "linked"]
+        outside = self.plant(self.base / "tools", name).parent
+        into = self.link(self.base / "into", self.root / "bin")
+        self.assert_refused(into)
+        out = self.link(self.root / ".venv" / "bin", outside)
+        self.assert_refused(out)
+        self.assert_refused(self.link(self.base / "through", out))  # outside, but the project chooses the target
+        self.assert_refused(self.link(self.base / "up", self.root / ".venv") / "bin")
+        fine = self.link(self.base / "fine", outside)
+        os.environ["PATH"] = str(fine)
+        self.assertEqual(core.program("git", self.root), str(fine / name))
+        if os.name != "nt":
+            for place, target in (((self.base / "f1"), self.root / "bin" / name), (self.root / "f2", outside / name)):
+                place.mkdir()
+                (place / name).symlink_to(target)
+                self.assert_refused(place)
+            (self.base / "loop").symlink_to(self.base / "loop")
+            with self.assertRaises(OSError):
+                core._steps(str(self.base / "loop"))
+
+    def test_other_spellings_of_a_project_folder(self):
+        """Folders are compared by what they are: letter case, 8.3 names and network paths change only the name."""
+        folder = self.plant(self.root / "a long folder name", "git" + self.EXE).parent
+        spellings = {"upper": str(folder).upper(), "lower": str(folder).lower()}
         if os.name == "nt":
-            import _winapi
-            _winapi.CreateJunction(str(self.root / "bin"), str(entries[0]))
-            self.addCleanup(os.rmdir, entries[0])
-        else:
-            entries[0].symlink_to(self.root / "bin")
-            (self.base / "tools").mkdir()
-            (self.base / "tools" / name).symlink_to(self.root / "bin" / name)
-            entries.append(self.base / "tools")
-        for entry in entries:
-            with self.subTest(entry=entry.name):
-                os.environ["PATH"] = str(entry)
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32768)
+            ctypes.windll.kernel32.GetShortPathNameW(str(folder), buf, 32768)
+            drive, rest = os.path.splitdrive(str(folder))
+            spellings.update({"8.3": buf.value, "network": "\\\\localhost\\" + drive[0] + "$" + rest,
+                              "extended": "\\\\?\\" + str(folder), "slashes": str(folder).replace("\\", "/")})
+        tried = []
+        for label, text in spellings.items():
+            if text != str(folder) and os.path.isdir(text):
+                with self.subTest(spelling=label):
+                    tried.append(label)
+                    self.assert_refused(text)
+                    if label == "network":  # and the other way round: the project given as a network path
+                        root = Path(text).parent
+                        self.assert_refused(folder, root)
+        if os.name == "nt":
+            self.assertTrue({"upper", "lower", "extended", "slashes"} <= set(tried), tried)
+
+    def test_what_cannot_be_compared_is_refused(self):
+        from bp import core
+        good = self.plant(self.base / "tools", "git" + self.EXE)
+        os.environ["PATH"] = str(good.parent)
+        self.assertEqual(core.program("git", self.root), str(good))
+        real = os.stat
+
+        def no_number(path, *a, **k):
+            st = real(path, *a, **k)
+            return os.stat_result((st[0], 0, *st[2:10])) if str(path) == str(good.parent) else st
+
+        def no_answer(path, *a, **k):
+            if str(path) == str(good.parent):
+                raise PermissionError(13, "no")
+            return real(path, *a, **k)
+
+        for stat_ in (no_number, no_answer):
+            with self.subTest(how=stat_.__name__), mock.patch.object(core.os, "stat", stat_):
                 self.assertIsNone(core.program("git", self.root))
-                self.assertIsNotNone(core.program("git", self.here))
+        self.assertIsNone(core.program("git", self.base / "missing"))
+
+    def test_the_repository_around_the_project_is_not_trusted(self):
+        """Review S1: the plan in repo/app, git in repo/node_modules/.bin. The highest .git counts, folder or file; the
+        search ends below the home folder."""
+        from bp import core
+        name = "git" + self.EXE
+        app = self.base / "repo" / "sub" / "app"
+        app.mkdir(parents=True)
+        entry = self.plant(self.base / "repo" / "node_modules" / ".bin", name).parent
+        os.environ["PATH"] = str(entry)
+        self.assertEqual(core.program("git", app), str(entry / name))  # no .git: not known to belong together
+        (self.base / "repo" / "sub" / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+        self.assertEqual(core.program("git", app), str(entry / name))
+        (self.base / "repo" / ".git").mkdir()
+        self.assert_refused(entry, app)
+        os.chdir(app)  # started inside it, for a project elsewhere
+        self.assert_refused(entry, self.root)
+        os.chdir(self.base)
+        other = self.plant(self.base / "tools", name)
+        (self.base / ".git").mkdir()  # HOME is self.base here: a repository of the person's own dotfiles
+        os.environ["PATH"] = os.pathsep.join([str(entry), str(other.parent)])
+        self.assertEqual(core.program("git", app), str(other))
+
+    def test_a_name_is_only_a_name(self):
+        from bp import core
+        self.plant(self.base / "away", "git" + self.EXE)
+        (self.base / "tools").mkdir()
+        os.environ["PATH"] = str(self.base / "tools")
+        for name in ("", "..", "../away/git", str(self.base / "away" / "git"), "C:git"):
+            self.assertIsNone(core.program(name))
 
     @unittest.skipUnless(os.name == "nt", "extensions are a Windows matter")
     def test_only_an_exe_is_git_on_windows(self):
@@ -1357,11 +1605,53 @@ class HostileRepositoryTest(PlantedProgramBase):
                               "remote.origin.uploadpack": f"sh {self.script.as_posix()}"})
         self.check()
 
-    def test_a_git_without_no_lazy_fetch_is_stopped_by_the_protocol_list(self):
+    def only(self, *names):
+        """git_env() without the protections that are not in `names`."""
         from bp import core
+        real = core.git_env
+
+        def env():
+            return {k: v for k, v in real().items() if k not in ("GIT_NO_LAZY_FETCH", "GIT_ALLOW_PROTOCOL") or k in names}
+        return mock.patch.object(core, "git_env", env)
+
+    def test_each_protection_against_the_fetch_is_enough_alone(self):
         self.partial_clone(**{"remote.origin.url": f"ext::sh {self.script.as_posix()}"})
-        with mock.patch.object(core, "GIT_ENV", {"GIT_ALLOW_PROTOCOL": core.GIT_ENV["GIT_ALLOW_PROTOCOL"]}):
-            self.check()
+        for name in ("GIT_ALLOW_PROTOCOL", "GIT_NO_LAZY_FETCH"):  # the first alone: a git that ignores the second
+            with self.subTest(alone=name), self.only(name):
+                self.check()
+
+    def test_a_transport_named_like_the_protocol_list(self):
+        """Review M2: GIT_ALLOW_PROTOCOL=none allows the transport "none", which a project can bring as a program."""
+        from bp import core
+        self.partial_clone(**{"remote.origin.url": "none::x"})
+        for name in ("git-remote-none", "git-remote-"):
+            shutil.copyfile(self.script, self.root / name)
+            (self.root / name).chmod(0o755)
+        os.environ["PATH"] = os.pathsep.join([str(self.root), os.environ["PATH"]])
+        listing = [GIT, "ls-files", "--cached", "--others", "--exclude-standard", "-z"]
+        for url, value in (("none::x", "none"), ("::x", "")):
+            self.git("config", "remote.origin.url", url)
+            if value or os.name != "nt":  # Windows drops an empty variable
+                subprocess.run(listing, cwd=self.root, capture_output=True, env={**os.environ, "GIT_ALLOW_PROTOCOL": value})
+                self.assertTrue(self.ran(self.root / ".git"), f"control: GIT_ALLOW_PROTOCOL={value!r} allows {url}")
+            with self.subTest(url=url), self.only("GIT_ALLOW_PROTOCOL"):
+                core.git_ls_files(self.root)
+                self.assertFalse(self.ran(self.root / ".git"))
+
+    def test_the_environment_git_gets(self):
+        from bp import core
+        seen = []
+
+        def run(argv, **kwargs):
+            seen.append(kwargs["env"])
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        with mock.patch.object(core.subprocess, "run", run):
+            core.git_head(self.root)
+            core.git_ls_files(self.root)
+        self.assertEqual([e["GIT_NO_LAZY_FETCH"] for e in seen], ["1", "1"])
+        names = {e["GIT_ALLOW_PROTOCOL"] for e in seen}
+        self.assertEqual(len(names), 2, "a new name for every run")
+        self.assertTrue(all(re.fullmatch("[0-9a-f]{32}", n) for n in names))
 
     def test_the_tool_reads_an_ordinary_repository_as_before(self):
         from bp import core

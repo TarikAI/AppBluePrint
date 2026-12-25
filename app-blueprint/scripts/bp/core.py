@@ -409,6 +409,10 @@ class BlueprintError(SystemExit):
         return self.message
 
 
+# >>> trusted programs. This block is the same, letter for letter, in app-blueprint/scripts/bp/core.py,
+# maintainers/check_owned.py and maintainers/learn.py: the maintainers' scripts cannot import the tool they judge.
+# maintainers/tests/test_check_owned.py compares the three.
+
 def _windows_program(name):
     """<name>.exe in the Windows system folder, as the system itself names that folder (not PATH, not %SystemRoot%)."""
     import ctypes
@@ -418,50 +422,137 @@ def _windows_program(name):
     return path if os.path.isabs(path) and os.path.isfile(path) else None
 
 
+def _identity(path):
+    """What a file or folder is, whatever it is called (letter case, 8.3 and network names, links). OSError when the
+    system does not say: the callers then trust nothing."""
+    st = os.stat(path)
+    if not st.st_ino:
+        raise OSError("no file identity: " + path)
+    return st.st_dev, st.st_ino
+
+
+def _upwards(path):
+    """path, its parent, and so on to the top of the disk."""
+    while True:
+        yield path
+        parent = os.path.dirname(path)
+        if parent == path:
+            return
+        path = parent
+
+
+def _is_disk(path):
+    """The top of a disk (/, C:\\). A network share is not one: it can be the project folder itself."""
+    return os.path.dirname(path) == path and not path.startswith(("\\\\", "//"))
+
+
+def _steps(path):
+    """The full paths the system goes through to open `path`: as written, then again after each link or junction on
+    the way. A link's own place counts, not only where it leads: whoever owns that place chooses the target."""
+    path = os.path.abspath(path) if os.name == "nt" else path  # Windows drops "x/.." before it looks at x
+    steps = [path]
+    for _ in range(64):
+        drive, rest = os.path.splitdrive(path)
+        parts = [p for p in rest.replace(os.altsep or os.sep, os.sep).split(os.sep) if p not in ("", ".")]
+        here = drive + os.sep
+        for i, part in enumerate(parts):
+            step = os.path.dirname(here) if part == ".." else os.path.join(here, part)
+            try:
+                target = os.readlink(step)
+            except (OSError, ValueError):  # not a link
+                here = step
+                continue
+            path = os.path.join(here, target, *parts[i + 1:])
+            steps.append(path)
+            break
+        else:
+            return steps
+    raise OSError("too many links: " + steps[0])
+
+
+def _working_tree(folder):
+    """The highest folder at or above `folder` that holds .git (a folder or a file), found without git; in a list,
+    empty when there is none. The search ends below the home folder and the top of the disk: a repository there (the
+    person's own dotfiles) would make every program installed under it untrusted."""
+    try:
+        home = _identity(os.path.expanduser("~"))
+    except OSError:
+        home = None
+    found = []
+    for start in (os.path.abspath(folder), os.path.realpath(folder)):
+        highest = None
+        for place in _upwards(start):
+            if _is_disk(place) or _identity(place) == home:
+                break
+            try:
+                os.lstat(os.path.join(place, ".git"))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:  # there is something, and it cannot be read
+                pass
+            highest = place
+        found += [highest] if highest else []
+    return found
+
+
 def program(name, *untrusted):
-    """The absolute path of a program the tool may start, or None. Every program start of the tool goes through here
-    or sys.executable: Windows looks for a bare name in the caller's current folder before PATH, and so does
-    shutil.which, so a project could bring its own git.exe.
+    """The full path of a program that may be started, or None. Never start one by its bare name: Windows looks in the
+    caller's current folder before PATH, and so does shutil.which, so a project could bring its own git.exe.
 
     taskkill is the one in the Windows system folder. Anything else is looked up on PATH, <name>.exe only on Windows
-    (what a bare name starts there). Skipped: entries that are not a full path ("", ".", "bin", "C:bin"), the current
-    folder, and a program found in or below a folder in `untrusted` (the project root), links followed. A folder in
-    `untrusted` that is a whole drive or / skips only itself: every program is below it."""
+    (what a bare name starts there). Refused are entries that are not a full path ("", ".", "bin", "C:bin"), and a
+    program that is in, or is reached through, the current folder, a folder in `untrusted` (the project root), the
+    working tree around either, or anything below those. Folders are compared by identity, not by name; what cannot be
+    compared is refused. An untrusted folder that is a whole disk refuses only itself: every program is below it."""
     windows = os.name == "nt"
+    if os.path.basename(name) != name or ":" in name:
+        return None
     if windows and name == "taskkill":
         return _windows_program(name)
-
-    def real(path):
-        return os.path.normcase(os.path.realpath(path))
-
-    same, below = set(), []
-    for folder in untrusted:
-        folder = real(folder)
-        same.add(folder)
-        if os.path.dirname(folder) != folder:
-            below.append(folder + os.sep)
+    same, below = set(), set()
     try:
-        same.add(real(os.getcwd()))
-    except OSError:  # the current folder was deleted
-        pass
+        folders = list(untrusted)
+        try:
+            cwd = os.getcwd()
+            same.add(_identity(cwd))
+            folders += _working_tree(cwd)
+        except FileNotFoundError:  # the current folder was deleted
+            pass
+        for folder in untrusted:
+            folders += _working_tree(folder)
+        for folder in folders:
+            (same if _is_disk(os.path.realpath(folder)) else below).add(_identity(folder))
+    except OSError:
+        return None
     for entry in os.environ.get("PATH", "" if windows else os.defpath).split(os.pathsep):
         if not os.path.isabs(entry) or (windows and not os.path.splitdrive(entry)[0]):
             continue
         path = os.path.join(entry, name + ".exe" if windows else name)
         if not (os.path.isfile(path) and os.access(path, os.X_OK)):
             continue
-        places = (real(entry), os.path.dirname(real(path)))
-        if not any(p in same or (p + os.sep).startswith(tuple(below)) for p in places):
-            return path
+        try:
+            if not any(_identity(os.path.dirname(step)) in same or any(_identity(p) in below for p in _upwards(step))
+                       for step in [*_steps(path), os.path.realpath(path)]):
+                return path
+        except OSError:
+            continue
     return None
+
+# <<< trusted programs
 
 
 # What keeps a repository from choosing a program that git starts while the tool only reads. core.fsmonitor names one
 # that runs when the index is read; the empty value turns it off in every git (up to 2.35.1 "false" is a program name).
-# A repository that says it is a partial clone makes git fetch a missing object, through a command of its choice:
-# GIT_NO_LAZY_FETCH stops the fetch, and for a git that does not know it GIT_ALLOW_PROTOCOL allows no transport.
 GIT_OPTIONS = ("-c", "core.fsmonitor=")
-GIT_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none"}
+
+
+def git_env():
+    """The environment for git. A repository that says it is a partial clone makes git fetch a missing object through
+    a command of the repository's choice. GIT_NO_LAZY_FETCH stops that fetch. A git that does not know it is stopped by
+    GIT_ALLOW_PROTOCOL, the list of allowed transports: it holds one name nobody can guess, so none is allowed. "none"
+    or an empty value would not do: those are names too, of git-remote-none and git-remote-, which a project can bring
+    (remote URL none::x or ::x)."""
+    return {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": secrets.token_hex(16)}
 
 
 def run_git(root, *args, timeout):
@@ -470,8 +561,7 @@ def run_git(root, *args, timeout):
     git = program("git", root)
     if git is None:
         raise FileNotFoundError(errno.ENOENT, "no git on PATH outside the project and the current folder")
-    return subprocess.run([git, *GIT_OPTIONS, *args], cwd=root, env={**os.environ, **GIT_ENV}, capture_output=True,
-                          timeout=timeout)
+    return subprocess.run([git, *GIT_OPTIONS, *args], cwd=root, env=git_env(), capture_output=True, timeout=timeout)
 
 
 def _git(root, *args):
