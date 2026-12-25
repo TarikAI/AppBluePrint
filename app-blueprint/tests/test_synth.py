@@ -174,6 +174,7 @@ TRIGGERS = [  # evidence kind, key, trigger kind, area, when (6.12 steps 1 to 3)
     ("mobile.endpoint", "https://api.example.test/v3/trades", "endpoint", "trades",
      "A client sends https://api.example.test/v3/trades"),
     ("mobile.screen", "org.example.SnagDetailActivity", "screen", "snag", "The user opens the SnagDetail screen"),
+    ("mobile.screen", "org.example.Activity", "screen", "activity", "The user opens the Activity screen"),
     ("mobile.screen", "HTMLViewController", "screen", "html", "The user opens the HTML screen"),
     ("mobile.screen", "Activity", "screen", "activity", "The user opens the Activity screen"),
     ("flow.screen", "Sign in", "screen", "sign", "The user opens the Sign in screen"),
@@ -318,12 +319,19 @@ class SynthTest(Base):
                dict(rec("source.entry", home, 5), data={"via": "bin"}), rec("mobile.screen", home, 6)]
         got, left = synth.candidates(self.root, "S-app", bad + [rec("source.route", "GET /ok", 7)])
         self.assertEqual(([b["title"] for b in got], left), (["GET /ok"], 6))
-        self.assertEqual(synth.candidates(self.root, "S-app", [rec("source.route", "GET /" + "x" * 195, 1)])[1], 0)
-        with mock.patch.object(evidence, "machine_path", lambda root, text: True):  # a route may read like a path
-            self.assertEqual([synth.candidates(self.root, "S-app", [rec(k, "x", 1)])[1] for k in (
-                "source.route", "web.endpoint", "mobile.deeplink", "mobile.screen", "desktop.ipc")], [0, 0, 0, 1, 1])
+        for size, left in ((200, 0), (201, 1)):
+            key = "GET /" + "x" * (size - 5)
+            self.assertEqual(synth.candidates(self.root, "S-app", [rec("source.route", key, 1)])[1], left)
+        for key, left in ((f"GET {self.root.as_posix()}/x", 1), ("GET /users/me", 0), ("POST /etc/hosts", 0),
+                          ("GET amqp://bob:hunter2secret@mq.example.test/x", 1)):
+            self.assertEqual(synth.candidates(self.root, "S-app", [rec("source.route", key, 1)])[1], left, key)
+        cuts = []
+        with mock.patch.object(evidence, "machine_path", lambda root, text, cut: cuts.append(cut)):
+            for size in (199, 200):
+                synth.candidates(self.root, "S-app", [rec("source.route", "x" * size, 1)])
+        self.assertEqual(cuts, [False, True])  # a key of the full length may be the start of a longer one
         self.make([fact("source.route", "GET /a"), fact("source.route", "GET /b\x1b[2J")])
-        with mock.patch.object(synth, "_usable_key", lambda root, kind, key: key == "GET /a"):
+        with mock.patch.object(synth, "_usable_key", lambda root, key: key == "GET /a"):
             self.assertIn("1 triggers left out: their keys cannot be stored", self.run_cmd("synth", json=False)[1])
         self.beh_path().unlink()
         with mock.patch.object(synth, "_usable_key", lambda *a: True):
@@ -440,12 +448,15 @@ class CheckTest(Base):
         self.write(self.beh())
         before = self.snapshot()
         data = self.check()
-        self.assertEqual(data, {"errors": [], "warnings": [], "notChecked": {}, "unknown": 1})  # outside the project
+        self.assertEqual(data, {"errors": [], "warnings": [], "notChecked": {}, "unknown": 1,  # outside the project
+                                "unreadStudies": []})
         self.assertEqual(self.snapshot(), before)
         text = self.run_cmd("check", json=False)[1]
         self.assertIn("OK: 1 behaviours (0 candidate, 1 reviewed, 0 rejected)", text)
         self.assertIn("The freshness of 1 cited records is unknown", text)
         self.assertNotIn("not checked", text)
+        self.assertNotIn("study.json", text)
+        self.assertIn(synth.NOT_CAUGHT, text)
         inside = self.make([fact("note.a", "a")], sid="S-in", own=True, target=self.inside())["note.a", "a"]
         self.assertEqual(self.check(self.beh(evidence=[inside]))["unknown"], 0)
         self.assertNotIn("freshness", self.run_cmd("check", json=False)[1])
@@ -707,7 +718,29 @@ class CopiedTextTest(Base):
             self.assertEqual(len(self.check(sid="S-new")["errors"]), want)
         self.make([fact("source.route", "GET /x"), fact("source.route", "GET /y", excerpt=COPY)], replace=True)
         (self.root / ".blueprint/studies/S-app/study.json").write_text("{}", encoding="utf-8")
-        self.assertEqual([e["code"] for e in self.check(sid="S-mine")["errors"]], ["behaviour-copied-text"])
+        data = self.check(sid="S-mine")
+        self.assertEqual([e["code"] for e in data["errors"]], ["behaviour-copied-text"])
+        self.assertEqual(data["unreadStudies"], ["S-app"])
+        self.assertIn("study.json of S-app cannot be used, so the text of that app counts as not your own.",
+                      self.run_cmd("check", sid="S-mine", json=False)[1])
+
+    def test_a_record_without_an_excerpt(self):
+        """The engine leaves out an excerpt that names a folder of this machine: one record less to compare with."""
+        ids = self.make([fact("source.route", "GET /plans", excerpt=f"{self.root / 'x.js'} " + COPY),
+                         fact("source.route", "GET /snags", excerpt=COPY + "!")], sid="S-part")
+        recs = {r["key"]: r for r in evidence.load(self.root, "S-part")}
+        self.assertIsNone(recs["GET /plans"]["source"]["excerpt"])
+        self.assertEqual(self.run_cmd("synth", sid="S-part")[1]["added"], 2)
+        self.assertEqual(self.check(sid="S-part")["errors"], [])
+        cited = [ids["source.route", "GET /plans"]]
+        self.write(self.beh(evidence=cited), sid="S-part")
+        self.assertEqual(len(self.adopt(sid="S-part", write=True)["features"]), 1)
+        self.write(self.beh(evidence=cited, then=COPY), sid="S-part")
+        self.assertEqual([e["code"] for e in self.check(sid="S-part")["errors"]], ["behaviour-copied-text"])
+        self.make([fact("source.route", "GET /plans", excerpt=f"{self.root / 'x.js'} " + COPY)], sid="S-none")
+        self.write(self.beh(evidence=[evidence.load(self.root, "S-none")[0]["id"]], then=COPY), sid="S-none")
+        self.assertEqual(self.check(sid="S-none")["errors"], [])  # no excerpt at all: documented as not caught
+        self.assertNotIn(synth.NOT_CAUGHT, self.run_cmd("check", sid="S-none", json=False)[1])
 
     def test_what_synth_writes_passes(self):
         long = "org.example.snagging.TheVeryLongScreenNameOfTheSnagDetailEditorPageActivity"
@@ -730,8 +763,9 @@ class CopiedTextTest(Base):
         for text in ("Photographing a defect by its shutter button comes before giving it to a trade", COPY[:35],
                      " really ".join(" ".join(words[i:i + 4]) for i in range(0, len(words), 4))):
             self.assertEqual(self.copied(self.beh(then=text)), [])
-        for word in ("paraphrase", "translation", "shorter than 40", "no excerpt"):
+        for word in ("paraphrase", "translation", "shorter than 40", "no excerpt", "evidence keys"):
             self.assertIn(word, synth.__doc__)
+            self.assertIn(word, synth.NOT_CAUGHT)
 
     def test_a_check_that_cannot_finish_fails_closed(self):
         mine = self.make([fact("note.x", "k")], sid="S-mine", own=True)["note.x", "k"]
@@ -1042,29 +1076,40 @@ class AdoptTest(Base):
         self.plan(roster=roster("lead"), files=[file])
         self.write(self.beh())
         before = self.snapshot()
-        self.assertIn("src/a.js: serves no feature", self.adopt()["problems"][0])
+        said = "1 planned files and patterns name no feature and are not infrastructure: file src/a.js"
+        self.assertEqual(self.adopt()["problems"], [said])
+        text = self.run_cmd("adopt", json=False)[1]
+        self.assertIn("--write would refuse this: " + said, text)
+        self.assertNotIn("review the draft features", text)
         e = self.refused("plan-invalid", 1, self.adopt, write=True)
-        self.assertIn("infrastructure", e.next)
+        self.assertIn(said, e.message)
+        self.assertIn("To fix it: " + e.next, text)
+        for part in ('"infrastructure": true', "this adoption has F-snags", core.run_hint(self.root, "validate")):
+            self.assertIn(part, e.next)
         self.assertEqual(self.snapshot(), before)
         for fix in ({"infrastructure": True}, {"features": ["F-snags"]}):
             self.plan(roster=roster("lead"), files=[dict(file, **fix)])
             self.assertTrue(self.adopt(write=True)["written"])
         self.assertNotIn("unknowns", self.read_plan())  # no unknown was adopted: no section is added
-        for n in (3, 4, 5):
+        for n in (5, 6, 8):
             self.plan(roster=roster("lead"), files=[dict(file, path=f"src/{i}.js") for i in range(n)])
             e = self.refused("plan-invalid", 1, self.adopt, write=True)
-            self.assertEqual((e.message.count("serves no feature"), f"and {n - 3} more" in e.message,
-                              " more" in e.message), (3, n > 3, n > 3))
+            self.assertEqual((f"{n} planned files" in e.message, e.message.count("file src/"),
+                              f"and {n - 5} more" in e.message, " more" in e.message), (True, 5, n > 5, n > 5))
         self.plan(roster=roster("lead"), features=[{"id": "F-old", "title": "T", "statement": "S", "kind": "add",
                                                     "owner": "ghost"}])
         self.assertTrue(self.adopt(write=True)["written"])  # an error the plan already had is not this change's
         self.plan(roster=roster("lead"), phases=[{"id": "F-snags", "name": "n", "goal": "g", "exit": "e"}])  # the unknown's blocks would name two things
-        self.refused("plan-invalid", 1, self.adopt, self.beh(basis="inferred"), write=True)
+        e = self.refused("plan-invalid", 1, self.adopt, self.beh(basis="inferred"), write=True)
+        self.assertNotIn("name no feature", e.message)
+        self.assertIn("F-snags", e.message)
 
     def test_text_that_may_not_enter_the_plan(self):
         key = FT.SECRETS["aws-key"]
         for field in ("area", "title", "given", "when", "then", "mustNot"):
-            for text, why in (("Use " + key, "credential"), (FT.SECRETS["private-key"], "credential"),
+            for text, why in (("Use " + key, "credential"),
+                              ("Opens postgres://bob:hunter2secret@db.example.test/snags", "credential"),
+                              ("Open " + chr(92) * 2 + "files" + chr(92) + "plans", "path of this machine"), (FT.SECRETS["private-key"], "credential"),
                               (f"Open {self.root / 'x.txt'} now", "path of this machine"),
                               ("See C:" + chr(92) + "Users" + chr(92) + "x", "path of this machine"),
                               ("a\x1b[2Jb", "control character"), ("a\u2028b", "control character")):

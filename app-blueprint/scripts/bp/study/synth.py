@@ -22,7 +22,9 @@ characters in a row are an error, looked for in three passes:
 What is caught: a run of 40 or more characters (pass 3: letters and digits) of an excerpt, under those disguises.
 What is NOT caught: a paraphrase; a translation; a copy shorter than 40 characters; a copy cut into pieces with other
 words between them; text of the app of which the store holds no excerpt (an excerpt is one line of at most 160
-characters, and most facts have none); and text that is an evidence key a tool wrote, because naming a route or a
+characters, and most facts have none); a text that matches only after different evidence keys are deleted from it and
+from the excerpt, when a key the behaviour does not cite cuts the match below 40 (pass 1 deletes every key in scope);
+and text that is an evidence key a tool wrote, because naming a route or a
 class is no copy. A clean check is therefore no proof that a text is the author's own.
 When the check cannot finish inside its time limit, every behaviour it did not clear is an error (fail closed).
 """
@@ -46,6 +48,9 @@ SCREEN_ENDINGS = ("ViewController", "Controller", "Activity", "Fragment", "Scree
 WINDOW = 40        # characters in a row that make a copy (6.12)
 KEY_MAX = 200      # evidence.make_record cuts keys to this; a longer one was not written by the tool
 MAX_NAMED = 5      # ids a message names before "and N more"
+NOT_CAUGHT = ("Not caught by the copied-text check: a paraphrase, a translation, a copy shorter than 40 characters or with "
+              "other words between its parts, text of the app the store has no excerpt of, text that differs from it in "
+              "evidence keys, and evidence keys a tool wrote.")
 UNFINISHED = "the copied-text check did not finish in its time limit"
 
 
@@ -179,12 +184,10 @@ def _trigger_kind(rec):
     return kind
 
 
-def _usable_key(root, kind, key):
-    """A key that may be written into behaviours.json. Route-like keys are not tested as paths of this machine: a
-    route may read like one."""
-    if not _text(key) or len(key) > KEY_MAX or has_control(key) or safety.scrub(key)[1]:
-        return False
-    return kind in ("route", "endpoint", "deeplink") or not evidence.machine_path(root, key)
+def _usable_key(root, key):
+    """A key that may be written into behaviours.json (emit refuses the others; a store can be edited or imported)."""
+    return bool(_text(key) and len(key) <= KEY_MAX and not has_control(key) and not safety.scrub(key)[1]
+                and not evidence.machine_path(root, key, cut=len(key) == KEY_MAX))
 
 
 def _seed_of(key):
@@ -209,7 +212,7 @@ def candidates(root, sid, records):
             shared = _seed_of(key)
         sharing.setdefault(shared, []).append(r["id"])
         if kind is not None:
-            if _usable_key(root, kind, key):
+            if _usable_key(root, key):
                 found.setdefault((kind, key), None)
             else:
                 left_out.add((kind, key))
@@ -483,12 +486,13 @@ class CopyCheck:
 class Judgement:
     """What study check says about the behaviours of a study. fields: read_fields() of each; names: how messages call
     it; codes: {index: error codes}; stale: indexes; errors and warnings: findings; notChecked: {evidence id: why its
-    freshness was not judged}; unknown: cited records the tool cannot look at here; copies: the CopyCheck."""
+    freshness was not judged}; unknown: cited records the tool cannot look at here; unread: cited studies whose
+    study.json cannot be used, taken as not the user's own; copies: the CopyCheck."""
 
     def __init__(self):
         self.fields, self.names, self.codes, self.stale = [], [], {}, set()
         self.errors, self.warnings, self.notChecked, self.unknown = [], [], {}, 0  # noqa: N815 (the JSON name)
-        self.copies = None
+        self.copies, self.unread = None, []
 
 
 def _few(names):
@@ -530,7 +534,7 @@ def _states(root, study, cited, resolvers, j):
     return states
 
 
-def _copy_check(root, study, store, cited):
+def _copy_check(root, study, store, cited, j):
     """The CopyCheck of a study: the excerpts of the study itself when it is not the user's own, and those of the
     records it cites unless both studies are. A study whose record cannot be read is not the user's own."""
     sid = study["id"]
@@ -540,6 +544,8 @@ def _copy_check(root, study, store, cited):
         if holder not in mine:
             obj = evidence.read_study(root, holder)[0]
             mine[holder] = obj is not None and obj["target"].get("own") is True
+            if obj is None:
+                j.unread = sorted([*j.unread, holder])
         if not (mine[sid] and mine[holder]):
             scope.append(rec)
     excerpts = [r["source"].get("excerpt") for r in scope]
@@ -555,7 +561,7 @@ def judge(root, study, behaviours, resolvers=None):
     j.names = [f["id"] or f"behaviours[{i}]" for i, f in enumerate(j.fields)]
     store = _index(root, sid)
     cited = {e: store[e] for f in j.fields for e in f["evidence"] if e in store}
-    j.copies = _copy_check(root, study, store, cited)
+    j.copies = _copy_check(root, study, store, cited, j)
     states = _states(root, study, cited, resolvers, j)
     try:
         copied, unfinished = j.copies.behaviours(j.fields), False
@@ -639,11 +645,15 @@ def _check(args, root):
     if j.unknown:
         lines.append(f"The freshness of {j.unknown} cited records is unknown: the tool cannot look at their source "
                      "from here.")
+    if j.unread:
+        lines.append(f"study.json of {_few(j.unread)} cannot be used, so the text of that app counts as not your own.")
+    if j.copies.excerpts:
+        lines.append(NOT_CAUGHT)
     total = ", ".join(f"{n} {s}" for s, n in counts.items())
     lines.append(f"{'OK: ' if not j.errors else ''}{len(items)} behaviours ({total}). {len(j.errors)} error(s), "
                  f"{len(j.warnings)} warning(s).")
     emit(args, args.cmd, {"errors": j.errors, "warnings": j.warnings, "notChecked": j.notChecked,
-                          "unknown": j.unknown}, lines)
+                          "unknown": j.unknown, "unreadStudies": j.unread}, lines)
     return 1 if j.errors else 0
 
 

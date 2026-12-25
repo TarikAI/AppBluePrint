@@ -26,6 +26,7 @@ from bp.study import safety, synth
 LEVEL_OF = {"endpoint": "integration", "ipc": "integration", "command": "integration", "route": "e2e",
             "screen": "e2e", "deeplink": "e2e", "event": "unit", "other": "unit"}
 TEXT_MAX = 300
+SHOWN = 5  # files, ids or errors a message names before "and N more"
 LAST_CRITERION = 999  # C[0-9]{1,3}
 REVIEW = 'Next: review the draft features, plan their files, remove "draft", then run '
 
@@ -37,7 +38,7 @@ def _unfit(root, *texts):
     for t in (*texts, "".join(texts), " ".join(texts)):
         if safety.scrub(t)[1] or safety.scrub(json.dumps(t))[1]:
             return "its text holds a credential-like string; remove it from behaviours.json"
-    if evidence.machine_path(root, "\n".join(texts)):
+    if evidence.typed_path(root, "\n".join(texts)):  # behaviours.json is typed by a person or an agent
         return "its text holds a path of this machine; remove it from behaviours.json"
     if any(synth.has_control(t, "\n\r\t") for t in texts):
         return "its text holds a control character; remove it from behaviours.json"
@@ -232,19 +233,33 @@ def _errors(plan, root):
     return out
 
 
+def _some(texts):
+    more = f" and {len(texts) - SHOWN} more" if len(texts) > SHOWN else ""
+    return ", ".join(safety.one_line(t) for t in texts[:SHOWN]) + more
+
+
 def _new_errors(root, before, after):
-    """The messages of the errors a change adds to a plan (both as check_plan returns them)."""
+    """What a change adds to the errors of a plan (both as check_plan returns them), as texts: the files and patterns
+    that would lack a feature in one text with their number, every other error in its own."""
     old = _errors(before, root)
-    return [m for k, m in _errors(after, root).items() if k not in old]
+    new = {k: m for k, m in _errors(after, root).items() if k not in old}
+    bare = [entry for code, entry in new if code == "file-no-feature"]
+    return ([f"{len(bare)} planned files and patterns name no feature and are not infrastructure: {_some(bare)}"]
+            if bare else []) + [safety.one_line(m) for (code, _), m in new.items() if code != "file-no-feature"]
 
 
-def _refuse_invalid(problems):
-    more = f" and {len(problems) - 3} more" if len(problems) > 3 else ""
-    return BlueprintError("plan-invalid", "the plan would no longer pass validate: "
-                          + "; ".join(safety.one_line(p) for p in problems[:3]) + more + "; nothing was written",
-                          entry="blueprint.json", next="fix that in .blueprint/blueprint.json (once a plan has a "
-                          "feature, every planned file and pattern names one in features[] or has infrastructure: "
-                          f"true), then {core.AGAIN}")
+def _way_out(root, out):
+    """How to make a refused change valid. No command marks files, so this is an edit, then a command that checks it."""
+    ids = _some(list(dict.fromkeys([f["id"] for f in out["features"]] + [b for u in out["unknowns"]
+                                                                         for b in u["blocks"]])))
+    return (f'in .blueprint/blueprint.json give each of those files and patterns "features": ["F-..."] (this adoption '
+            f'has {ids}) or "infrastructure": true, and fix any other error named; then {core.AGAIN}, and after it: '
+            + run_hint(root, "validate"))
+
+
+def _refuse_invalid(root, out, problems):
+    return BlueprintError("plan-invalid", f"the plan would no longer pass validate: {'; '.join(problems[:SHOWN])}; "
+                          "nothing was written", entry="blueprint.json", next=_way_out(root, out))
 
 
 def _wanted(args):
@@ -321,7 +336,7 @@ def command(sub, args, root):
         with core.state_lock(root):
             new, out, changed, problems = compute(*read_plan())
             if problems:
-                raise _refuse_invalid(problems)
+                raise _refuse_invalid(root, out, problems)
             if changed:
                 _write(root, new, {"event": "adopt", "study": sid, "features": [f["id"] for f in out["features"]],
                                    "unknowns": [u["id"] for u in out["unknowns"]]})
@@ -344,7 +359,9 @@ def _lines(root, out, changed, written, problems):
     elif changed:
         lines.append(f"Not written: {len(out['features'])} features, {len(out['unknowns'])} unknowns. Add --write to "
                      "write them into blueprint.json.")
-        lines += [f"--write would refuse this: {one(p)}" for p in problems[:3]]
+        if problems:
+            lines += [f"--write would refuse this: {p}" for p in problems] + ["To fix it: " + _way_out(root, out)]
+            return lines
     else:
         lines.append("Nothing to adopt; nothing was written.")
     if changed:
