@@ -43,7 +43,8 @@ LINK_TOTAL = 5000         # and of one manifest
 
 _HEX64 = re.compile(r"[0-9A-Fa-f]{64}")
 _PACKAGE = re.compile(r"package[ \t]{1,16}([A-Za-z_$][\w$]{0,100}(?:\.[A-Za-z_$][\w$]{0,100}){0,30})")
-_CLASS = re.compile(r"\.class[ \t]{1,16}(?:[a-z-]{1,20}[ \t]{1,16}){0,8}L([^;\s\"]{1,512});")
+# the directive stands at the start of its line: matched there only, never looked back for
+_CLASS = re.compile(r"(?m)^[\ufeff \t]*\.class[ \t]{1,16}(?:[a-z-]{1,20}[ \t]{1,16}){0,8}L([^;\s\"]{1,512});")
 _CONST = re.compile(r"const-string(?:/jumbo)?[ \t]{1,16}[vp][0-9]{1,5}[ \t]{0,16},[ \t]{0,16}")
 _STRING_TAG = re.compile(r"<string(?=[\s/>])")
 _NAME = re.compile(r"[\w.$:<>-]{1,120}")  # a string of a rea result that is kept as it is
@@ -65,7 +66,7 @@ _YML = re.compile(r"(minSdkVersion|targetSdkVersion|versionCode|versionName):")
 _YML_BLOCK = {"minSdkVersion": "sdkInfo", "targetSdkVersion": "sdkInfo", "versionCode": "versionInfo",
               "versionName": "versionInfo"}  # where apktool writes each of them
 # what may stand before the package declaration of a Java or Kotlin file: space, comments, file annotations
-_HEAD = re.compile(r"[\ufeff\s]+|//[^\n]*|/\*[^*]*(?:\*(?!/)[^*]*)*(?:\*/|\Z)|@[^\n]*")
+_HEAD = re.compile(r"(?:[\ufeff\s]+|//[^\n]*|/\*[^*]*(?:\*(?!/)[^*]*)*(?:\*/|\Z)|@[^\n]*){1,1000}")
 _ANDROID = "{http://schemas.android.com/apk/res/android}"
 
 
@@ -784,7 +785,7 @@ class _Android(_Lane):
     def endpoints(self, em, rel, text, digest, replaced, state, wanted=None):
         """mobile.endpoint of the quoted literals of a source file, the first of each in the file."""
         spans = None
-        found = {}
+        found, judged = {}, {}  # literal -> its first place; literal -> whether it may be stored
         for i, (start, end, value) in enumerate(jsscan.endpoint_literals(text)):
             if not i % 256:
                 em.budget.check_time()
@@ -798,7 +799,9 @@ class _Android(_Lane):
             if k < len(spans) and spans[k][0] < end:
                 state["literals"] += 1
                 continue
-            if jsscan.mask(value) != value or hide_assigned(value) != value:
+            if value not in judged:  # a file may hold one literal a hundred thousand times
+                judged[value] = jsscan.mask(value) == value and hide_assigned(value) == value
+            if not judged[value]:
                 state["literals"] += 1
                 continue
             value = _literal(value)
@@ -1077,21 +1080,21 @@ class _Jadx(_Android):
 def _package(em, text):
     """The package a Java or Kotlin file declares: the first thing in it after comments and annotations, else None.
     A mention in a comment or a string is not a declaration."""
-    pos, seen = 0, 0
+    pos = 0
     while True:
-        m = _HEAD.match(text, pos)
+        m = _HEAD.match(text, pos)  # up to a thousand comments at a time
         if m is None:
             break
-        pos, seen = m.end(), seen + 1
-        if not seen % 256:
-            em.budget.check_time()
+        pos = m.end()
+        em.budget.check_time()
     found = _PACKAGE.match(text, pos)
     return found and found.group(1)
 
 
 def _const_string(text, start):
     """True when the literal at start is the operand of a const-string instruction."""
-    line = text[max(text.rfind("\n", 0, start) + 1, start - 80):start].lstrip(" \t")
+    low = max(start - 80, 0)  # no further back: a look to the start of a long line for each literal is quadratic
+    line = text[max(text.rfind("\n", low, start) + 1, low):start].lstrip(" \t")
     return _CONST.fullmatch(line) is not None
 
 
@@ -1170,12 +1173,9 @@ class _Apktool(_Android):
             return
         text, digest, replaced = found
         state["partial"] = state["partial"] or replaced
-        for i, (at, m) in enumerate(safety.finditer(_CLASS, text)):
-            if not i % 256:
-                em.budget.check_time()
-            if not text[text.rfind("\n", 0, at) + 1:at].strip("\ufeff \t"):
-                self.count_package(state, m.group(1).rsplit("/", 1)[0])
-                break
+        found = _CLASS.search(text)  # the first directive; one pass over the file, whatever its lines
+        if found:
+            self.count_package(state, found.group(1).rsplit("/", 1)[0])
         self.endpoints(em, rel, text, digest, replaced, state, wanted=_const_string)
 
 

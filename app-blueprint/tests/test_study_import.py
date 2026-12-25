@@ -1867,6 +1867,37 @@ def _texts(value):
             yield from _texts(v)
 
 
+class OneLineTest(Project):
+    """A 5 MiB file of one line is read within the 10 seconds of 10.7 (PR #33, M7)."""
+
+    def timed(self, lane, rel, unit, extra=None):
+        size = safety.LIMITS["textBytes"]
+        root = self.tmp / "in" / f"one{self.n}-{abs(hash(unit))}"
+        for name, text in dict({rel: unit * (size // len(unit))}, **(extra or {})).items():
+            path = self.put(f"{root.name}/{name}", text)
+            path.read_bytes()  # a system that scans a new file does it now, not inside the time taken
+        started = time.monotonic()
+        study, records = self.study(lane, root)
+        self.assertLess(time.monotonic() - started, 10, unit)
+        self.assertEqual((study["coverage"]["stoppedBy"], study["coverage"]["skipped"]), (None, {}), unit)
+        return by_kind(records)
+
+    def test_java_and_kotlin(self):
+        for unit in ("package a ", '"/api/a" ', "/* x */ ", "// ", '"\\/a" ', "@a "):
+            with self.subTest(unit=unit):
+                self.timed("jadx", "sources/a.java", unit)
+
+    def test_smali(self):
+        for unit in (".class La; ", 'const-string v0, "/api/a" ', '"/api/a" ', ".class "):
+            with self.subTest(unit=unit):
+                self.timed("apktool", "smali/a.smali", unit, {"apktool.yml": "x"})
+
+    def test_the_declaration_is_still_found(self):
+        _, records = self.tree("apktool", {"apktool.yml": "x", "smali/a.smali":
+                                           "# .class Lcom/stripe/A;\n\n  .class public Lio/sentry/A;\n" + ".class " * 9})
+        self.assertEqual(list(by_kind(records)["mobile.sdk"]), ["io/sentry"])
+
+
 class CommandOutputTest(Project):
     def test_a_stopped_study_says_so_and_both_commands_return_0(self):
         study = {"id": "S-x", "coverage": {"skipped": {}, "truncated": True, "stoppedBy": "time-limit"},
@@ -1916,7 +1947,7 @@ PLACES = {"capture._har": 1, "capture._secrets": 1, "capture._step_requests": 1,
           "capture.query_names": 1, "capture.typed_segments": 1,
           "importers._facts": 1, "importers._found": 1, "importers._modules": 1, "importers._node": 1,
           "importers._record": 2, "importers._records": 1, "importers._strings": 1, "importers._unknowns": 1,
-          "importers.endpoints": 2, "importers.read": 1, "importers.smali": 1, 
+          "importers.endpoints": 2, "importers.read": 1, 
           "importers.name": 1, "importers.object": 1, "importers.walk": 1, "importers.yml": 1}
 
 
