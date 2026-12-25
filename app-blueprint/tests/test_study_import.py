@@ -2932,5 +2932,26 @@ class BoxByBoxTest(Project):
         self.assertIn("4 click abcd", by_kind(records)["flow.step"])
 
 
+class SurvivorTest(Project):
+    """Guards the second review's mutants showed to be untested."""
+
+    def test_a_folder_with_an_id_in_it_is_asked_about_before_the_path_is_templated(self):
+        with mock.patch.object(evidence, "known_folders", lambda *a: tuple(evidence.path_forms("/srv/12345/app"))):
+            _, records = self.cap([step(1, requests=[request("https://h.test/srv/12345/app/x")])])
+        self.assertEqual([r["key"] for r in records if r["kind"] == "web.endpoint"], [])
+
+    def test_a_url_is_no_location_path(self):
+        _, records = self.rea([rec(1, locations=[{"kind": "artifact-path", "path": "x:" + "//h.test/a.js"}])])
+        self.assertIsNone(records[0]["source"]["path"])
+        self.assertIn("a location path was not a path inside the artifact; not stored", records[0]["limitations"])
+
+    def test_a_parameter_of_a_manifest_path_is_dropped(self):
+        body = '<application><activity android:name=".A">%s</activity></application>' % intent(
+            '<data android:scheme="s" android:host="h" android:pathPrefix="/a;session=Zz91"/>')
+        _, records = self.tree("jadx", {"resources/AndroidManifest.xml": manifest(body)})
+        self.assertEqual(list(by_kind(records)["mobile.deeplink"]), ["s://h/a"])
+        self.assertNotIn("Zz91", self.stored())
+
+
 if __name__ == "__main__":
     unittest.main()
