@@ -8,9 +8,10 @@ path, read-only and immutable, and only sqlite_master is ever selected: no row o
 stored and never put in a note.
 
 SQLite reads and parses a whole schema before the first row, and does not call the progress handler inside one
-statement. So the schema is always read by a child process of this same module, which is killed at the time limit. In
-it, memory is bounded by the heap limit, and a statement's length where Connection.setlimit exists. That child is the
-one program this module starts, it starts none itself, and nothing of the target is run.
+statement. So the schema is always read by a child process, which is killed at the time limit. In it, memory is bounded
+by the heap limit, and a statement's length where Connection.setlimit exists. That child is the one program this module
+starts, it starts none itself, and nothing of the target is run. Its whole program is the text _HELPER below: it loads
+Python's own library and no file of the tool, because a project's copy of the tool lies in the project.
 
 A name that overlaps a credential-like string of the text it stands in is not stored: a tokenizer splits names at '-',
 '.' and spaces, and a piece of a secret matches no pattern on its own. A file that was not read in full (a cap, a
@@ -23,12 +24,10 @@ import json
 import os
 import plistlib
 import re
-import sqlite3
 import subprocess
 import sys
 import threading
 import time
-import urllib.parse
 from pathlib import Path
 
 from bp import core, evidence
@@ -76,9 +75,6 @@ PROGRESS_CALLS = 2_000_000      # ... and the most calls one database may take
 HEAP_LIMIT = 256 * 1024 * 1024
 STOPPED_KEPT = 2000             # records of an unfinished file still stored once the study has stopped
 COLUMN_TOKENS = 100             # tokens kept of one column definition
-# the child that reads a schema: isolated, told where the tool is and the seconds left
-_CHILD = ("import sys; sys.path.insert(0, sys.argv[1]); from bp.study import datafiles; "
-          "datafiles._child(sys.argv[2])")     # the database's path comes on standard input
 CHILD_LATE = 75                 # exit status of a child that ended itself at its deadline
 CHILD_GRACE = 2.0               # seconds after the time given: the study's process normally kills it first
 CHILD_ENVIRONMENT = ("SYSTEMROOT", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")  # what starting Python itself may need
@@ -376,8 +372,34 @@ def _columns(sql, hidden):
     return out, _definitions(sql, done)
 
 
-def _uri(path):
-    """The address SQLite opens the file by. Built here: urllib.request is a large part of the child's start."""
+# The program that reads one schema, as text: Python gets it with -c. It must stay on its own. It is told nothing of
+# where the tool is, and it may import nothing but Python's own library: the tool's folder is, in a project, a folder
+# anybody who writes to the project can put a json.py or a .pyc into. The tests load this text as a module.
+_HELPER = "".join(f"{name} = {value!r}\n" for name, value in (
+    ("NAME_MAX", NAME_MAX), ("SQL_MAX", SQL_MAX), ("OBJECTS_MAX", OBJECTS_MAX), ("SCHEMA_BYTES", SCHEMA_BYTES),
+    ("PROGRESS_STEP", PROGRESS_STEP), ("PROGRESS_CALLS", PROGRESS_CALLS), ("HEAP_LIMIT", HEAP_LIMIT),
+    ("CHILD_LATE", CHILD_LATE), ("CHILD_GRACE", CHILD_GRACE), ("NO_HEAP_NOTE", NO_HEAP_NOTE),
+    ("MEMORY_NOTE", MEMORY_NOTE), ("LONG_SQL_NOTE", LONG_SQL_NOTE), ("SLOW_NOTE", SLOW_NOTE),
+    ("OBJECTS_NOTE", OBJECTS_NOTE), ("SCHEMA_NOTE", SCHEMA_NOTE))) + r'''
+import json
+import os
+import sqlite3
+import sys
+import threading
+import time
+import urllib.parse
+
+
+class Unread(Exception):
+    """The schema is not read: the reason of a skip, and a note or None."""
+
+    def __init__(self, reason, note=None):
+        super().__init__(reason)
+        self.reason, self.note = reason, note
+
+
+def uri(path):
+    """The address SQLite opens the file by. Built here: urllib.request is a large part of the start."""
     text = str(path)
     if text.startswith("\\\\?\\") and not text.startswith("\\\\?\\UNC\\"):
         text = text[4:]
@@ -391,7 +413,7 @@ def _uri(path):
     return "file:" + url + "?mode=ro&immutable=1"
 
 
-def _authorizer(action, first, second, _database, _source):
+def authorizer(action, first, second, _database, _source):
     """Only reading sqlite_master with the two functions the query names. Views, triggers and virtual tables are never
     referenced; this refuses them should SQLite ever try."""
     if action == sqlite3.SQLITE_SELECT:
@@ -403,72 +425,128 @@ def _authorizer(action, first, second, _database, _source):
     return sqlite3.SQLITE_DENY
 
 
-def _bounded(column, most):
+def bounded(column, most):
     # length() of text stops at a NUL, so the size in bytes is what is measured
     return f"CASE WHEN typeof({column})='text' AND length(CAST({column} AS BLOB))<={most} THEN {column} END"
 
 
-_SCHEMA_QUERY = ("SELECT " + _bounded("type", 20) + ", " + _bounded("name", NAME_MAX) + ", "
-                 + _bounded("tbl_name", NAME_MAX) + ", "
-                 # a statement over the cap is 0, which no text is: the database is then not used
-                 "CASE WHEN typeof(sql)='text' THEN CASE WHEN length(CAST(sql AS BLOB))<="
-                 + str(SQL_MAX) + " THEN sql ELSE 0 END END"
-                 + " FROM sqlite_master")    # no ORDER BY: a sorter would hold every row before the size is known
+SCHEMA_QUERY = ("SELECT " + bounded("type", 20) + ", " + bounded("name", NAME_MAX) + ", "
+                + bounded("tbl_name", NAME_MAX) + ", "
+                # a statement over the cap is 0, which no text is: the database is then not used
+                "CASE WHEN typeof(sql)='text' THEN CASE WHEN length(CAST(sql AS BLOB))<="
+                + str(SQL_MAX) + " THEN sql ELSE 0 END END"
+                + " FROM sqlite_master")    # no ORDER BY: a sorter would hold every row before the size is known
 
 
-def _limit_memory(con):
-    """Put SQLite's own allocator under HEAP_LIMIT, or Skip: a schema is never read without it. An older SQLite does
+def limit_memory(con):
+    """Put SQLite's own allocator under HEAP_LIMIT, or Unread: a schema is never read without it. An older SQLite does
     not know the pragma; a build without memory statistics reports it and does not enforce it."""
     con.execute(f"PRAGMA hard_heap_limit={HEAP_LIMIT}")
     row = con.execute("PRAGMA hard_heap_limit").fetchone()
     options = {str(option[0]) for option in con.execute("PRAGMA compile_options")}
     if not row or not 0 < row[0] <= HEAP_LIMIT or "DEFAULT_MEMSTATUS=0" in options:
-        raise safety.Skip("limit", NO_HEAP_NOTE)
+        raise Unread("limit", NO_HEAP_NOTE)
 
 
-def _serve(path, seconds):
-    """What the child answers for one database, as JSON bytes."""
+def read(path, seconds, clock):
+    """(rows of sqlite_master in sorted order, the limitation that says rows were left or None), or Unread. Rows can
+    share pages in a crafted file, so their total size is not bounded by the file's and is counted here."""
+    calls, started = [0], clock()
+
+    def late():
+        return clock() - started > seconds
+
+    def progress():
+        calls[0] += 1
+        return 1 if calls[0] > PROGRESS_CALLS or late() else 0
+
+    con = None
     try:
-        rows, left = _schema_here(path, safety.Budget({"timeLimit": float(seconds)}))
+        con = sqlite3.connect(uri(path), uri=True)
+        con.text_factory = lambda b: b.decode("utf-8", "replace")
+        if hasattr(con, "setlimit"):    # Python 3.11; before any query: the schema is parsed by the first one
+            con.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, SQL_MAX)
+        limit_memory(con)
+        con.set_progress_handler(progress, PROGRESS_STEP)
+        con.execute("PRAGMA query_only=1")
+        con.execute("PRAGMA trusted_schema=OFF")
+        con.execute("PRAGMA cell_size_check=ON")
+        con.set_authorizer(authorizer)
+        rows, size, left = [], 0, None
+        for row in con.execute(SCHEMA_QUERY):
+            size += sum(len(value) for value in row if isinstance(value, str))
+            if len(rows) >= OBJECTS_MAX or size > SCHEMA_BYTES:
+                left = OBJECTS_NOTE if len(rows) >= OBJECTS_MAX else SCHEMA_NOTE
+                break
+            if row[3] == 0:
+                raise Unread("limit", LONG_SQL_NOTE)
+            rows.append(row)
+        rows.sort(key=lambda row: tuple(value if isinstance(value, str) else "" for value in row))
+        return rows, left
+    except (sqlite3.Error, sqlite3.Warning, ValueError, OverflowError, UnicodeError, MemoryError, OSError) as e:
+        if late():
+            raise Unread("limit", SLOW_NOTE) from None
+        if calls[0] > PROGRESS_CALLS:
+            raise Unread("limit") from None
+        if isinstance(e, MemoryError) or "out of memory" in str(e):
+            raise Unread("limit", MEMORY_NOTE) from None
+        if "too big" in str(e):
+            raise Unread("limit", LONG_SQL_NOTE) from None
+        # the message is not kept: it may name the file
+        cannot_open = isinstance(e, OSError) or "unable to open" in str(e)
+        raise Unread("error" if cannot_open else "malformed") from None
+    finally:
+        if con is not None:
+            con.close()
+
+
+def serve(path, seconds, clock=time.monotonic):
+    """The answer for one database, as JSON bytes."""
+    try:
+        rows, left = read(path, seconds, clock)
         answer = {"rows": rows, "left": left}
-    except safety.Skip as e:
+    except Unread as e:
         answer = {"skip": e.reason, "note": e.note}
-    except safety.Stop:
-        answer = {"skip": "limit", "note": SLOW_NOTE}
     except MemoryError:
         answer = {"skip": "limit", "note": MEMORY_NOTE}
     return json.dumps(answer, ensure_ascii=False).encode("utf-8")
 
 
-def _orphaned():
-    """End the child when its standard input closes: the study's process closes it only after the child is gone, so
+def orphaned():
+    """End this process when its standard input closes: the study's process closes it only after this one is gone, so
     that process has ended."""
-    with contextlib.suppress(OSError):
+    try:
         while os.read(0, 1 << 16):
             pass
+    except OSError:
+        pass
     os._exit(2)
 
 
-def _child(seconds):
-    """The child of _schema: the database's path on standard input, up to a NUL; the answer on standard output. It also
-    ends by itself, when the study's process is gone or a little after the time it was given, also while SQLite is
-    inside one statement."""
+def main(seconds):
+    """The database's path on standard input, up to a NUL; the answer on standard output. This process also ends by
+    itself, when the study's process is gone or a little after the time it was given, also while SQLite is inside one
+    statement."""
     given = bytearray()
     while b"\0" not in given:
         chunk = os.read(0, 1 << 16)
         if not chunk:
             os._exit(2)
         given += chunk
-    late = threading.Timer(float(seconds) + CHILD_GRACE, os._exit, (CHILD_LATE,))
+    late = threading.Timer(seconds + CHILD_GRACE, os._exit, (CHILD_LATE,))
     late.daemon = True
     late.start()
-    threading.Thread(target=_orphaned, daemon=True).start()
+    threading.Thread(target=orphaned, daemon=True).start()
     try:
-        sys.stdout.buffer.write(_serve(os.fsdecode(bytes(given[:given.index(0)])), seconds))
+        sys.stdout.buffer.write(serve(os.fsdecode(bytes(given[:given.index(0)])), seconds))
         sys.stdout.buffer.flush()
     except BaseException:
         os._exit(1)
     os._exit(0)     # not the normal way out: a thread is still reading standard input
+
+
+'''
+_CHILD = _HELPER + "main(float(sys.argv[1]))\n"
 
 
 def _exchange(child, payload, out):
@@ -501,13 +579,28 @@ def _answer(data):
     raise ValueError("not an answer of the child")
 
 
+def _result(data):
+    """What _schema returns or raises for the bytes the child wrote."""
+    try:
+        kind, first, second = _answer(data)
+    except (ValueError, RecursionError, MemoryError):
+        raise safety.Skip("error") from None
+    if kind == "rows":
+        return first, second
+    if second == SLOW_NOTE:     # the child saw the time run out first
+        raise safety.Stop("time-limit")
+    raise safety.Skip(first, second)
+
+
 def _schema(path, budget):
-    """What _schema_here returns, always from another process: SQLite calls no progress handler while it parses one
-    statement, so only a process that can be killed holds the time limit. That process is killed when the study's time
-    runs out. It starts nothing itself, so killing it is enough: no other program is run, and none by a bare name, which
-    Windows would look for in the current folder first. The interpreter by its full path, isolated, no shell, next to no
-    environment, the folder of Python's own library as its working folder, and nothing of the target on the command
-    line: the path goes on standard input."""
+    """(rows of sqlite_master in sorted order, the limitation that says rows were left or None): Skip('malformed'),
+    ('limit') or ('error'); Stop for the time limit. Always from another process: SQLite calls no progress handler while
+    it parses one statement, so only a process that can be killed holds the time limit. That process is killed when the
+    study's time runs out. It starts nothing itself, so killing it is enough: no other program is run, and none by a
+    bare name, which Windows would look for in the current folder first. The interpreter by its full path, no shell,
+    next to no environment, the folder of Python's own library as its working folder, and nothing of the target on the
+    command line: the path goes on standard input. -I: no folder of the script, the user or the environment to import
+    from. -S: no .pth file and no sitecustomize, which a virtual environment inside the project would bring."""
     budget.check_time()
     left = min(max(budget.limits["timeLimit"] - (budget.clock() - budget.started), 0.001), 86_400)
     environment = {name: os.environ[name] for name in CHILD_ENVIRONMENT if name in os.environ}
@@ -515,7 +608,7 @@ def _schema(path, budget):
         if not sys.executable or not os.path.isabs(sys.executable):
             raise OSError("no interpreter")
         child = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", _CHILD, str(core.TOOL_HOME), repr(left)],
+            [sys.executable, "-I", "-S", "-B", "-c", _CHILD, repr(left)],
             cwd=os.path.dirname(os.path.abspath(os.__file__)), env=environment, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except (OSError, ValueError):
@@ -547,66 +640,9 @@ def _schema(path, budget):
                     pipe.close()
     if child.returncode == CHILD_LATE:
         raise safety.Stop("time-limit")
-    try:
-        if child.returncode:
-            raise ValueError("the child failed")
-        kind, first, second = _answer(out)
-    except (ValueError, RecursionError, MemoryError):
-        raise safety.Skip("error") from None
-    if kind == "rows":
-        return first, second
-    if second == SLOW_NOTE:     # the child saw the time run out first
-        raise safety.Stop("time-limit")
-    raise safety.Skip(first, second)
-
-
-def _schema_here(path, budget):
-    """(rows of sqlite_master in sorted order, the limitation that says rows were left or None): Skip('malformed'),
-    ('limit') or ('error'); Stop for the time limit. Rows can share pages in a crafted file, so their total size is
-    not bounded by the file's and is counted here."""
-    calls = [0]
-
-    def progress():
-        calls[0] += 1
-        return 1 if calls[0] > PROGRESS_CALLS or budget.clock() - budget.started > budget.limits["timeLimit"] else 0
-
-    con = None
-    try:
-        con = sqlite3.connect(_uri(path), uri=True)
-        con.text_factory = lambda b: b.decode("utf-8", "replace")
-        if hasattr(con, "setlimit"):    # Python 3.11; before any query: the schema is parsed by the first one
-            con.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, SQL_MAX)
-        _limit_memory(con)
-        con.set_progress_handler(progress, PROGRESS_STEP)
-        con.execute("PRAGMA query_only=1")
-        con.execute("PRAGMA trusted_schema=OFF")
-        con.execute("PRAGMA cell_size_check=ON")
-        con.set_authorizer(_authorizer)
-        rows, size, left = [], 0, None
-        for row in con.execute(_SCHEMA_QUERY):
-            size += sum(len(value) for value in row if isinstance(value, str))
-            if len(rows) >= OBJECTS_MAX or size > SCHEMA_BYTES:
-                left = OBJECTS_NOTE if len(rows) >= OBJECTS_MAX else SCHEMA_NOTE
-                break
-            if row[3] == 0:
-                raise safety.Skip("limit", LONG_SQL_NOTE)
-            rows.append(row)
-        rows.sort(key=lambda row: tuple(value if isinstance(value, str) else "" for value in row))
-        return rows, left
-    except (sqlite3.Error, sqlite3.Warning, ValueError, OverflowError, UnicodeError, MemoryError, OSError) as e:
-        budget.check_time()
-        if calls[0] > PROGRESS_CALLS:
-            raise safety.Skip("limit") from None
-        if isinstance(e, MemoryError) or "out of memory" in str(e):
-            raise safety.Skip("limit", MEMORY_NOTE) from None
-        if "too big" in str(e):
-            raise safety.Skip("limit", LONG_SQL_NOTE) from None
-        # the message is not kept: it may name the file
-        cannot_open = isinstance(e, OSError) or "unable to open" in str(e)
-        raise safety.Skip("error" if cannot_open else "malformed") from None
-    finally:
-        if con is not None:
-            con.close()
+    if child.returncode:
+        raise safety.Skip("error")
+    return _result(out)
 
 
 def _sqlite(target, em, rel, head, reading):

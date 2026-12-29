@@ -61,6 +61,16 @@ def _statement(study, sid, forms):
     return FOLDER_STATEMENT if evidence.names_folder(text, forms, len(text) >= STATEMENT_CUT - 1) else text
 
 
+def _joined(a, b, statements, forms):
+    """The statement of the comparison. It is looked at once more as it will be written: a folder's name can end in a
+    bracket, and the one put after a statement here can complete it. Then neither statement is copied."""
+    for first, second in (statements, (FOLDER_STATEMENT, FOLDER_STATEMENT)):
+        text = safety.final(f"comparison of {a} ({first}) and {b} ({second})")
+        if not evidence.names_folder(text, forms):
+            break
+    return text
+
+
 def _incomplete(study):
     """(truncated, something was not read): a value that cannot be told counts as yes."""
     coverage = study.get("coverage")
@@ -428,8 +438,7 @@ def command(sub, args, root):
     records, coverage = _compare(root, a, b, sid)
     target = types.SimpleNamespace(root=None, path=None, name=f"{ida} vs {idb}", digest=None, size=None)
     own = a["target"]["own"] is True and b["target"]["own"] is True
-    authorization = {"statement": safety.final(f"comparison of {ida} ({statements[0]}) and {idb} ({statements[1]})"),
-                     "by": None, "at": started}
+    authorization = {"statement": _joined(ida, idb, statements, forms), "by": None, "at": started}
     study = engine.study_record(sid, LANE, target, authorization, own, [LANE], safety.LIMITS, coverage, records,
                                 at=started)
     study = engine.commit(root, study, records, replace=args.replace)

@@ -12,6 +12,7 @@ import io
 import json
 import os
 import plistlib
+import py_compile
 import random
 import re
 import shutil
@@ -22,6 +23,7 @@ import sys
 import tempfile
 import time
 import tracemalloc
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,10 +31,12 @@ from unittest import mock
 import support as S
 import fixtures_text as FT
 import venv
-from bp import core, evidence
+from bp import core, evidence, install
 from bp.core import BlueprintError
 from bp.study import compare, datafiles, engine, safety
+from bp.version import TOOL_VERSION
 from test_evidence import JSON_VALUES, damaged, places
+from test_package import program_start_problems
 
 FIVE_MIB = 5 * 1024 * 1024
 BS = chr(92)
@@ -41,9 +45,21 @@ PEM = FT.SECRETS["private-key"]
 
 
 # The data lane reads a SQLite schema in a child process, which a mock or a patched limit of this process does not
-# reach. The tests read in this process; the tests of the child (ChildProject) read as the lane does.
+# reach. The tests read in this process, with the child's program as a module (HELPER); the tests of the child
+# (ChildProject) read as the lane does.
+HELPER = types.ModuleType("schema_helper")
+exec(compile(datafiles._HELPER, "<datafiles._HELPER>", "exec"), HELPER.__dict__)
 _SCHEMA = datafiles._schema
-_IN_PROCESS = mock.patch.object(datafiles, "_schema", datafiles._schema_here)
+
+
+def schema_here(path, budget):
+    """datafiles._schema without another process."""
+    budget.check_time()
+    left = budget.limits["timeLimit"] - (budget.clock() - budget.started)
+    return datafiles._result(HELPER.serve(path, left, budget.clock))
+
+
+_IN_PROCESS = mock.patch.object(datafiles, "_schema", schema_here)
 
 
 def setUpModule():
@@ -264,7 +280,7 @@ class SqliteTest(TempProject):
             seen.append((args, kw))
             return real(*args, **kw)
 
-        with mock.patch.object(datafiles.sqlite3, "connect", connect):
+        with mock.patch.object(sqlite3, "connect", connect):
             self.study(self.tmp / "target")
         [(args, kw)] = seen
         self.assertTrue(args[0].startswith("file:") and args[0].endswith("?mode=ro&immutable=1"), args[0])
@@ -275,12 +291,12 @@ class SqliteTest(TempProject):
 
     def test_the_authorizer_lets_only_sqlite_master_be_read(self):
         path, _ = FT.make_sqlite(self.tmp / "a.db")
-        con = sqlite3.connect(datafiles._uri(path), uri=True)
+        con = sqlite3.connect(HELPER.uri(path), uri=True)
         self.addCleanup(con.close)
         with self.assertRaises(sqlite3.OperationalError):
             con.execute("CREATE TABLE z (a)")  # read-only by the URI alone
-        con.set_authorizer(datafiles._authorizer)
-        self.assertTrue(con.execute(datafiles._SCHEMA_QUERY).fetchall())
+        con.set_authorizer(HELPER.authorizer)
+        self.assertTrue(con.execute(HELPER.SCHEMA_QUERY).fetchall())
         for sql in ("SELECT name FROM users", "SELECT * FROM open_items", "SELECT upper(name) FROM sqlite_master",
                     "PRAGMA table_info(users)", "ATTACH 'x' AS y"):
             with self.assertRaises(sqlite3.DatabaseError, msg=sql):
@@ -307,7 +323,7 @@ class SqliteTest(TempProject):
             def __setattr__(self, name, value):
                 setattr(self.con, name, value)
 
-        with mock.patch.object(datafiles.sqlite3, "connect", lambda *a, **k: Proxy(real(*a, **k))):
+        with mock.patch.object(sqlite3, "connect", lambda *a, **k: Proxy(real(*a, **k))):
             self.study(path)
         for call in (("execute", "PRAGMA query_only=1"), ("execute", "PRAGMA trusted_schema=OFF"),
                      ("execute", "PRAGMA cell_size_check=ON"), ("set_progress_handler", datafiles.PROGRESS_STEP),
@@ -396,19 +412,19 @@ class SqliteTest(TempProject):
         con.execute("CREATE TEMP TABLE m (type, name, tbl_name, sql)")
         con.execute("INSERT INTO m VALUES ('table', ?, x'00', ?)", ("a\0" + "b" * datafiles.NAME_MAX,
                                                                      "s" * (datafiles.SQL_MAX + 1)))
-        [row] = con.execute(datafiles._SCHEMA_QUERY.replace("sqlite_master", "m")).fetchall()
+        [row] = con.execute(HELPER.SCHEMA_QUERY.replace("sqlite_master", "m")).fetchall()
         self.assertEqual(row, ("table", None, None, 0))     # 0: longer than is read, which no text is
 
     def test_the_object_cap_is_applied(self):
         path = self.sql("c.db", *["CREATE TABLE t%d (a)" % i for i in range(5)])
-        with mock.patch.object(datafiles, "OBJECTS_MAX", 3):
+        with mock.patch.object(HELPER, "OBJECTS_MAX", 3):
             self.study(path)
         self.assertEqual(self.keys("data.table"), ["t0", "t1", "t2"])
         self.assertEqual({r["coverage"] for r in self.records()}, {"partial"})
 
     def test_the_schema_text_cap_is_applied(self):
         path = self.sql("s.db", *["CREATE TABLE t%d (a, %s TEXT)" % (i, "c" * 100) for i in range(5)])
-        with mock.patch.object(datafiles, "SCHEMA_BYTES", 300):
+        with mock.patch.object(HELPER, "SCHEMA_BYTES", 300):
             study = self.study(path)
         self.assertEqual(self.keys("data.table"), ["t0", "t1"])
         self.assertEqual({r["coverage"] for r in self.records()}, {"partial"})
@@ -421,7 +437,7 @@ class SqliteTest(TempProject):
 
     def test_a_database_that_takes_too_many_steps_is_a_limit_skip(self):
         path = self.sql("p.db", *["CREATE TABLE t%d (a)" % i for i in range(400)])
-        with mock.patch.object(datafiles, "PROGRESS_CALLS", 1), mock.patch.object(datafiles, "PROGRESS_STEP", 10):
+        with mock.patch.object(HELPER, "PROGRESS_CALLS", 1), mock.patch.object(HELPER, "PROGRESS_STEP", 10):
             study = self.study(path)
         self.assertEqual((study["coverage"]["skipped"], self.records()), ({"limit": 1}, []))
 
@@ -435,8 +451,8 @@ class SqliteTest(TempProject):
             now[0] = 5.0
             return real(*a, **k)
 
-        with mock.patch.object(datafiles.sqlite3, "connect", connect), \
-                mock.patch.object(datafiles, "PROGRESS_STEP", 10):
+        with mock.patch.object(sqlite3, "connect", connect), \
+                mock.patch.object(HELPER, "PROGRESS_STEP", 10):
             with self.assertRaises(safety.Stop):
                 datafiles._schema(path, budget)
 
@@ -454,7 +470,7 @@ class SqliteTest(TempProject):
 
     def test_a_file_that_cannot_be_opened_is_an_error_skip(self):
         path, _ = FT.make_sqlite(self.tmp / "target" / "a.db")
-        with mock.patch.object(datafiles.sqlite3, "connect",
+        with mock.patch.object(sqlite3, "connect",
                                side_effect=sqlite3.OperationalError("unable to open database file")):
             self.assertEqual(self.study(path)["coverage"]["skipped"], {"error": 1})
 
@@ -499,14 +515,14 @@ class SqliteTest(TempProject):
 
     def test_uri_of_odd_paths(self):
         if os.name == "nt":
-            self.assertEqual(datafiles._uri(BS * 2 + "host" + BS + "share" + BS + "a b.db"),
+            self.assertEqual(HELPER.uri(BS * 2 + "host" + BS + "share" + BS + "a b.db"),
                              "file:////host/share/a%20b.db?mode=ro&immutable=1")
-            self.assertEqual(datafiles._uri(BS * 2 + "?" + BS + "C:" + BS + "a.db"),
+            self.assertEqual(HELPER.uri(BS * 2 + "?" + BS + "C:" + BS + "a.db"),
                              "file:///C:/a.db?mode=ro&immutable=1")
         else:
-            self.assertEqual(datafiles._uri("/a/?#%.db"), "file:///a/%3F%23%25.db?mode=ro&immutable=1")
+            self.assertEqual(HELPER.uri("/a/?#%.db"), "file:///a/%3F%23%25.db?mode=ro&immutable=1")
             name = os.fsdecode(b"/x/\xff.db")
-            self.assertEqual(datafiles._uri(name), "file:///x/%FF.db?mode=ro&immutable=1")
+            self.assertEqual(HELPER.uri(name), "file:///x/%FF.db?mode=ro&immutable=1")
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
     def test_a_named_pipe_and_a_link_are_never_opened(self):
@@ -1824,14 +1840,14 @@ class HeapTest(TempProject):
             def __setattr__(self, name, value):
                 setattr(self.con, name, value)
 
-        return mock.patch.object(datafiles.sqlite3, "connect", lambda *a, **k: Proxy(real(*a, **k)))
+        return mock.patch.object(sqlite3, "connect", lambda *a, **k: Proxy(real(*a, **k)))
 
     def test_the_limit_is_set_and_read_back_before_the_schema(self):
         path, _ = FT.make_sqlite(self.tmp / "target" / "a.db")
         log = []
         with self.proxy(lambda con, sql, a: con.execute(sql, *a), log):
             self.study(path)
-        schema = log.index(datafiles._SCHEMA_QUERY)
+        schema = log.index(HELPER.SCHEMA_QUERY)
         self.assertEqual(datafiles.HEAP_LIMIT, 256 * 1024 * 1024)
         self.assertLess(log.index(f"PRAGMA hard_heap_limit={datafiles.HEAP_LIMIT}"),
                         log.index("PRAGMA hard_heap_limit"))
@@ -1851,14 +1867,14 @@ class HeapTest(TempProject):
 
             with self.proxy(answer, log):
                 study = self.study(path, replace=True)
-            self.assertNotIn(datafiles._SCHEMA_QUERY, log, (ask, told))
+            self.assertNotIn(HELPER.SCHEMA_QUERY, log, (ask, told))
             self.assertEqual((study["coverage"]["skipped"], self.records()), ({"limit": 1}, []), (ask, told))
             self.assertIn(datafiles.NO_HEAP_NOTE, study["coverage"]["notes"])
 
     def test_out_of_memory_is_a_limit_not_damage(self):
         path, _ = FT.make_sqlite(self.tmp / "target" / "a.db")
         for error in (MemoryError(), sqlite3.OperationalError("out of memory")):
-            with mock.patch.object(datafiles.sqlite3, "connect", side_effect=error):
+            with mock.patch.object(sqlite3, "connect", side_effect=error):
                 study = self.study(path, replace=True)
             self.assertEqual(study["coverage"]["skipped"], {"limit": 1}, error)
             self.assertIn(datafiles.MEMORY_NOTE, study["coverage"]["notes"])
@@ -2066,7 +2082,7 @@ class UnreadTest(CompareBase):
     """M4 and M5: what was not read is marked, and compare does not call it a change for certain."""
 
     def marked(self, path, sid, note, **patches):
-        with mock.patch.multiple(datafiles, **patches) if patches else contextlib.nullcontext():
+        with mock.patch.multiple(HELPER, **patches) if patches else contextlib.nullcontext():
             study = self.study(path, sid=sid)
         self.assertIn(note, study["coverage"]["notes"], sid)
         records = self.records(sid)
@@ -2443,14 +2459,14 @@ class StatementTimeTest(ChildProject):
     def test_the_child_reads_what_this_process_reads(self):
         path = self.sql("a.db", "CREATE TABLE zz (\"é \ud7ff\" INT)", "CREATE VIEW v AS SELECT 1",
                         "CREATE INDEX i ON zz (\"é \ud7ff\")")
-        here = datafiles._schema_here(path, safety.Budget())
+        here = schema_here(path, safety.Budget())
         self.assertEqual(_SCHEMA(path, safety.Budget()), here)
         self.addCleanup(os.chdir, os.getcwd())     # a relative path is this process's: the child works elsewhere
         os.chdir(self.tmp)      # not from the checkout: on Windows that may be on another drive
         self.assertEqual(_SCHEMA(path.relative_to(self.tmp), safety.Budget()), here)
         self.study(path)
         want = self.records()
-        with mock.patch.object(datafiles, "_schema", datafiles._schema_here):
+        with mock.patch.object(datafiles, "_schema", schema_here):
             self.study(path, replace=True)
         self.assertEqual([r["id"] for r in self.records()], [r["id"] for r in want])
 
@@ -2474,11 +2490,22 @@ class StatementTimeTest(ChildProject):
         with mock.patch.dict(os.environ, {"FIXTURE_VARIABLE": "1"}), \
                 mock.patch.object(datafiles.subprocess, "Popen", popen):
             _SCHEMA(path, safety.Budget())
-        self.assertEqual(seen["command"][:4], [sys.executable, "-I", "-B", "-c"])
+        self.assertEqual(seen["command"][:6], [sys.executable, "-I", "-S", "-B", "-c", datafiles._CHILD])
+        self.assertEqual(len(seen["command"]), 7)       # and the seconds: the child is not told where the tool is
+        self.assertGreater(float(seen["command"][6]), 0)
+        self.assertLess(len(subprocess.list2cmdline(seen["command"])), 20_000)      # Windows takes 32,767
         self.assertNotIn(str(path), " ".join(seen["command"]))     # nothing of the target on the command line
         self.assertFalse(seen.get("shell"))
         self.assertEqual(seen["cwd"], os.path.dirname(os.__file__))
         self.assertTrue(set(seen["env"]) <= set(datafiles.CHILD_ENVIRONMENT))
+
+    def test_the_child_imports_only_the_standard_library(self):
+        tree = ast.parse(datafiles._CHILD, feature_version=(3, 10))
+        imported = [a.name for node in ast.walk(tree) if isinstance(node, ast.Import) for a in node.names]
+        self.assertEqual(imported, ["json", "os", "sqlite3", "sys", "threading", "time", "urllib.parse"])
+        self.assertEqual([n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)], [])
+        # the rules for the package's own source, for a file that may start nothing: test_package sees only a string
+        self.assertEqual(program_start_problems("bp/study/helper.py", datafiles._CHILD), [])
 
     def child_of(self, code):
         path = self.tmp / "target" / "a.db"
@@ -2503,11 +2530,11 @@ class StatementTimeTest(ChildProject):
             self.assertIn(datafiles.NO_CHILD_NOTE, coverage["notes"])
 
     def test_what_the_child_answers_when_it_cannot_finish(self):
-        for error, want in ((safety.Stop("time-limit"), ("limit", datafiles.SLOW_NOTE)),
+        for error, want in ((HELPER.Unread("limit", HELPER.SLOW_NOTE), ("limit", datafiles.SLOW_NOTE)),
                             (MemoryError(), ("limit", datafiles.MEMORY_NOTE)),
-                            (safety.Skip("malformed"), ("malformed", None))):
-            with mock.patch.object(datafiles, "_schema_here", side_effect=error):
-                answer = json.loads(datafiles._serve("a.db", "5"))
+                            (HELPER.Unread("malformed"), ("malformed", None))):
+            with mock.patch.object(HELPER, "read", side_effect=error):
+                answer = json.loads(HELPER.serve("a.db", 5.0))
             self.assertEqual((answer["skip"], answer["note"]), want)
 
     def test_the_heap_limit_and_long_statements_in_the_child(self):
@@ -2899,6 +2926,19 @@ class CompareFinishedTest(CompareBase):
         self.left_out_with(self.fake, self.record(key="zzz " + cut, limitations=[evidence.KEY_CUT]),
                            self.record(key="y", data={"v": f"in {FAKE}{os.sep}a"}))
 
+    def test_the_last_check_alone_marks_the_other_records_of_the_kind(self):
+        cut = FAKE.replace(BS, "/")[:-2].replace("big a", "big\ta")
+        bad = self.record(key="zzz " + cut, limitations=[evidence.KEY_CUT])
+        dropped, real = [], compare._Output._leave_out
+
+        def leave_out(out, about):
+            dropped.append(len(out.records))
+            real(out, about)
+
+        with mock.patch.object(compare._Output, "_leave_out", leave_out):
+            self.left_out_with(self.fake, bad)
+        self.assertEqual(dropped, [1])      # after both were stored: the first check saw nothing
+
     def test_a_claim_that_its_own_cut_ends_inside_a_folder(self):
         cut = FAKE.replace(BS, "/")[:-2].replace("big a", "big\ta")
         room = 299 - len("Recorded in S-b and not in S-a: the behaviour cli ") - len(cut)
@@ -2922,6 +2962,23 @@ class CompareFinishedTest(CompareBase):
             self.compare(replace=True)
         self.assertEqual(self.study_json("S-a-vs-b")["authorization"]["statement"],
                          f"comparison of S-a ({compare.FOLDER_STATEMENT}) and S-b ({compare.FOLDER_STATEMENT})")
+
+    def test_a_folder_that_the_joined_statement_completes(self):
+        """compare puts a bracket after each statement, and a folder's name can end in one."""
+        folder = FAKE.replace("big app", "app (1)")
+        forms = evidence.folder_forms([folder])
+        spelled = [folder, folder.replace(BS, "/")]
+        spelled += ["/d/work/app (1)", "/mnt/d/work/app (1)"] if os.name == "nt" else []
+        for spelling in spelled:
+            for bad in ("S-a", "S-b"):
+                for sid in ("S-a", "S-b"):
+                    text = f"mine, from {spelling[:-1]}" if sid == bad else "mine, all of it"
+                    self.make(sid, [], authorization={"statement": text, "by": None, "at": "2026-01-01T00:00:00Z"})
+                with mock.patch.object(evidence, "known_folders", lambda root, folders=(): forms):
+                    self.compare(replace=True)
+                stored = self.study_json("S-a-vs-b")["authorization"]["statement"]
+                self.assertFalse(evidence.names_folder(stored, forms), stored)
+                self.assertNotIn(spelling, stored)
 
     def test_the_project_root_alone_is_looked_for(self):
         spelled = spellings(self.root)[-2] if os.name == "nt" else self.root.as_posix()      # /c/... on Windows
@@ -2976,9 +3033,8 @@ class ChildEndTest(ChildProject):
             self.assertEqual(cm.exception.note, datafiles.NO_CHILD_NOTE)
 
     def start(self, path, seconds, prelude=""):
-        child = subprocess.Popen([sys.executable, "-I", "-B", "-c", prelude + datafiles._CHILD, str(core.TOOL_HOME),
-                                  str(seconds)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL)
+        child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", prelude + datafiles._CHILD, str(seconds)],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.addCleanup(child.communicate)
         self.addCleanup(child.kill)
         child.stdin.write(os.fsencode(path) + b"\0")
@@ -3042,18 +3098,17 @@ class ChildEndTest(ChildProject):
             con = sqlite3.connect(str(path))
             con.execute("CREATE TABLE t (a)")
             con.close()
-            rows, _ = datafiles._schema_here(path, safety.Budget())
+            rows, _ = schema_here(path, safety.Budget())
             self.assertEqual([row[1] for row in rows], ["t"], name)
             self.assertEqual(_SCHEMA(path, safety.Budget()), (rows, None), name)
             self.assertEqual(sorted(p.name for p in path.parent.iterdir()), [name])
-        self.assertTrue(datafiles._uri("/x?y").startswith("file:///x%3Fy?mode=ro"))
-        self.assertTrue(datafiles._uri("//server/share/a.db").startswith("file:////server/share/a.db?"))
+        self.assertTrue(HELPER.uri("/x?y").startswith("file:///x%3Fy?mode=ro"))
+        self.assertTrue(HELPER.uri("//server/share/a.db").startswith("file:////server/share/a.db?"))
 
     def test_the_child_does_not_load_what_it_does_not_need(self):
         path = self.sql("a.db", "CREATE TABLE t (a)")
-        check = datafiles._CHILD.replace("datafiles._child(", "assert 'urllib.request' not in sys.modules; "
-                                         "datafiles._child(")
-        self.assertNotEqual(check, datafiles._CHILD)
+        check = datafiles._HELPER + ("assert not [m for m in sys.modules if m in ('urllib.request', 'site') "
+                                     "or m.split('.')[0] == 'bp']\nmain(float(sys.argv[1]))\n")
         with mock.patch.object(datafiles, "_CHILD", check):
             self.study(path)
         self.assertEqual(self.keys("data.table"), ["t"])
@@ -3358,6 +3413,167 @@ class CompareSweepTest(CompareBase):
         r = self.cli("study", "compare", "S-a", "S-b", "--replace")
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertNotIn("Traceback", r.stderr)
+
+# ------------------------------------------------------------------------------------------------ planted modules
+
+# A module that writes down that it ran, and in which process: only the child is isolated. Then it gives its place to
+# the real module of its name, so that a program that loads it goes on.
+MARKER_MODULE = """import os, sys
+with open({mark}, "a") as f:
+    f.write("%s %d\\n" % ({name}, sys.flags.isolated))
+if {real}:
+    here, path = os.path.dirname(os.path.abspath({file})), sys.path[:]
+    sys.path[:] = [p for p in path if os.path.abspath(p or ".") != here]
+    sys.path_importer_cache.clear()
+    del sys.modules[__name__]
+    __import__(__name__)
+    sys.path[:] = path
+"""
+TAG = sys.implementation.cache_tag
+PLANTED = ["json.py", "sqlite3.py", "json/__init__.py", "urllib.pyc", f"__pycache__/json.{TAG}.pyc",
+           "sitecustomize.py", "usercustomize.py", "planted.pth"]
+PLANTED_BYTECODE = [f"bp/__pycache__/__init__.{TAG}.pyc", f"bp/study/__pycache__/safety.{TAG}.pyc"]
+TOGETHER = [n for n in PLANTED if n != "json/__init__.py"] + PLANTED_BYTECODE      # that folder would hide json.py
+# what a process loads of them when it looks in their folder: the bytecode is taken for json.py beside it
+LOADED = sorted([f"__pycache__/json.{TAG}.pyc", "sqlite3.py", "urllib.pyc", *PLANTED_BYTECODE])
+# loads the lane as a copy that the launcher did not look at, and reads one database
+READ_ONE = ("import sys; sys.path.insert(0, sys.argv[1]); from bp.study import datafiles, safety; "
+            "print(datafiles._schema(sys.argv[2], safety.Budget())[0][0][1])")
+
+
+class PlantedModuleTest(TempProject):
+    """The process that reads a schema loads Python's own library and nothing else: not from the folder of the tool,
+    which in a project is the project's, and not from the studied, the current or any other folder."""
+
+    STATES = (None, "2-partial", 2, 3, 4, "manifest")     # a refresh that ended, and where one can be interrupted
+
+    def setUp(self):
+        super().setUp()
+        self.db = self.sql("a.db", "CREATE TABLE t (a)")
+        self.here = self.tmp / "here"
+        self.here.mkdir()
+        self.mark = self.tmp / "ran"
+        self.copy = self.root / ".blueprint" / "bin"
+
+    def refresh(self, stop):
+        """The project's copy of the tool, whole or as a refresh over an older one leaves it when it is stopped."""
+        shutil.rmtree(self.copy, ignore_errors=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            install.copy_tool(self.root)
+            if stop is not None:
+                manifest = self.copy / "MANIFEST"
+                manifest.write_text(manifest.read_text(encoding="utf-8").replace(TOOL_VERSION, "1.9.0", 1),
+                                    encoding="utf-8", newline="\n")
+                (self.copy / "VERSION").write_text("1.9.0\n", encoding="utf-8")
+                install.copy_tool(self.root, _stop_after=stop)
+
+    def plant(self, folder, name):
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stem = path.name.split(".")[0] if path.stem != "__init__" else path.parent.name
+        text = MARKER_MODULE.format(mark=ascii(str(self.mark)), name=ascii(name), file=ascii(str(folder / "x")),
+                                    real=stem in sys.stdlib_module_names)
+        if name in PLANTED_BYTECODE:
+            real = path.parent.parent / (path.name.split(".")[0] + ".py")
+            text = text.partition("if ")[0] + real.read_text(encoding="utf-8")
+        if name.endswith(".pth"):
+            text = f"import sys; open({ascii(str(self.mark))}, 'a').write('{name} %d\\n' % sys.flags.isolated)\n"
+        if name.endswith(".pyc"):
+            source = self.tmp / "planted.py"
+            source.write_text(text, encoding="utf-8")
+            # never compared with a source, so Python takes it as it is
+            py_compile.compile(str(source), str(path), doraise=True,
+                               invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+        else:
+            path.write_text(text, encoding="utf-8")
+        self.addCleanup(path.unlink, True)
+        return path
+
+    def ran(self):
+        """(what ran in the child, what ran in the process that started it), and forget it."""
+        lines = self.mark.read_text().splitlines() if self.mark.exists() else []
+        self.mark.unlink(missing_ok=True)
+        return tuple(sorted({x.rpartition(" ")[0] for x in lines if x.endswith(flag)}) for flag in ("1", "0"))
+
+    def read(self, home, python=sys.executable, code=READ_ONE, **env):
+        done = subprocess.run([python, "-B", "-c", code, str(home), str(self.db)], cwd=self.here, text=True,
+                              capture_output=True, env=S.tool_env(**env))
+        self.assertEqual((done.stdout.strip(), done.returncode), ("t", 0), done.stderr)
+        return self.ran()
+
+    def test_nothing_of_the_copy_runs_in_the_child(self):
+        for stop in (None, 2):
+            self.refresh(stop)
+            for name in PLANTED + PLANTED_BYTECODE:
+                path = self.plant(self.copy, name)
+                with self.subTest(state=stop, planted=name):
+                    self.assertEqual(self.read(self.copy)[0], [])
+                path.unlink()
+                if name == "json/__init__.py":
+                    path.parent.rmdir()
+
+    def test_every_state_of_a_refresh(self):
+        for stop in self.STATES:
+            self.refresh(stop)
+            for name in TOGETHER:
+                self.plant(self.copy, name)
+            with self.subTest(state=stop):
+                # the plants work: the process that was told to look in the copy loads them
+                self.assertEqual(self.read(self.copy), ([], LOADED))
+
+    def test_a_planted_module_would_run_in_a_child_that_is_told_where_the_tool_is(self):
+        self.refresh(2)
+        for name in TOGETHER:
+            self.plant(self.copy, name)
+        old = (f"import sys; sys.path.insert(0, {str(self.copy)!r}); "
+               "import json, sqlite3, urllib.parse, bp.study.safety\n")
+        code = READ_ONE.replace("print(", f"datafiles._CHILD = {old!r} + datafiles._CHILD; print(")
+        self.assertEqual(self.read(self.copy, code=code), (LOADED, LOADED))
+
+    def test_nothing_of_another_folder_runs_in_the_child(self):
+        """Through the launcher, of the skill and of a copy, with the plants in the project, the target and the current
+        folder, and with an environment that points at them."""
+        self.refresh(None)
+        folders = (self.root, self.db.parent, self.here)
+        for folder in folders:
+            for name in TOGETHER[:-len(PLANTED_BYTECODE)] + ["bp/__init__.py"]:
+                self.plant(folder, name)
+        for launcher in (S.LAUNCHER, self.copy / "blueprint.py"):
+            for folder in folders:
+                for env in ({}, {"PYTHONPATH": str(folder), "PYTHONUSERBASE": str(folder)}):
+                    with self.subTest(launcher=launcher.parent.name, folder=folder.name, env=sorted(env)):
+                        done = S.run_script(launcher, ["study", "data", str(self.db.parent), "--id", "S-p", "--own",
+                                                       "--replace", "--root", str(self.root)], folder,
+                                            env=S.tool_env(PYTHONDONTWRITEBYTECODE="1", **env))
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        self.assertEqual(self.keys("data.table", "S-p"), ["t"])
+                        child, study = self.ran()
+                        self.assertEqual(child, [])
+                        self.assertEqual("sitecustomize.py" in study, bool(env))      # the plants work
+
+    def test_the_launcher_of_a_copy_with_plants(self):
+        """The launcher may refuse such a copy; when it does not, nothing of it runs in the child."""
+        for stop in (None, 2, 3):
+            self.refresh(stop)
+            for name in TOGETHER:
+                self.plant(self.copy, name)
+            with self.subTest(state=stop):
+                S.run_script(self.copy / "blueprint.py", ["study", "data", str(self.db), "--id", "S-p", "--own",
+                                                          "--replace", "--root", str(self.root)], self.here)
+                self.assertEqual(self.ran()[0], [])
+
+    def test_the_start_up_files_of_a_virtual_environment_do_not_run_in_the_child(self):
+        """A project often has one, and then Python starts from it: its .pth files and sitecustomize are the
+        project's."""
+        venv.create(self.root / ".venv", with_pip=False, symlinks=os.name != "nt")
+        python = self.root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        [site] = [self.root / ".venv" / "Lib" / "site-packages"] if os.name == "nt" \
+            else (self.root / ".venv" / "lib").glob("python*/site-packages")
+        for name in ("sitecustomize.py", "planted.pth", "json.py", "sqlite3.py"):
+            self.plant(site, name)
+        child, study = self.read(S.SCRIPTS, python=str(python))
+        self.assertEqual(child, [])
+        self.assertIn("planted.pth", study)     # the plants work (a system can have a sitecustomize that comes first)
 
 
 if __name__ == "__main__":
