@@ -54,6 +54,8 @@
         "examples/snag-desk/.blueprint/bin/bp/study/__init__.py",
         "examples/snag-desk/.blueprint/bin/bp/study/aabproto.py",
         "examples/snag-desk/.blueprint/bin/bp/study/axml.py",
+        "examples/snag-desk/.blueprint/bin/bp/study/compare.py",
+        "examples/snag-desk/.blueprint/bin/bp/study/datafiles.py",
         "examples/snag-desk/.blueprint/bin/bp/study/dex.py",
         "examples/snag-desk/.blueprint/bin/bp/study/engine.py",
         "examples/snag-desk/.blueprint/bin/bp/study/jsscan.py",
@@ -134,8 +136,8 @@
     }
   },
   "unplanned": [],
-  "syncedAt": "2026-12-25T21:46:18Z",
-  "head": "0c12d89",
+  "syncedAt": "2026-12-29T09:01:02Z",
+  "head": "2178fe2",
   "tasks": {},
   "ignoredTracked": {
     "count": 0,
