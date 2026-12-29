@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 import tracemalloc
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -35,6 +36,7 @@ from bp.core import BlueprintError
 from bp.study import compare, datafiles, engine, safety
 from bp.version import TOOL_VERSION
 from test_evidence import JSON_VALUES, damaged, places
+from test_package import program_start_problems
 
 FIVE_MIB = 5 * 1024 * 1024
 BS = chr(92)
@@ -43,9 +45,21 @@ PEM = FT.SECRETS["private-key"]
 
 
 # The data lane reads a SQLite schema in a child process, which a mock or a patched limit of this process does not
-# reach. The tests read in this process; the tests of the child (ChildProject) read as the lane does.
+# reach. The tests read in this process, with the child's program as a module (HELPER); the tests of the child
+# (ChildProject) read as the lane does.
+HELPER = types.ModuleType("schema_helper")
+exec(compile(datafiles._HELPER, "<datafiles._HELPER>", "exec"), HELPER.__dict__)
 _SCHEMA = datafiles._schema
-_IN_PROCESS = mock.patch.object(datafiles, "_schema", datafiles._schema_here)
+
+
+def schema_here(path, budget):
+    """datafiles._schema without another process."""
+    budget.check_time()
+    left = budget.limits["timeLimit"] - (budget.clock() - budget.started)
+    return datafiles._result(HELPER.serve(path, left, budget.clock))
+
+
+_IN_PROCESS = mock.patch.object(datafiles, "_schema", schema_here)
 
 
 def setUpModule():
@@ -266,7 +280,7 @@ class SqliteTest(TempProject):
             seen.append((args, kw))
             return real(*args, **kw)
 
-        with mock.patch.object(datafiles.sqlite3, "connect", connect):
+        with mock.patch.object(sqlite3, "connect", connect):
             self.study(self.tmp / "target")
         [(args, kw)] = seen
         self.assertTrue(args[0].startswith("file:") and args[0].endswith("?mode=ro&immutable=1"), args[0])
@@ -277,12 +291,12 @@ class SqliteTest(TempProject):
 
     def test_the_authorizer_lets_only_sqlite_master_be_read(self):
         path, _ = FT.make_sqlite(self.tmp / "a.db")
-        con = sqlite3.connect(datafiles._uri(path), uri=True)
+        con = sqlite3.connect(HELPER.uri(path), uri=True)
         self.addCleanup(con.close)
         with self.assertRaises(sqlite3.OperationalError):
             con.execute("CREATE TABLE z (a)")  # read-only by the URI alone
-        con.set_authorizer(datafiles._authorizer)
-        self.assertTrue(con.execute(datafiles._SCHEMA_QUERY).fetchall())
+        con.set_authorizer(HELPER.authorizer)
+        self.assertTrue(con.execute(HELPER.SCHEMA_QUERY).fetchall())
         for sql in ("SELECT name FROM users", "SELECT * FROM open_items", "SELECT upper(name) FROM sqlite_master",
                     "PRAGMA table_info(users)", "ATTACH 'x' AS y"):
             with self.assertRaises(sqlite3.DatabaseError, msg=sql):
@@ -309,7 +323,7 @@ class SqliteTest(TempProject):
             def __setattr__(self, name, value):
                 setattr(self.con, name, value)
 
-        with mock.patch.object(datafiles.sqlite3, "connect", lambda *a, **k: Proxy(real(*a, **k))):
+        with mock.patch.object(sqlite3, "connect", lambda *a, **k: Proxy(real(*a, **k))):
             self.study(path)
         for call in (("execute", "PRAGMA query_only=1"), ("execute", "PRAGMA trusted_schema=OFF"),
                      ("execute", "PRAGMA cell_size_check=ON"), ("set_progress_handler", datafiles.PROGRESS_STEP),
@@ -398,19 +412,19 @@ class SqliteTest(TempProject):
         con.execute("CREATE TEMP TABLE m (type, name, tbl_name, sql)")
         con.execute("INSERT INTO m VALUES ('table', ?, x'00', ?)", ("a\0" + "b" * datafiles.NAME_MAX,
                                                                      "s" * (datafiles.SQL_MAX + 1)))
-        [row] = con.execute(datafiles._SCHEMA_QUERY.replace("sqlite_master", "m")).fetchall()
+        [row] = con.execute(HELPER.SCHEMA_QUERY.replace("sqlite_master", "m")).fetchall()
         self.assertEqual(row, ("table", None, None, 0))     # 0: longer than is read, which no text is
 
     def test_the_object_cap_is_applied(self):
         path = self.sql("c.db", *["CREATE TABLE t%d (a)" % i for i in range(5)])
-        with mock.patch.object(datafiles, "OBJECTS_MAX", 3):
+        with mock.patch.object(HELPER, "OBJECTS_MAX", 3):
             self.study(path)
         self.assertEqual(self.keys("data.table"), ["t0", "t1", "t2"])
         self.assertEqual({r["coverage"] for r in self.records()}, {"partial"})
 
     def test_the_schema_text_cap_is_applied(self):
         path = self.sql("s.db", *["CREATE TABLE t%d (a, %s TEXT)" % (i, "c" * 100) for i in range(5)])
-        with mock.patch.object(datafiles, "SCHEMA_BYTES", 300):
+        with mock.patch.object(HELPER, "SCHEMA_BYTES", 300):
             study = self.study(path)
         self.assertEqual(self.keys("data.table"), ["t0", "t1"])
         self.assertEqual({r["coverage"] for r in self.records()}, {"partial"})
@@ -423,7 +437,7 @@ class SqliteTest(TempProject):
 
     def test_a_database_that_takes_too_many_steps_is_a_limit_skip(self):
         path = self.sql("p.db", *["CREATE TABLE t%d (a)" % i for i in range(400)])
-        with mock.patch.object(datafiles, "PROGRESS_CALLS", 1), mock.patch.object(datafiles, "PROGRESS_STEP", 10):
+        with mock.patch.object(HELPER, "PROGRESS_CALLS", 1), mock.patch.object(HELPER, "PROGRESS_STEP", 10):
             study = self.study(path)
         self.assertEqual((study["coverage"]["skipped"], self.records()), ({"limit": 1}, []))
 
@@ -437,8 +451,8 @@ class SqliteTest(TempProject):
             now[0] = 5.0
             return real(*a, **k)
 
-        with mock.patch.object(datafiles.sqlite3, "connect", connect), \
-                mock.patch.object(datafiles, "PROGRESS_STEP", 10):
+        with mock.patch.object(sqlite3, "connect", connect), \
+                mock.patch.object(HELPER, "PROGRESS_STEP", 10):
             with self.assertRaises(safety.Stop):
                 datafiles._schema(path, budget)
 
@@ -456,7 +470,7 @@ class SqliteTest(TempProject):
 
     def test_a_file_that_cannot_be_opened_is_an_error_skip(self):
         path, _ = FT.make_sqlite(self.tmp / "target" / "a.db")
-        with mock.patch.object(datafiles.sqlite3, "connect",
+        with mock.patch.object(sqlite3, "connect",
                                side_effect=sqlite3.OperationalError("unable to open database file")):
             self.assertEqual(self.study(path)["coverage"]["skipped"], {"error": 1})
 
@@ -501,14 +515,14 @@ class SqliteTest(TempProject):
 
     def test_uri_of_odd_paths(self):
         if os.name == "nt":
-            self.assertEqual(datafiles._uri(BS * 2 + "host" + BS + "share" + BS + "a b.db"),
+            self.assertEqual(HELPER.uri(BS * 2 + "host" + BS + "share" + BS + "a b.db"),
                              "file:////host/share/a%20b.db?mode=ro&immutable=1")
-            self.assertEqual(datafiles._uri(BS * 2 + "?" + BS + "C:" + BS + "a.db"),
+            self.assertEqual(HELPER.uri(BS * 2 + "?" + BS + "C:" + BS + "a.db"),
                              "file:///C:/a.db?mode=ro&immutable=1")
         else:
-            self.assertEqual(datafiles._uri("/a/?#%.db"), "file:///a/%3F%23%25.db?mode=ro&immutable=1")
+            self.assertEqual(HELPER.uri("/a/?#%.db"), "file:///a/%3F%23%25.db?mode=ro&immutable=1")
             name = os.fsdecode(b"/x/\xff.db")
-            self.assertEqual(datafiles._uri(name), "file:///x/%FF.db?mode=ro&immutable=1")
+            self.assertEqual(HELPER.uri(name), "file:///x/%FF.db?mode=ro&immutable=1")
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
     def test_a_named_pipe_and_a_link_are_never_opened(self):
@@ -1826,14 +1840,14 @@ class HeapTest(TempProject):
             def __setattr__(self, name, value):
                 setattr(self.con, name, value)
 
-        return mock.patch.object(datafiles.sqlite3, "connect", lambda *a, **k: Proxy(real(*a, **k)))
+        return mock.patch.object(sqlite3, "connect", lambda *a, **k: Proxy(real(*a, **k)))
 
     def test_the_limit_is_set_and_read_back_before_the_schema(self):
         path, _ = FT.make_sqlite(self.tmp / "target" / "a.db")
         log = []
         with self.proxy(lambda con, sql, a: con.execute(sql, *a), log):
             self.study(path)
-        schema = log.index(datafiles._SCHEMA_QUERY)
+        schema = log.index(HELPER.SCHEMA_QUERY)
         self.assertEqual(datafiles.HEAP_LIMIT, 256 * 1024 * 1024)
         self.assertLess(log.index(f"PRAGMA hard_heap_limit={datafiles.HEAP_LIMIT}"),
                         log.index("PRAGMA hard_heap_limit"))
@@ -1853,14 +1867,14 @@ class HeapTest(TempProject):
 
             with self.proxy(answer, log):
                 study = self.study(path, replace=True)
-            self.assertNotIn(datafiles._SCHEMA_QUERY, log, (ask, told))
+            self.assertNotIn(HELPER.SCHEMA_QUERY, log, (ask, told))
             self.assertEqual((study["coverage"]["skipped"], self.records()), ({"limit": 1}, []), (ask, told))
             self.assertIn(datafiles.NO_HEAP_NOTE, study["coverage"]["notes"])
 
     def test_out_of_memory_is_a_limit_not_damage(self):
         path, _ = FT.make_sqlite(self.tmp / "target" / "a.db")
         for error in (MemoryError(), sqlite3.OperationalError("out of memory")):
-            with mock.patch.object(datafiles.sqlite3, "connect", side_effect=error):
+            with mock.patch.object(sqlite3, "connect", side_effect=error):
                 study = self.study(path, replace=True)
             self.assertEqual(study["coverage"]["skipped"], {"limit": 1}, error)
             self.assertIn(datafiles.MEMORY_NOTE, study["coverage"]["notes"])
@@ -2445,14 +2459,14 @@ class StatementTimeTest(ChildProject):
     def test_the_child_reads_what_this_process_reads(self):
         path = self.sql("a.db", "CREATE TABLE zz (\"é \ud7ff\" INT)", "CREATE VIEW v AS SELECT 1",
                         "CREATE INDEX i ON zz (\"é \ud7ff\")")
-        here = datafiles._schema_here(path, safety.Budget())
+        here = schema_here(path, safety.Budget())
         self.assertEqual(_SCHEMA(path, safety.Budget()), here)
         self.addCleanup(os.chdir, os.getcwd())     # a relative path is this process's: the child works elsewhere
         os.chdir(self.tmp)      # not from the checkout: on Windows that may be on another drive
         self.assertEqual(_SCHEMA(path.relative_to(self.tmp), safety.Budget()), here)
         self.study(path)
         want = self.records()
-        with mock.patch.object(datafiles, "_schema", datafiles._schema_here):
+        with mock.patch.object(datafiles, "_schema", schema_here):
             self.study(path, replace=True)
         self.assertEqual([r["id"] for r in self.records()], [r["id"] for r in want])
 
@@ -2476,11 +2490,22 @@ class StatementTimeTest(ChildProject):
         with mock.patch.dict(os.environ, {"FIXTURE_VARIABLE": "1"}), \
                 mock.patch.object(datafiles.subprocess, "Popen", popen):
             _SCHEMA(path, safety.Budget())
-        self.assertEqual(seen["command"][:4], [sys.executable, "-I", "-B", "-c"])
+        self.assertEqual(seen["command"][:6], [sys.executable, "-I", "-S", "-B", "-c", datafiles._CHILD])
+        self.assertEqual(len(seen["command"]), 7)       # and the seconds: the child is not told where the tool is
+        self.assertGreater(float(seen["command"][6]), 0)
+        self.assertLess(len(subprocess.list2cmdline(seen["command"])), 20_000)      # Windows takes 32,767
         self.assertNotIn(str(path), " ".join(seen["command"]))     # nothing of the target on the command line
         self.assertFalse(seen.get("shell"))
         self.assertEqual(seen["cwd"], os.path.dirname(os.__file__))
         self.assertTrue(set(seen["env"]) <= set(datafiles.CHILD_ENVIRONMENT))
+
+    def test_the_child_imports_only_the_standard_library(self):
+        tree = ast.parse(datafiles._CHILD, feature_version=(3, 10))
+        imported = [a.name for node in ast.walk(tree) if isinstance(node, ast.Import) for a in node.names]
+        self.assertEqual(imported, ["json", "os", "sqlite3", "sys", "threading", "time", "urllib.parse"])
+        self.assertEqual([n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)], [])
+        # the rules for the package's own source, for a file that may start nothing: test_package sees only a string
+        self.assertEqual(program_start_problems("bp/study/helper.py", datafiles._CHILD), [])
 
     def child_of(self, code):
         path = self.tmp / "target" / "a.db"
@@ -2505,11 +2530,11 @@ class StatementTimeTest(ChildProject):
             self.assertIn(datafiles.NO_CHILD_NOTE, coverage["notes"])
 
     def test_what_the_child_answers_when_it_cannot_finish(self):
-        for error, want in ((safety.Stop("time-limit"), ("limit", datafiles.SLOW_NOTE)),
+        for error, want in ((HELPER.Unread("limit", HELPER.SLOW_NOTE), ("limit", datafiles.SLOW_NOTE)),
                             (MemoryError(), ("limit", datafiles.MEMORY_NOTE)),
-                            (safety.Skip("malformed"), ("malformed", None))):
-            with mock.patch.object(datafiles, "_schema_here", side_effect=error):
-                answer = json.loads(datafiles._serve("a.db", "5"))
+                            (HELPER.Unread("malformed"), ("malformed", None))):
+            with mock.patch.object(HELPER, "read", side_effect=error):
+                answer = json.loads(HELPER.serve("a.db", 5.0))
             self.assertEqual((answer["skip"], answer["note"]), want)
 
     def test_the_heap_limit_and_long_statements_in_the_child(self):
@@ -3007,9 +3032,8 @@ class ChildEndTest(ChildProject):
             self.assertEqual(cm.exception.note, datafiles.NO_CHILD_NOTE)
 
     def start(self, path, seconds, prelude=""):
-        child = subprocess.Popen([sys.executable, "-I", "-B", "-c", prelude + datafiles._CHILD, str(core.TOOL_HOME),
-                                  str(seconds)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL)
+        child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", prelude + datafiles._CHILD, str(seconds)],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.addCleanup(child.communicate)
         self.addCleanup(child.kill)
         child.stdin.write(os.fsencode(path) + b"\0")
@@ -3073,18 +3097,17 @@ class ChildEndTest(ChildProject):
             con = sqlite3.connect(str(path))
             con.execute("CREATE TABLE t (a)")
             con.close()
-            rows, _ = datafiles._schema_here(path, safety.Budget())
+            rows, _ = schema_here(path, safety.Budget())
             self.assertEqual([row[1] for row in rows], ["t"], name)
             self.assertEqual(_SCHEMA(path, safety.Budget()), (rows, None), name)
             self.assertEqual(sorted(p.name for p in path.parent.iterdir()), [name])
-        self.assertTrue(datafiles._uri("/x?y").startswith("file:///x%3Fy?mode=ro"))
-        self.assertTrue(datafiles._uri("//server/share/a.db").startswith("file:////server/share/a.db?"))
+        self.assertTrue(HELPER.uri("/x?y").startswith("file:///x%3Fy?mode=ro"))
+        self.assertTrue(HELPER.uri("//server/share/a.db").startswith("file:////server/share/a.db?"))
 
     def test_the_child_does_not_load_what_it_does_not_need(self):
         path = self.sql("a.db", "CREATE TABLE t (a)")
-        check = datafiles._CHILD.replace("datafiles._child(", "assert 'urllib.request' not in sys.modules; "
-                                         "datafiles._child(")
-        self.assertNotEqual(check, datafiles._CHILD)
+        check = datafiles._HELPER + ("assert not [m for m in sys.modules if m in ('urllib.request', 'site') "
+                                     "or m.split('.')[0] == 'bp']\nmain(float(sys.argv[1]))\n")
         with mock.patch.object(datafiles, "_CHILD", check):
             self.study(path)
         self.assertEqual(self.keys("data.table"), ["t"])
