@@ -75,7 +75,8 @@ def _check(here):
         return                                       # a refresh that was interrupted
     extra = _unlisted(here, [n for n in lines[1:] if n.strip()])
     if extra:
-        raise ImportError("not in its MANIFEST, or a link: %s%s; the refresh deletes it, so move out what you want to keep" % (
+        raise ImportError("not in its MANIFEST, or a link: %s%s; the refresh deletes it, so move out what you want "
+                          "to keep" % (
             ", ".join(map(ascii, extra[:5])), ", and %d more" % (len(extra) - 5) if len(extra) > 5 else ""))
 
 

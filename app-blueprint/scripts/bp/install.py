@@ -449,7 +449,7 @@ class _Removed:
             if names:
                 print(f"Removed from .blueprint/bin, {why}: {', '.join(map(ascii, sorted(names)))}")
         if self.unread:
-            print("A folder of the older copy could not be read. If it held files that are not the tool's, they are gone too.")
+            print("A folder of the older copy could not be read, so files in it that are not the tool's are not named here.")
         if self.kept:
             print(f"Not removed: {some(self.kept)}, an older package that is in use or read-only. The tool does not load "
                   "it; the next refresh tries again.")
