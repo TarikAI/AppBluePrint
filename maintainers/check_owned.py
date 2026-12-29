@@ -40,7 +40,7 @@ The pass text ends with the head sha to merge: the orchestrator merges exactly t
 
 Exit codes: 0 every changed path is the workstream's; 1 at least one is unplanned or another's; 64 a refusal to
 judge (not isolated, unknown workstream, bad or ambiguous refs, shallow clone, script differs from the base, broken,
-missing or hostile base, nothing to check, git failed); 2 argparse argument errors (contract decision 9); 130 interrupted. With
+missing or hostile base, nothing to check, git or this check itself failed); 2 argparse argument errors (contract decision 9); 130 interrupted. With
 --json every 0, 1 and 64 outcome (isolation aside) is one JSON object on stdout. Standard library only, Python 3.10+.
 """
 import os
@@ -386,6 +386,8 @@ def export_tool(root, base_sha, dest):
         meta, _, path = raw.decode("utf-8", "surrogateescape").partition(chr(9))
         mode, typ, sha, size = meta.split()
         check_entry(path, mode, typ)
+        if not size.isdecimal():  # BAD: git cannot read the object, and ls-tree does not say so
+            answered(answered(git(root, "cat-file", "-s", sha), "cat-file -s " + sha), "ls-tree gave no size for " + sha, ())
         total += int(size)
         parts = path.split("/")
         for i in range(1, len(parts) + 1):
@@ -519,6 +521,9 @@ def run(workstream, base, head):
     except Refusal as e:
         e.info = dict(info, **e.info)
         raise
+    except Exception as e:  # exit 1 would say that a path is not the workstream's
+        raise Refusal("the check itself failed, so nothing was judged: %s: %s" % (type(e).__name__, e),
+                      "report it: this is a mistake in maintainers/check_owned.py", **info) from e
     return dict(info, ok=not bad, changedCount=len(paths), changed=paths,
                 violations=[{"path": p, "status": s, "owner": o} for p, s, o in bad])
 

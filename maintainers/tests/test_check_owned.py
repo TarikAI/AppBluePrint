@@ -900,6 +900,44 @@ class GitFailureTests(CheckOwnedBase):
         self.assertIn("exit 3", self.failing(("rev-list",), stderr=b"", code=3))  # git said nothing
         self.assertIn("git failed", self.failing(("rev-list",), stderr=b"", code=0))  # and no number either
 
+    def test_a_tool_file_missing_or_damaged_in_the_object_store_is_a_refusal(self):
+        """Review of PR 36, S2: ls-tree writes BAD for its size and says all is well; that was a traceback and exit 1."""
+        self.branch()
+        self.write("src/roadmap.py", "changed\n")
+        self.finish()
+        rel = check_owned.TOOL_REL + "/blueprint.py"
+        oid = self.git("rev-parse", "v2:" + rel).strip()
+        lost = self.root / ".git" / "objects" / oid[:2] / oid[2:]
+        good = lost.read_bytes()
+        lost.chmod(0o644)
+        for name, data in (("missing", None), ("empty", b""), ("not zlib", b"x" * 40), ("cut", good[:len(good) // 2]),
+                           ("header only", good[:12]), ("one byte", good[:-9] + bytes([good[-9] ^ 255]) + good[-8:])):
+            with self.subTest(object=name):
+                lost.unlink() if data is None else lost.write_bytes(data)
+                args = ("--workstream", "W1-R", "--head", "w1/r", "--base", "v2")
+                code, out, err = self.cli(*args)
+                self.assertEqual((code, out), (64, ""), err)
+                self.assertNotIn("Traceback", err)
+                self.assertIn(oid, err)
+                self.assertIn("git", err)
+                code, out, err = self.cli(*args, "--json")
+                res = json.loads(out)
+                self.assertEqual((code, res["ok"], res["refused"], err), (64, False, True, ""))
+        lost.write_bytes(good)
+        self.assertEqual(self.check()[0], 0)
+
+    def test_an_error_of_the_check_itself_is_a_refusal(self):
+        self.branch()
+        self.write("src/roadmap.py", "changed\n")
+        self.finish()
+        for name in ("list_refs", "export_tool", "classify", "changed_paths"):
+            with self.subTest(broken=name), mock.patch.object(check_owned, "SCRIPT", self.script), \
+                    mock.patch.object(check_owned, name, side_effect=ValueError("bad\nluck")):
+                with self.assertRaises(check_owned.Refusal) as cm:
+                    check_owned.run("W1-R", "v2", "w1/r")
+                self.assertIn("ValueError", str(cm.exception))
+                self.assertEqual(cm.exception.info["head"], "w1/r")
+
     def test_revisions_are_never_taken_for_files(self):
         self.branch()
         self.write("src/roadmap.py", "changed\n")

@@ -546,6 +546,32 @@ def program(name, *untrusted):
 GIT_OPTIONS = ("-c", "core.fsmonitor=")
 
 
+# Every git command the tool runs, word for word. diff, log -p, show, blame, status, an alias, -c and others start a
+# program that the repository names (external diff, textconv, filter), whatever is set here. A form that ends in "--"
+# is followed by paths. Why a repository cannot make one of these start a program, with GIT_OPTIONS and git_env():
+#   ls-files   reads the index and lists the folder. It could start the monitor (core.fsmonitor: switched off), and the
+#              fetch of a missing .gitignore object (see git_env). It reads no file's content, so no filter runs: that
+#              is --modified and --eol, which are not listed.
+#   rev-parse  reads a ref and looks up an object's name; a missing object is not fetched (git_env).
+#   config     reads the settings and prints one. --get and the key are fixed: `config KEY VALUE` would write.
+# For all of them: git ignores an alias with the name of its own command; a pager starts only on a terminal and the
+# output is captured; hooks run only for commands that write.
+GIT_READS = (
+    ("ls-files", "--cached", "--others", "--exclude-standard", "-z"),
+    ("ls-files", "--cached", "-z"),
+    ("--literal-pathspecs", "ls-files", "--cached", "--"),
+    ("rev-parse", "--short", "HEAD"),
+    ("rev-parse", "--show-prefix"),
+    ("config", "--get", "remote.origin.url"))
+
+
+def git_reads(args):
+    """True when args is one of GIT_READS."""
+    args = tuple(args)
+    return any(args[:len(form)] == form and len(args) > len(form) if form[-1] == "--" else args == form
+               for form in GIT_READS)
+
+
 def git_env():
     """The environment for git. A repository that says it is a partial clone makes git fetch a missing object through
     a command of the repository's choice. GIT_NO_LAZY_FETCH stops that fetch. A git that does not know it is stopped by
@@ -561,11 +587,33 @@ def run_git(root, *args, timeout):
 
     A git inside the project, or inside the repository around it, is ignored: with no other git on PATH the tool works
     as it does without git. A full PATH entry into any other folder is trusted, also one that came with the project but
-    has no .git to show it. And this protects the tool that runs: hooks run the project's own copy (.blueprint/bin)."""
+    has no .git to show it. And this protects the tool that runs: hooks run the project's own copy (.blueprint/bin).
+
+    ValueError for a command that is not in GIT_READS: a mistake in the tool's own code, never a user's."""
+    if not git_reads(args):
+        raise ValueError(f"lane bug: git {' '.join(map(repr, args))} is not one of the git commands the tool may run "
+                         "(core.GIT_READS): others can start a program that the repository names; ask the orchestrator")
     git = program("git", root)
     if git is None:
         raise FileNotFoundError(errno.ENOENT, "no git on PATH outside the project and the current folder")
     return subprocess.run([git, *GIT_OPTIONS, *args], cwd=root, env=git_env(), capture_output=True, timeout=timeout)
+
+
+def git_is_ignored(root):
+    """True when a git would be found, but only one that run_git does not trust, so the tool works as without git."""
+    if not os.path.isdir(root):
+        return False
+    try:
+        run_git(root, "rev-parse", "--show-prefix", timeout=10)
+        return False
+    except FileNotFoundError:
+        pass
+    except (OSError, subprocess.SubprocessError):
+        return False
+    windows = os.name == "nt"  # which looks in the current folder too
+    found = [os.path.join(entry or ".", "git.exe" if windows else "git")
+             for entry in os.environ.get("PATH", "").split(os.pathsep) + ["."] * windows]
+    return any(os.path.isfile(path) and os.access(path, os.X_OK) for path in found)
 
 
 def _git(root, *args):
