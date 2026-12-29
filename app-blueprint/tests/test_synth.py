@@ -13,6 +13,8 @@ import json
 import os
 import random
 import re
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -58,6 +60,26 @@ class Lane:
             digest = target.digest_of(rel, target.read(rel, safety.LIMITS["textBytes"])) if rel else None
             em.emit(f["kind"], f["key"], f.get("claim", "A fact."), path=rel, digest=digest, data=f.get("data"),
                     excerpt=f.get("excerpt"))
+
+
+def peak_mib():
+    """The most memory this process has had, in MiB."""
+    if os.name != "nt":
+        import resource
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // (1024 if sys.platform != "darwin" else 1024 ** 2)
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
+            (n, ctypes.c_size_t) for n in ("peak", "now", "a", "b", "c", "d", "e", "f")]
+    found = Counters(cb=ctypes.sizeof(Counters))
+    ctypes.windll.kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    ask = ctypes.windll.psapi.GetProcessMemoryInfo
+    ask.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    if not ask(ctypes.windll.kernel32.GetCurrentProcess(), ctypes.byref(found), found.cb):
+        raise OSError("no memory figures")
+    return found.peak >> 20
 
 
 def fact(kind, key, **kw):
@@ -1189,7 +1211,11 @@ class CopiedTextTest(Base):
                 docs.append("".join(rng.choice("abc") for _ in range(rng.randrange(0, 30)))
                             + src[at:at + rng.randrange(0, 90)] + "c" * rng.randrange(0, 5))
             want = [[s for s in range(len(d) - 39) if any(d[s:s + 40] in c for c in corpus)] for d in docs]
-            self.assertEqual(synth._windows(docs, corpus, safety.Budget()), want)
+            self.assertEqual(self.windows(docs, corpus), want)
+
+    @staticmethod
+    def windows(docs, corpus):
+        return [list(starts) for starts in synth._windows(docs, corpus, safety.Budget())]
 
     def test_windows_of_texts_made_of_pieces(self):
         """The same against texts put together from pieces of the corpus, often with a block that stands elsewhere
@@ -1210,7 +1236,7 @@ class CopiedTextTest(Base):
                     text += "q" * r.choice([0, 1, 5, 19]) + s[a:a + r.randrange(0, 90)]
                 docs.append(text)
             want = [[s for s in range(len(t) - 39) if any(t[s:s + 40] in c for c in corpus)] for t in docs]
-            self.assertEqual(synth._windows(docs, corpus, safety.Budget()), want)
+            self.assertEqual(self.windows(docs, corpus), want)
 
     def test_a_copy_at_the_second_place_of_a_block(self):
         """The first place of the block in the corpus shares nothing else with the text; the copy reaches from the
@@ -1221,8 +1247,8 @@ class CopiedTextTest(Base):
             after = 20 - before
             copy_ = (more + "01234")[:before] + block + (more[::-1] + "56789")[:after]
             doc = "q" * (20 - before) + copy_ + "q" * 25
-            self.assertEqual(synth._windows([doc], [decoy, copy_], safety.Budget()), [[20 - before]], before)
-            self.assertEqual(synth._windows([doc], [decoy, copy_[1:], copy_[:-1]], safety.Budget()), [[]], before)
+            self.assertEqual(self.windows([doc], [decoy, copy_]), [[20 - before]], before)
+            self.assertEqual(self.windows([doc], [decoy, copy_[1:], copy_[:-1]]), [[]], before)
 
     def test_keys_are_deleted_longest_first(self):
         k = synth._Keys({"get /a", "get /a/b", "x", "", "get"})
@@ -1316,12 +1342,72 @@ class TimingTest(Base):
         self.assertEqual(check.behaviours([f]), {0: {"then"}})
         self.assertLess(time.monotonic() - started, 60)
 
+    def test_a_file_that_is_too_large_is_refused(self):
+        self.seed()
+        path = self.beh_path()
+
+        def refused(fn, *words, **kw):
+            with mock.patch.object(synth, "judge", side_effect=AssertionError("compared")):
+                e = self.refused("too-large", 1, fn, **kw)
+            self.assertEqual(e.entry, ".blueprint/studies/S-app/behaviours.json")
+            for word in words:
+                self.assertIn(word, e.message)
+        self.write(self.beh())
+        good = path.read_bytes()
+        path.write_bytes(good + b" " * (8 * 1024 * 1024 - len(good)))
+        self.assertEqual(self.check()["errors"], [])  # 8 MiB are read
+        self.assertEqual(len(self.adopt()["features"]), 1)
+        path.write_bytes(path.read_bytes() + b" ")
+        for fn in (self.check, self.adopt):
+            refused(fn, "is larger than 8 MiB", "nothing was compared")
+        for field, name in (("then", "then"), ("uncertaintyNote", "uncertaintyNote")):
+            self.write(self.beh(**{field: "\u00e9 " * (2 ** 20 // 3)}))
+            self.assertEqual(self.check()["errors"], [])
+            self.write(self.beh(**{field: "\u00e9 " * (2 ** 20 // 3) + "ab"}))
+            for fn in (self.check, self.adopt):
+                refused(fn, name + " of behaviour B-one is larger than 1 MiB")
+        self.write(self.beh(None, trigger={"kind": "other", "key": "k" * (2 ** 20 + 1)}))
+        refused(self.check, "trigger.key of behaviour behaviours[0] is")
+        big = self.beh("B-old", then="x" * 2 ** 20)
+        self.write(*[dict(big, id=f"B-{n}") for n in range(8)])
+        path.write_text(path.read_text(encoding="utf-8").replace("x" * 5000, "x" * 4900, 1), encoding="utf-8")
+        before = path.read_bytes()
+        e = self.refused("too-large", 1, self.run_cmd, "synth")
+        self.assertIn("would become larger than 8 MiB", e.message)
+        self.assertEqual(path.read_bytes(), before)
+        with mock.patch.object(synth, "FILE_MAX", 2 ** 40):
+            self.assertEqual(self.run_cmd("synth")[1]["added"], 1)
+
+    def test_memory_at_the_limits(self):
+        """20,000 excerpts and a behaviours.json of 8 MiB copied from them, tags and escapes on both sides."""
+        self.make([fact("source.route", "GET /0", excerpt="x")])
+        rng = random.Random(1)
+        some = ["".join(rng.choice("abcdefghijklmnopqrstuvwxyz     ") for _ in range(130)) for _ in range(20000)]
+        some = [("<b t=\\u00e9" + t[:60] + ">&eacute;" + t[60:])[:160].strip() for t in some]
+        path = self.root / ".blueprint/studies/S-app/evidence.jsonl"
+        first = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text("".join(json.dumps(dict(first, id="ev-%016x" % n, source=dict(first["source"], excerpt=t))) + "\n"
+                                for n, t in enumerate(some)), encoding="utf-8")
+        self.ev = "ev-%016x" % 0
+        text = (" ".join(some) * 3)[:int(7.9 * 2 ** 20)]
+        self.write(*[self.beh(f"B-{n}", title=f"T{n}", area=f"a{n}", then=text[n * 900000:(n + 1) * 900000]) for n in range(9)])
+        size = self.beh_path().stat().st_size
+        self.assertTrue(7.5 * 2 ** 20 < size <= 8 * 2 ** 20, size)
+        code = ("import argparse, runpy, sys\nsys.path[:0] = sys.argv[1:3]\nimport test_synth as T\n"
+                "from pathlib import Path\nfrom bp.study import synth\n"
+                "args = argparse.Namespace(study='S-app', json=True, cmd='study check', resolvers={})\n"
+                "synth.command('check', args, Path(sys.argv[3]))\nprint(T.peak_mib(), file=sys.stderr)\n")
+        r = subprocess.run([sys.executable, "-X", "utf8", "-c", code, str(S.SCRIPTS), str(Path(__file__).parent),
+                            str(self.root)], capture_output=True, text=True, encoding="utf-8", env=S.tool_env())
+        self.assertEqual({e["code"] for e in json.loads(r.stdout)["data"]["errors"]}, {"behaviour-copied-text"}, r.stderr)
+        self.assertLess(int(r.stderr.split()[-1]), 1500)
+
     def test_many_behaviours_citing_the_same_thousand_records(self):
         ids = sorted(self.make([fact("source.route", f"GET /r{i}/{{id}}", excerpt=f"line {i} " + "of the app " * 12)
                                 for i in range(1000)]).values())
         self.ev = ids[0]
         self.write(*[self.beh(f"B-{i}", evidence=ids, then=f"Result number {i} is shown to the person who asked")
-                     for i in range(1000)])
+                     for i in range(300)])  # 7 of the 8 MiB a behaviours.json may have
         started = time.monotonic()
         data = self.check()
         self.assertEqual(data["errors"], [])

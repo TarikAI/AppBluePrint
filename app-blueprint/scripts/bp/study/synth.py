@@ -32,7 +32,8 @@ What is caught: a run of 40 or more characters (pass 3: letters and digits) of s
 What is NOT caught is listed in LIMITS_OF_CHECK; check prints it. A clean check is no proof that a text is the
 author's own.
 Evidence of an app that is not the user's own and that cannot be read whole is an error for every behaviour, and so is
-a check that cannot finish inside its time limit (fail closed). When there was nothing to compare with, a warning says
+a check that cannot finish inside its time limit (fail closed). check and adopt refuse a behaviours.json over FILE_MAX
+and a text in it over FIELD_MAX (too-large). When there was nothing to compare with, a warning says
 so.
 """
 import array
@@ -55,6 +56,8 @@ TRIGGERS = {"source.route": "route", "web.route": "route", "web.endpoint": "endp
             "desktop.protocol": "deeplink", "desktop.ipc": "ipc", "source.entry": "command"}
 SCREEN_ENDINGS = ("ViewController", "Controller", "Activity", "Fragment", "Screen", "Page", "View")
 WINDOW = 40        # characters in a row that make a copy (6.12)
+FILE_MAX = 8 * safety.MIB   # bytes of a behaviours.json that check and adopt read, and that synth writes
+FIELD_MAX = safety.MIB      # bytes of one text in it
 KEY_MAX = 200      # evidence.make_record cuts keys to this; a longer one was not written by the tool
 MAX_NAMED = 5      # ids a message names before "and N more"
 # kinds whose key is an identifier (a path, a name in code): never text of the screen. A kind that is not here has none:
@@ -115,6 +118,32 @@ def read_fields(b):
             "uncertaintyNote": _text(b.get("uncertaintyNote")), "status": _text(b.get("status")),
             "evidence": list(dict.fromkeys(x for x in cited if isinstance(x, str))),
             "evidenceOdd": sum(not isinstance(x, str) for x in cited)}
+
+
+def _too_large(rel, what, nothing, way):
+    return BlueprintError("too-large", f"{what}; {nothing}", entry=rel, next=f"{way}, then {core.AGAIN}")
+
+
+def read_limited(root, sid):
+    """read_list() for check and adopt, whose copied-text check needs up to about 200 bytes of memory for each byte:
+    too-large when the file is over FILE_MAX or a text in it over FIELD_MAX."""
+    path = evidence.study_dir(root, sid) / evidence.BEHAVIOURS_FILE
+    rel = f".blueprint/studies/{sid}/{evidence.BEHAVIOURS_FILE}"
+    try:
+        size = os.lstat(path).st_size
+    except OSError:  # read_list says what is wrong
+        size = 0
+    if size > FILE_MAX:
+        raise _too_large(rel, f"{rel} is larger than {FILE_MAX // safety.MIB} MiB", "nothing was compared",
+                         "shorten it or split the study")
+    items = read_list(root, sid)
+    for n, b in enumerate(items):
+        f = read_fields(b)
+        for k in COMPARED:
+            if f[k] and len(f[k]) > FIELD_MAX // 4 and len(f[k].encode("utf-8", "surrogatepass")) > FIELD_MAX:
+                raise _too_large(rel, f"{SHOWN.get(k, k)} of behaviour {f['id'] or f'behaviours[{n}]'} is larger than "
+                                 f"{FIELD_MAX // safety.MIB} MiB", "nothing was compared", "shorten that text")
+    return items
 
 
 def read_list(root, sid):
@@ -358,8 +387,13 @@ def _synth(args, root):
                 continue  # the study was replaced meanwhile: read its evidence again, outside the lock
             items, added, kept = merge(read_list(root, sid), new)
             if added:
-                evidence.write_text(evidence.study_dir(root, sid) / evidence.BEHAVIOURS_FILE,
-                                    evidence.dump_json({"study": sid, "behaviours": items}))
+                text = evidence.dump_json({"study": sid, "behaviours": items})
+                if len(text) > FILE_MAX // 4 and len(text.encode("utf-8", "surrogatepass")) > FILE_MAX:
+                    rel = f".blueprint/studies/{sid}/{evidence.BEHAVIOURS_FILE}"
+                    raise _too_large(rel, f"{rel} would become larger than {FILE_MAX // safety.MIB} MiB, which study "
+                                     "check and study adopt refuse", "nothing was written",
+                                     "study parts of the app in studies of their own")
+                evidence.write_text(evidence.study_dir(root, sid) / evidence.BEHAVIOURS_FILE, text)
         break
     else:
         raise BlueprintError("state-busy", f"the evidence of study {sid} keeps changing; nothing was written",
@@ -614,11 +648,11 @@ def _windows(docs, corpus, budget):
     for text, (runs, left) in zip(docs, found):
         budget.check_time()
         left = [p for p in left if text[max(0, p - side):p + half] in seen or text[p:p + half + side] in seen]
-        starts = [s for p in left for s in range(max(0, p - before), min(p, len(text) - WINDOW) + 1)
-                  if text[s:s + WINDOW] in known]
+        starts = array.array("Q", (s for p in left for s in range(max(0, p - before), min(p, len(text) - WINDOW) + 1)
+                                   if text[s:s + WINDOW] in known))
         done = 0
         for start, end in runs:
-            starts += range(max(start, done), end + 1)
+            starts.extend(range(max(start, done), end + 1))
             done = max(done, end + 1)
         out.append(sorted(set(starts)) if left else starts)
     return out
@@ -1002,7 +1036,7 @@ def judge(root, study, behaviours, resolvers=None):
 
 def _check(args, root):
     study = evidence.load_study(root, args.study)
-    items = read_list(root, study["id"])
+    items = read_limited(root, study["id"])
     j = judge(root, study, items, getattr(args, "resolvers", None))
     counts = evidence.behaviour_counts(items)
     lines = [finding_line(f) for f in j.errors + j.warnings]

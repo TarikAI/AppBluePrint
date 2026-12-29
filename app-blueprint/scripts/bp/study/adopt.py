@@ -89,14 +89,13 @@ def _credential(text):
     return False
 
 
-def _words(text):
-    """The words of text that hold a letter or a digit, without the signs around them."""
-    out = []
+def _word(text):
+    """The first word of text that holds a letter or a digit, without the signs around it, or None."""
     for word in text.split():
         shown = [i for i, c in enumerate(word) if c.isalnum()]
         if shown:
-            out.append(word[shown[0]:shown[-1] + 1])
-    return out
+            return word[shown[0]:shown[-1] + 1]
+    return None
 
 
 def _mixed(word):
@@ -116,14 +115,15 @@ def _is_value(text, strict):
         line = line.lstrip(SIGNS if strict else QUOTES)
         hole = re.match(_HOLE, line[:60])
         if hole:
-            return any(_mixed(w) or len(w) >= TOKEN or any(c.isdigit() for c in w) and any(c.isalpha() for c in w)
-                       for w in _words(line[hole.end():])[:1])
+            w = _word(line[hole.end():])
+            return w is not None and (_mixed(w) or len(w) >= TOKEN
+                                      or any(c.isdigit() for c in w) and any(c.isalpha() for c in w))
         parts = line.split(None, 1)
         if not parts or parts[0].strip(SIGNS).lower() not in SCHEMES:
             break
         line = parts[1] if len(parts) > 1 else ""
     if strict or not parts:
-        return bool(_words(line))
+        return _word(line) is not None
     word = parts[0].rstrip(",.;)")
     if quoted or not word:
         return bool(word)
@@ -469,7 +469,7 @@ def command(sub, args, root):
     """`study adopt <S> --owner ID [--milestone M] [--behaviour B ...] [--write]` (6.13)."""
     study = evidence.load_study(root, args.study)
     sid, wanted = study["id"], _wanted(args)
-    behaviours = synth.read_list(root, sid)
+    behaviours = synth.read_limited(root, sid)
 
     def read_plan():
         raw = bplan.load_raw_plan(root)
