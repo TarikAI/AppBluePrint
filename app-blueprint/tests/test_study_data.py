@@ -2082,7 +2082,7 @@ class UnreadTest(CompareBase):
     """M4 and M5: what was not read is marked, and compare does not call it a change for certain."""
 
     def marked(self, path, sid, note, **patches):
-        with mock.patch.multiple(datafiles, **patches) if patches else contextlib.nullcontext():
+        with mock.patch.multiple(HELPER, **patches) if patches else contextlib.nullcontext():
             study = self.study(path, sid=sid)
         self.assertIn(note, study["coverage"]["notes"], sid)
         records = self.records(sid)
@@ -2967,7 +2967,8 @@ class CompareFinishedTest(CompareBase):
         """compare puts a bracket after each statement, and a folder's name can end in one."""
         folder = FAKE.replace("big app", "app (1)")
         forms = evidence.folder_forms([folder])
-        spelled = [folder, folder.replace(BS, "/")] + (["/d/work/app (1)", "/mnt/d/work/app (1)"] if os.name == "nt" else [])
+        spelled = [folder, folder.replace(BS, "/")]
+        spelled += ["/d/work/app (1)", "/mnt/d/work/app (1)"] if os.name == "nt" else []
         for spelling in spelled:
             for bad in ("S-a", "S-b"):
                 for sid in ("S-a", "S-b"):
@@ -3524,7 +3525,8 @@ class PlantedModuleTest(TempProject):
         self.refresh(2)
         for name in TOGETHER:
             self.plant(self.copy, name)
-        old = "import sys; sys.path.insert(0, %r); import json, sqlite3, urllib.parse, bp.study.safety\n" % str(self.copy)
+        old = (f"import sys; sys.path.insert(0, {str(self.copy)!r}); "
+               "import json, sqlite3, urllib.parse, bp.study.safety\n")
         code = READ_ONE.replace("print(", f"datafiles._CHILD = {old!r} + datafiles._CHILD; print(")
         self.assertEqual(self.read(self.copy, code=code), (LOADED, LOADED))
 
