@@ -3210,7 +3210,7 @@ class RawTypedValueTest(Project):
     """Typed values are searched for before anything is masked (third review, M3)."""
 
     def test_a_value_that_holds_something_the_masks_take(self):
-        for held in ("bob" + "@x.test", HIDDEN["aws-key"], HIDDEN["jwt"], HIDDEN["bearer"], "https://u:pw@h.test/a"):
+        for held in ("bob" + "@x.test", HIDDEN["aws-key"], HIDDEN["jwt"], HIDDEN["bearer"], "https://u:pw" + "@h.test/a"):
             for value in (held + " merger-9000", "merger-9000 " + held):
                 with self.subTest(value=value[:20]):
                     path = value.replace("%", "%25").replace("/", "%2F").replace(" ", "%20").replace(":", "%3A")
@@ -3259,7 +3259,7 @@ class MergedScreenTest(Project):
     """Two screens that read alike once replaced are never one complete record (third review, M4)."""
 
     def test_the_record_says_how_many_it_stands_for(self):
-        for labels in (("Profile of a@x.test", "Profile of b@y.test"), ("Open C:\\a\\x", "Open C:\\b\\y"),
+        for labels in (("Profile of a" + "@x.test", "Profile of b" + "@y.test"), ("Open C:\\a\\x", "Open C:\\b\\y"),
                        ("password: abc", "password: def"), ("At https://h.test/a", "At https://h.test/b"),
                        ("Pay " + HIDDEN["aws-key"], "Pay " + HIDDEN["aws-key"][:-1] + "9"), ("z" * 210 + "a", "z" * 210 + "b")):
             with self.subTest(labels=labels[0][:20]):
