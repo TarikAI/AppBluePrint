@@ -31,9 +31,11 @@ bp/signals.py
 bp/status.py
 bp/study/__init__.py
 bp/study/aabproto.py
+bp/study/asar.py
 bp/study/axml.py
 bp/study/compare.py
 bp/study/datafiles.py
+bp/study/desktop.py
 bp/study/dex.py
 bp/study/engine.py
 bp/study/jsscan.py

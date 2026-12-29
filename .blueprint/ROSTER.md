@@ -331,9 +331,9 @@ Ownership follows the rules below in order; **the last matching rule wins**, as 
 
 **W2 Evidence and study**
 
-- ○ `app-blueprint/scripts/bp/study/asar.py`
-- ○ `app-blueprint/scripts/bp/study/desktop.py`
-- ○ `app-blueprint/tests/test_study_desktop.py`
+- ◑ `app-blueprint/scripts/bp/study/asar.py`
+- ◑ `app-blueprint/scripts/bp/study/desktop.py`
+- ◑ `app-blueprint/tests/test_study_desktop.py`
 
 ### W2-M
 

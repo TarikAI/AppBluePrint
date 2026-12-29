@@ -4,7 +4,7 @@
 
 A small snag tracker: a Rust engine records snags and an inbox web app lets a person review them.
 
-**12 planned files, 1 patterns.** Status: ○ planned 2, ◔ claimed 1, ◑ on disk 2, ● built 1, ✔ verified 5, ▲ blocked 1. Last sync: 2026-12-29T09:00:53Z at `2178fe2`.
+**12 planned files, 1 patterns.** Status: ○ planned 2, ◔ claimed 1, ◑ on disk 2, ● built 1, ✔ verified 5, ▲ blocked 1. Last sync: 2026-12-29T17:12:16Z at `82cf987`.
 
 ## Stack
 

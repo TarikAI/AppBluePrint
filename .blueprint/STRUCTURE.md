@@ -4,7 +4,7 @@
 
 The repository's own plan: who builds which file of app-blueprint 2.0, taken from section 11 of the contract.
 
-**141 planned files, 7 patterns.** Status: ○ planned 18, ◑ on disk 123. Last sync: 2026-12-29T09:01:02Z at `2178fe2`.
+**141 planned files, 7 patterns.** Status: ○ planned 15, ◑ on disk 126. Last sync: 2026-12-29T17:12:17Z at `82cf987`.
 
 ## Build approach
 
@@ -65,12 +65,12 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   │   │   │   ├── __init__.py  ◑ Package marker for the study engine (W2-E, W2)
 │   │   │   │   ├── aabproto.py  ◑ Reader for protobuf manifests of app bundles (W2-M, W2)
 │   │   │   │   ├── adopt.py  ○ study adopt: evidence into plan entries (W2-SY, W2)
-│   │   │   │   ├── asar.py  ○ Reader for Electron asar archives (W2-D, W2)
+│   │   │   │   ├── asar.py  ◑ Reader for Electron asar archives (W2-D, W2)
 │   │   │   │   ├── axml.py  ◑ Reader for binary Android manifests (W2-M, W2)
 │   │   │   │   ├── capture.py  ○ Tier B: capture (W2-T, W2)
 │   │   │   │   ├── compare.py  ◑ Compare lane (W2-DA, W2)
 │   │   │   │   ├── datafiles.py  ◑ Data lane: data files (W2-DA, W2)
-│   │   │   │   ├── desktop.py  ○ Desktop lane: Electron (W2-D, W2)
+│   │   │   │   ├── desktop.py  ◑ Desktop lane: Electron (W2-D, W2)
 │   │   │   │   ├── dex.py  ◑ Reader for dex files (W2-M, W2)
 │   │   │   │   ├── engine.py  ◑ Lane interface and the study run (W2-E, W2)
 │   │   │   │   ├── importers.py  ○ Tier C: importers for foreign tools (W2-T, W2)
@@ -150,7 +150,7 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   │   ├── test_state_integrity.py  ◑ Tests of state locking, atomic writes and a broken state.json (W0-A2, W0)
 │   │   ├── test_study_core.py  ◑ Tests of the study engine and its safety rules (W2-E, W2)
 │   │   ├── test_study_data.py  ◑ Tests of the data and compare lanes (W2-DA, W2)
-│   │   ├── test_study_desktop.py  ○ Tests of the desktop lane (W2-D, W2)
+│   │   ├── test_study_desktop.py  ◑ Tests of the desktop lane (W2-D, W2)
 │   │   ├── test_study_import.py  ○ Tests of capture and importers (W2-T, W2)
 │   │   ├── test_study_mobile.py  ◑ Tests of the mobile lane and its parsers (W2-M, W2)
 │   │   ├── test_study_source.py  ◑ Tests of the source lane and trace (W2-S, W2)
@@ -163,7 +163,7 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   ├── */
 │   │   └── .blueprint/
 │   │       └── **  ⟨pattern example-plan: The example's own plan, state, views and tool copy; 0 on disk⟩ (orchestrator, W0)
-│   └── **  ⟨pattern example-project: The generated example project, rebuilt by maintainers/make_example.py; 82 on disk⟩ (orchestrator, W0)
+│   └── **  ⟨pattern example-project: The generated example project, rebuilt by maintainers/make_example.py; 84 on disk⟩ (orchestrator, W0)
 ├── learning/
 │   └── LESSONS.md [modify]  ◑ Lessons the learning loop has adopted (maintainers, W0)
 ├── maintainers/  # Maintainers' tools, specification, design contract and learning-loop agents [maintainers]
@@ -251,7 +251,7 @@ These files are depended on by several owners. Change them only through their ow
 | Pattern | Glob | One instance contains | Owner | Phase | On disk |
 |---|---|---|---|---|---|
 | dogfood-views | `.blueprint/*` | One file init, sync or render writes in .blueprint/ (README.md, blueprint.json, state.json, log.jsonl, STRUCTURE.md, ROSTER.md, map.html, and later ROADMAP.md and FEATURES.md). The tool copy in .blueprint/bin is not committed. | orchestrator | W0 | 7 |
-| example-project | `examples/**` | One file of the example, including its own .blueprint folder and tool copy; never edited by hand. | orchestrator | W0 | 82 |
+| example-project | `examples/**` | One file of the example, including its own .blueprint folder and tool copy; never edited by hand. | orchestrator | W0 | 84 |
 | example-plan | `examples/*/.blueprint/**` | One file under an example's .blueprint folder, written by the tool when make_example.py runs. | orchestrator | W0 | 0 |
 | v1-goldens | `app-blueprint/tests/data/v1/**` | One frozen input, golden or generator script of the version 1 behaviour tests. | W0-A2 | W0 | 4 |
 | android-goldens | `app-blueprint/tests/data/android/**` | One manifest source or aapt2 output (text, binary AXML or proto). | W2-FX1 | W2 | 3 |
@@ -341,9 +341,9 @@ These files are depended on by several owners. Change them only through their ow
 | `app-blueprint/scripts/bp/study/web.py` | create | tool | W2 | W2-W | ◑ on disk | Web lane: HAR, source maps and bundles |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/scripts/bp/study/jsscan.py` | create | tool | W2 | W2-W | ◑ on disk | JavaScript scanner shared by the web, desktop and mobile lanes |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/tests/test_study_web.py` | create | tests | W2 | W2-W | ◑ on disk | Tests of the web lane |  |  | `python -m unittest discover -s app-blueprint/tests` |
-| `app-blueprint/scripts/bp/study/asar.py` | create | tool | W2 | W2-D | ○ planned | Reader for Electron asar archives |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/scripts/bp/study/desktop.py` | create | tool | W2 | W2-D | ○ planned | Desktop lane: Electron |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/tests/test_study_desktop.py` | create | tests | W2 | W2-D | ○ planned | Tests of the desktop lane |  |  | `python -m unittest discover -s app-blueprint/tests` |
+| `app-blueprint/scripts/bp/study/asar.py` | create | tool | W2 | W2-D | ◑ on disk | Reader for Electron asar archives |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/scripts/bp/study/desktop.py` | create | tool | W2 | W2-D | ◑ on disk | Desktop lane: Electron |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/tests/test_study_desktop.py` | create | tests | W2 | W2-D | ◑ on disk | Tests of the desktop lane |  |  | `python -m unittest discover -s app-blueprint/tests` |
 | `app-blueprint/scripts/bp/study/axml.py` | create | tool | W2 | W2-M | ◑ on disk | Reader for binary Android manifests |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/scripts/bp/study/aabproto.py` | create | tool | W2 | W2-M | ◑ on disk | Reader for protobuf manifests of app bundles |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/scripts/bp/study/dex.py` | create | tool | W2 | W2-M | ◑ on disk | Reader for dex files |  |  | `python app-blueprint/scripts/blueprint.py --version` |
