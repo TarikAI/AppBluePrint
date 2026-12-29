@@ -15,9 +15,10 @@ import json
 import os
 import re
 import time
+import unicodedata
 import xml.etree.ElementTree
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 from bp import core, evidence
 from bp.core import BlueprintError, canonical_json
@@ -36,6 +37,7 @@ NARROWED = "the filter also narrows the link by port, path suffix, pattern or mi
 YML_PARTLY = "some values of apktool.yml were not read"
 STOPPED = "the reading stopped early; what was not yet read is missing from this study"
 SHARED = "several literals of the source share this key"
+UNCOMPARED = "the source holds more endpoints than are compared; other literals may share this key"
 NOT_A_NAME = "a field of the record that should be a name was not one; not stored"
 REPLACED = "some values of the result were not stored: a credential, or text that is not a name, a number or a URL"
 
@@ -50,6 +52,7 @@ LIMITATIONS_MAX = 20
 VALUE_MAX = 512           # an attribute of a manifest; a longer one is not stored
 LINK_PRODUCT = 500        # scheme x host x path combinations of one intent filter
 LINK_TOTAL = 5000         # and of one manifest
+TRACKED_MAX = 100_000     # endpoints of one study compared by the literals behind them
 
 _HEX64 = re.compile(r"[0-9A-Fa-f]{64}")
 _PACKAGE = re.compile(r"package[ \t]{1,16}([A-Za-z_$][\w$]{0,100}(?:\.[A-Za-z_$][\w$]{0,100}){0,30})")
@@ -151,16 +154,20 @@ def credential_name(name):
         or any(a + b in _WORD_PAIRS for a, b in zip(low, low[1:]))
 
 
-def hide_assigned(text):
-    """text with everything after a credential name and ':' or '=' replaced, to the end of its line, and with the user
-    and password of a URL written without its scheme replaced."""
-    lines = _USERPASS.sub("<redacted>@", text).split("\n")
+def _cut_assigned(text):
+    """text with everything after a credential name and ':' or '=' replaced, to the end of its line."""
+    lines = text.split("\n")
     for i, line in enumerate(lines):
         for found in _ASSIGNED.finditer(line):
             if found.end() < len(line) and credential_name(found.group(1)):
                 lines[i] = line[:found.end()] + "<redacted>"
                 break
     return "\n".join(lines)
+
+
+def hide_assigned(text):
+    """_cut_assigned, and with the user and password of a URL written without its scheme replaced."""
+    return _cut_assigned(_USERPASS.sub("<redacted>@", text))
 
 
 def hide_paths(text):
@@ -198,6 +205,67 @@ def secret_segment(segment):
     return any(map(_token, runs)) or any(len(a) >= 16 and len(b) >= 16 and _token(a + b) for a, b in zip(runs, runs[1:]))
 
 
+ROUNDS = 5  # of percent decoding a question is asked through; a text that still changes after them answers yes
+
+
+def _straight(text):
+    """text as it reads: NFKC, format characters (a zero-width space) out."""
+    if text.isascii():
+        return text
+    return "".join(c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) != "Cf")
+
+
+# the ways a text is decoded, round by round: '+' as itself and as a space, each also as it reads
+READINGS = tuple((decode, fold) for decode in (unquote, unquote_plus) for fold in (str, _straight))
+
+
+def views(text):
+    """(every form a question is asked on: text as written first, then percent decoded until it stays the same, '+' as
+    itself and as a space, each also as it reads (READINGS); True when that ended within ROUNDS). names_machine,
+    holds_credential and the search for typed values all ask on these."""
+    if "%" not in text and "+" not in text and text.isascii():
+        return [text], True
+    forms, settled = {text: None}, True
+    for decode, fold in READINGS:
+        now = text
+        for _ in range(ROUNDS + 1):
+            again = fold(decode(now))
+            if again == now:
+                break
+            forms[again] = None
+            now = again
+        else:
+            settled = False
+    return list(forms), settled
+
+
+def holds_credential(text, rules=(hide_assigned, jsscan.mask)):
+    """True when a rule for credentials finds something in any form of text (views). Asked on a name or segment as
+    given, and on every text as it is to be stored."""
+    forms, settled = views(text)
+    return not settled or any(safety.scrub(v)[1] or any(rule(v) != v for rule in rules) for v in forms)
+
+
+def hides_credential(text, rules=(hide_assigned,)):
+    """True when text holds a credential that only shows once it is decoded. Asked on a sentence before anything is
+    taken out of it: a part taken out could be the name that gives the rest away. What the rules see as it is written
+    they replace themselves."""
+    forms, settled = views(_cut_assigned(safety.scrub(text)[0]))
+    return not settled or any(safety.scrub(v)[1] or any(rule(v) != v for rule in rules) for v in forms[1:])
+
+
+def token_segment(segment):
+    """secret_segment in any form of the segment."""
+    return any(map(secret_segment, views(segment)[0]))
+
+
+def held_segment(segment):
+    """True for a path segment that may not be stored, in any form: a token, or password=... and the like."""
+    if len(segment) < 15 and segment.isascii() and segment.replace("-", "").replace("_", "").replace(".", "").isalnum():
+        return False  # too short for every pattern, and nothing in it assigns
+    return token_segment(segment) or holds_credential(segment)
+
+
 # host and path without a scheme: what stands in a sentence or a label as a URL does
 _BARE_URL = re.compile(r"(?<![\w.%-])((?:[\w-]{1,63}\.){1,10}[A-Za-z]{2,24}(?::[0-9]{1,5})?)(/[^\s\"'<>`]*)")
 
@@ -205,7 +273,7 @@ _BARE_URL = re.compile(r"(?<![\w.%-])((?:[\w-]{1,63}\.){1,10}[A-Za-z]{2,24}(?::[
 def hide_url_tokens(text):
     """text with {id} for each token segment of a URL written without its scheme (and of one with it)."""
     return _BARE_URL.sub(lambda m: m.group(1) + "/".join(
-        "{id}" if secret_segment(unquote(seg)) else seg for seg in m.group(2).split("/")), text)
+        "{id}" if token_segment(seg) else seg for seg in m.group(2).split("/")), text)
 
 
 def without_query(rest):
@@ -223,33 +291,40 @@ def _looks_encoded(text):
             and any(c.isdigit() for c in text) and any(c.isupper() for c in text) and any(c.islower() for c in text))
 
 
-# '//host', or a host name before its path: what follows is also looked at alone, since a folder that is not on a drive
-# is not looked for behind a host name
-_AUTHORITY = re.compile(r"//[^/\\\s\"'<>`]{1,512}(?=/)"
-                        r"|(?<![\w.%-])(?:[\w-]{1,63}\.){1,10}[A-Za-z]{2,24}(?::[0-9]{1,5})?(?=/)")
+# '//host', or a host name before its path, and the slashes after it but one: what follows is also looked at alone,
+# since a folder that is not on a drive is not looked for behind a host name
+_AUTHORITY = re.compile(r"//[^/\\\s\"'<>`]{1,512}/*(?=/)"
+                        r"|(?<![\w.%-])(?:[\w-]{1,63}\.){1,10}[A-Za-z]{2,24}(?::[0-9]{1,5})?/*(?=/)")
 
 
-def names_machine(text, forms):
-    """True when a text names a folder of this machine (forms: evidence.known_folders): as written and percent decoded
-    (one to three rounds), and each time also with the host of every URL taken away."""
-    for _ in range(4):
-        if evidence.names_folder(text, forms) or evidence.names_folder(_AUTHORITY.sub("\n", text), forms):
-            return True
-        again = unquote(text)
-        if again == text:
-            break
-        text = again
-    return False
+def names_machine(text, known):
+    """True when a text names a folder of this machine (known: evidence.known_folders), in any form (views), each also
+    with the host of every URL taken away."""
+    forms, settled = views(text)
+    return not settled or any(evidence.names_folder(v, known)
+                              or evidence.names_folder(_AUTHORITY.sub("\n", v), known) for v in forms)
+
+
+def _hash(text):
+    """What is kept of a text only compared with others: its length does not count."""
+    return int.from_bytes(hashlib.blake2b(text.encode("utf-8", "replace"), digest_size=8).digest(), "big") or 1
+
+
+CUT = "the key was cut; different things may share it"
+ALIKE = "{} different things read alike once parts were replaced or cut; this record stands for all of them"
+ALIKE_MAX = 1000  # counted up to here
 
 
 class _Guard:
     """The emitter as a lane uses it. A record any field of which names a folder of this machine is not stored: the
-    last word, after each field has been treated by its own rule."""
+    last word, after each field has been treated by its own rule. A record that stands for several things says so."""
 
     def __init__(self, em):
         self.em = em
         self.forms = evidence.known_folders(em.target.root, em.target.folders)
         self.refused = 0
+        self.stands = {}  # id -> the hashes of what the record stands for
+        self.room = 10000
 
     def __getattr__(self, name):
         return getattr(self.em, name)
@@ -269,13 +344,33 @@ class _Guard:
                 stack.extend(v)
         return False
 
-    def emit(self, kind, key, claim, **kwargs):
+    def emit(self, kind, key, claim, was=None, **kwargs):
+        """was: the text the key was made of, when parts of it may have been replaced."""
         if self.holds([key, claim] + [kwargs.get(k) for k in ("data", "limitations", "artifact", "path")]):
             self.refused += 1
             return None
-        return self.em.emit(kind, key, claim, **kwargs)
+        cut = len(key) > evidence.KEY_MAX
+        if cut and kwargs.get("coverage", "complete") == "complete":
+            kwargs.update(coverage="partial", limitations=list(kwargs.get("limitations", ())) + [CUT])
+        made = self.em.emit(kind, key, claim, **kwargs)
+        if (cut or was is not None) and made in self.em.records:
+            held = self.stands.setdefault(made, set())
+            if len(held) < ALIKE_MAX:
+                held.add(_hash(key if was is None else was))
+            if len(self.stands) > self.room:  # a record the cap of its kind took away never comes back
+                self.stands = {k: v for k, v in self.stands.items() if k in self.em.records}
+                self.room = 2 * len(self.stands) + 10000
+        return made
 
-    def note_refused(self):
+    def close(self):
+        """The last words of a lane: what the records stand for, and how many were not stored."""
+        for made, held in self.stands.items():
+            record = self.em.records.get(made)
+            if record is not None and len(held) > 1:
+                record["coverage"] = "partial" if record["coverage"] == "complete" else record["coverage"]
+                many = len(held) == ALIKE_MAX
+                record["limitations"].append(ALIKE.format(f"{ALIKE_MAX} or more" if many else len(held)))
+        self.stands = {}
         if self.refused:
             self.em.note(f"{self.refused} records were not stored: a value names a folder of this computer",
                          force=True)
@@ -291,9 +386,9 @@ def _no_files(path):
 
 def _template(path):
     """A URL path as keyed: the shared templating of an observed path (6.3), except that a long segment is {id} only
-    when it is a token: an endpoint written in code keeps its name."""
+    when it is a token (or holds a credential): an endpoint written in code keeps its name."""
     path = path.split("#", 1)[0].split("?", 1)[0]
-    return "/" + "/".join("{id}" if _ID.fullmatch(seg) or secret_segment(unquote(seg)) else seg
+    return "/" + "/".join("{id}" if _ID.fullmatch(seg) or held_segment(seg) else seg
                           for seg in path.split("/") if seg)
 
 
@@ -315,7 +410,7 @@ def _token_spans(text, start, end):
     while pos >= 0:
         stop = raw.find("/", pos + 1)
         segment = raw[pos + 1:stop if stop >= 0 else len(raw)]
-        if secret_segment(unquote(segment)):
+        if held_segment(segment):
             out.append((start + 2 + pos, start + 2 + pos + len(segment)))
         pos = stop
     return out
@@ -351,7 +446,7 @@ def _route(text):
     text = text.split("#", 1)[0].split("?", 1)[0]  # never stored; the values in it would hide the route
     quoted = f'"{text}"'
     found = list(jsscan.endpoint_literals(quoted))
-    if len(found) != 1 or found[0][:2] != (0, len(quoted)) or jsscan.mask(text) != text or hide_assigned(text) != text:
+    if len(found) != 1 or found[0][:2] != (0, len(quoted)) or holds_credential(text):
         return None
     return hide_paths(_template(_no_files(found[0][2])))
 
@@ -383,12 +478,22 @@ def hide_free(text):
     return "".join(parts) + text[pos:]
 
 
+FREE_RULES = (hide_assigned, jsscan.mask, hide_free)
+
+
 def free_text(value):
-    """A limitation or a question as stored: cleaned, and only its length when it still holds a token or an address."""
+    """A limitation or a question as stored: cleaned, and only its length when it still holds a token, an address or a
+    credential, or held one that shows only once it is decoded."""
     if len(value) > STRING_MAX:
         return "<long text not stored>"
-    out = clean(hide_free(safety.scrub(safety.clean_text(value))[0]))
-    if jsscan.hide_emails(out) != out or any(map(secret_segment, _SPLIT.split(out))):
+    text = safety.scrub(safety.clean_text(value))[0]
+    # the query of a URL is never stored: what it holds does not cost the sentence
+    asked = hide_free(_EMBEDDED.sub(lambda m: _url(m.group(0)) or m.group(0), text))
+    if hides_credential(asked, FREE_RULES):
+        return f"<text:{len(value)} chars>"
+    out = safety.one_line(clean(hide_free(text)))
+    if jsscan.hide_emails(out) != out or any(map(token_segment, _SPLIT.split(out))) \
+            or holds_credential(out, FREE_RULES):
         return f"<text:{len(value)} chars>"
     return out
 
@@ -408,30 +513,31 @@ def clean(value):
     return hide_assigned(url)
 
 
-def _label(value, most=300):
-    """A short foreign field (a name, a status, an id): cleaned, one line, cut; None when it is not text or blank."""
+def _sentence(value, most, holds):
+    """A foreign sentence as stored: free_text, one line, cut; None when it is not text or blank. holds: names a folder
+    of this machine; asked on the text as given, before a part of the folder reads {id}, and on what is stored."""
     if not isinstance(value, str):
         return None
-    return safety.one_line(clean(value))[:most] or None
-
-
-def _sentence(value, most):
-    """A foreign sentence: free_text, one line, cut; None when it is not text or blank."""
-    if not isinstance(value, str):
-        return None
-    return safety.one_line(free_text(value))[:most] or None
+    if len(value) <= STRING_MAX and holds(value):
+        return "<path>"
+    out = free_text(value)[:most].strip()
+    return "<path>" if holds(out) else out or None
 
 
 def _named(value, most, refused):
     """A field that should be a name: kept when it is one, else None, and noted in refused."""
     if value is None or value == "":
         return None
-    if isinstance(value, str) and len(value) <= most and _NAME.fullmatch(value) and not safety.scrub(value)[1] \
-            and hide_assigned(value) == value and jsscan.hide_emails(value) == value and jsscan.mask(value) == value \
-            and not secret_segment(value) and not _looks_encoded(value):
+    if isinstance(value, str) and len(value) <= most and _NAME.fullmatch(value) \
+            and not holds_credential(value) and not token_segment(value) and not _looks_encoded(value):
         return value
     refused.append(NOT_A_NAME)
     return None
+
+
+def _secret_name(key):
+    """credential_name in any form of the key."""
+    return any(map(credential_name, views(key)[0]))
 
 
 def _words(key):
@@ -468,7 +574,7 @@ class _Result:
             self.key_open = True
 
     def text(self, value):
-        """A line of a limitation: free text, cleaned (the only place a foreign sentence is kept)."""
+        """A limitation as stored: free text, cleaned (the only place a foreign sentence is kept); None when blank."""
         if len(value) > STRING_MAX:
             self.budget.check_time()
             return "<long text not stored>"
@@ -477,8 +583,7 @@ class _Result:
                 self.key_open = False
             return safety.PLACEHOLDER
         self.opens_key(value)
-        out = free_text(value)
-        return "<path>" if self.holds(out) else out
+        return _sentence(value, 300, self.holds)
 
     def name(self, value):
         """A string of the result as stored: a name, a URL or its length."""
@@ -495,7 +600,7 @@ class _Result:
             out = safety.clean_text(value)
             scrubbed = safety.scrub(out)[0]
             url = _url(scrubbed)
-            if self.holds(out):
+            if self.holds(value):
                 out = "<path>"
             elif url is not None:
                 out = hide_assigned(url)
@@ -506,6 +611,11 @@ class _Result:
             elif _NAME.fullmatch(scrubbed) and hide_assigned(scrubbed) == scrubbed:
                 out = scrubbed
             else:
+                out = f"<text:{len(value)} chars>"
+            # and once more as it is stored: a template joins what stood apart
+            if self.holds(out):
+                out = "<path>"
+            elif holds_credential(out):
                 out = f"<text:{len(value)} chars>"
         if out != value:
             self.replaced = True
@@ -537,7 +647,7 @@ class _Result:
                         self.cut = True
                         break
                     flagged = isinstance(before, str) and len(before) <= 200 and not any(map(str.isspace, before)) \
-                        and (before in _FLAGS or (pair or before.startswith("-")) and credential_name(before))
+                        and (before in _FLAGS or (pair or before.startswith("-")) and _secret_name(before))
                     before = item
                     # under headers every value is hidden; of a [name, value] pair in the list, the name stays
                     if item is not None and not isinstance(item, bool) and (flagged or headed and not (
@@ -562,7 +672,7 @@ class _Result:
                 self.budget.check_time()
             low = key.lower() if len(key) <= 8 else ""
             paired = paired or low in _VALUES
-            named = named or low in _NAMERS and isinstance(value, str) and credential_name(value[:200])
+            named = named or low in _NAMERS and isinstance(value, str) and _secret_name(value[:200])
         out, repeats = {}, {}
         for i, key in enumerate(sorted(v)):
             if not i % 64:
@@ -584,7 +694,7 @@ class _Result:
             self.room -= len(name) + 4
             value = v[key]
             low, inside = key.lower(), any(w in _HEADERS for w in _words(key))
-            hidden = credential_name(key) or (low in _VALUES and named) or not isinstance(value, (dict, list)) and (
+            hidden = _secret_name(key) or (low in _VALUES and named) or not isinstance(value, (dict, list)) and (
                 headed and not (paired and low in _NAMERS) or inside and low not in _NAMERS)
             if hidden and value is not None and not _counted(key, value):
                 out[name] = "<redacted>"
@@ -672,14 +782,14 @@ def _bare(name):
             and not re.match(r"[A-Za-z]:", name) and bool(name.strip()))
 
 
-def _relative(path):
+def _relative(path, holds):
     """A location's path as source.path, or None when it does not name a member inside the artifact."""
     p = path.replace("\\", "/")
     if not p.strip() or len(p) > 1024 or p.startswith("/") or re.match(r"[A-Za-z]:", p) or "://" in p:
         return None
     if any(ord(c) < 32 or ord(c) == 127 for c in p) or ".." in p.split("/"):
         return None
-    if safety.scrub(safety.clean_text(p))[1] or jsscan.hide_emails(p) != p or hide_assigned(p) != p:
+    if holds_credential(safety.clean_text(p)) or holds(p):
         return None
     return safety.clean_text(p)
 
@@ -761,7 +871,7 @@ class _Rea(_Lane):
                                             "number")):
                 if counts[name]:
                     em.note(text_.format(counts[name]), force=True)
-            em.note_refused()
+            em.close()
 
     def _record(self, em, record, counts):
         """The emit arguments of one record, without links; None when it is not understood."""
@@ -773,12 +883,15 @@ class _Rea(_Lane):
         name = subject.get("name")
         if not (isinstance(name, str) and _bare(name)):
             return None
-        if len(operation) > 80 or safety.scrub(safety.clean_text(operation))[1] or "/" in operation \
-                or "\\" in operation or jsscan.hide_emails(operation) != operation or jsscan.mask(operation) != operation or hide_assigned(operation) != operation:
+        operation = _named(operation.strip(), 80, [])
+        if operation is None:
             counts["names"] += 1
             return False
-        operation = safety.one_line(safety.clean_text(operation))
-        name = hide_assigned(jsscan.hide_emails(safety.scrub(jsscan.mask(safety.clean_text(name)))[0]))
+        name = safety.clean_text(name)
+        encoded = hides_credential(name)
+        name = hide_assigned(jsscan.hide_emails(safety.scrub(jsscan.mask(name))[0]))
+        if encoded or holds_credential(name):
+            name = "<name not stored>"
         identity = subject.get("identity")
         sha = identity.get("sha256") if isinstance(identity, dict) else None
         digest = "sha256:" + sha.lower() if isinstance(sha, str) and _HEX64.fullmatch(sha) else None
@@ -794,7 +907,7 @@ class _Rea(_Lane):
             kind = location.get("kind")
             shown = None
             if kind == "artifact-path" and isinstance(location.get("path"), str):
-                shown = _relative(location["path"])
+                shown = _relative(location["path"], em.holds)
                 if shown is None:
                     if "a location path was not a path inside the artifact; not stored" not in lims:
                         lims.append("a location path was not a path inside the artifact; not stored")
@@ -837,9 +950,8 @@ class _Rea(_Lane):
             if len(kept) >= LIMITATIONS_MAX:
                 kept.append(f"{len(listed) - i} more rea limitations not kept")
                 break
-            if not i % 256:
-                em.budget.check_time()
-            x = safety.one_line(block.text(x))[:300] if isinstance(x, str) else None
+            em.budget.check_time()
+            x = block.text(x) if isinstance(x, str) else None
             if x:
                 kept.append(x)
         claim = f"rea {operation} on {name}: {_compact(body['result'])}"
@@ -922,7 +1034,8 @@ class _Rea(_Lane):
         for i, unknown in enumerate(unknowns):
             em.budget.check_time()
             item = unknown if isinstance(unknown, dict) else {}
-            key, question = _label(item.get("unknown_id"), 200), _sentence(item.get("question"), 1000)
+            key, question = _sentence(item.get("unknown_id"), 200, em.holds), \
+                _sentence(item.get("question"), 1000, em.holds)
             if not key or not question:
                 counts["unknowns"] += 1
                 em.skip(f"unknowns[{i}]", "malformed")
@@ -977,7 +1090,8 @@ class _Android(_Lane):
     def run(self, target, em, opts):
         em = _Guard(em)
         state = {"packages": {}, "binary": 0, "too-large": 0, "other": 0, "literals": 0, "escaped": 0, "folder": 0, "partial": False,
-                 "strings": None, "literals_of": {}, "endpoints": []}  # key -> up to two literals; (key, record id)
+                 "strings": None, "literals_of": {}, "endpoints": {}, "uncompared": 0}
+        # literals_of: hash of a key -> hash of the one literal behind it, 0 for several; endpoints: record id -> hash
         finished = False
         try:
             self.scan(target, em, state)
@@ -994,21 +1108,46 @@ class _Android(_Lane):
                 em.note(f"{state['folder']} endpoints named a folder of this machine and were not recorded", force=True)
             if state["escaped"]:
                 em.note(f"{state['escaped']} literals with an escape were not read as endpoints", force=True)
+            if state["uncompared"]:
+                em.note(f"more than {TRACKED_MAX} different endpoints: for {state['uncompared']} more (counted in each "
+                        "file) it is not known whether several literals share their key", force=True)
             if state["strings"] is not None:
                 em.note(f"res/values/strings.xml holds {state['strings']} strings (counted only; no text stored)")
             if not finished:
                 em.note(STOPPED, force=True)
             self.sdks(em, state, finished)
             self.shared(em, state)
-            em.note_refused()
+            em.close()
 
     def shared(self, em, state):
         """An endpoint under whose key two different literals of the source fall says so: the key shows neither."""
-        for key, made in state["endpoints"]:
+        for made, key in state["endpoints"].items():
             record = em.records.get(made)
-            if record is not None and len(state["literals_of"][key]) > 1:
+            behind = state["literals_of"].get(key)
+            if record is not None and not behind:
                 record["coverage"] = "partial"
-                record["limitations"].append(SHARED)
+                record["limitations"].append(UNCOMPARED if behind is None else SHARED)
+
+    def track(self, state, key, literal):
+        """Note the literal behind a key. Of both only hashes are kept, and no more than TRACKED_MAX."""
+        of, key, literal = state["literals_of"], _hash(key), _hash(literal.rstrip("/"))
+        if key in of:
+            if of[key] != literal:
+                of[key] = 0
+        elif len(of) < TRACKED_MAX:
+            of[key] = literal
+
+    def judge(self, em, value):
+        """(the key of a literal, None), or (None, what it is counted as) when it is not stored. Each question is
+        asked on the literal as it is written and on its key."""
+        if holds_credential(value):
+            return None, "literals"
+        key = _literal(value)
+        for text in (value, key):
+            _, sep, rest = text.partition("://")
+            if em.holds([text, "/" + rest.partition("/")[2] if sep else text]):
+                return None, "folder"
+        return key, None
 
     def sdks(self, em, state, finished):
         partial = not finished or state["partial"] or bool(em.coverage["skipped"])  # anything not read
@@ -1062,15 +1201,16 @@ class _Android(_Lane):
                         escaped.append((m.start(), m.end(), literal))
         starts = [s for s, _ in comments]
         spans = None
-        found, judged, keyed = {}, {}, {}  # literal -> its first place; -> whether it may be stored; -> its key
+        found, judged = {}, {}  # key -> its first place; literal -> what judge said: a file may hold one many times
         literals = ((s, e, v, False) for s, e, v in jsscan.endpoint_literals(text))
         if escaped:
             literals = heapq.merge(literals, ((s, e, v, True) for s, e, v in escaped), key=lambda x: x[0])
         for i, (start, end, value, decoded) in enumerate(literals):
             if not i % 256:
                 em.budget.check_time()
-            done = keyed.get(value)
-            if done is not None and not found[done][2]:  # already found outside a comment: nothing more to learn
+            done = judged.get(value)
+            if done is not None and done[0] is not None and not found[done[0]][2]:
+                # already found outside a comment: nothing more to learn
                 continue
             if text[start] != '"' or (wanted is not None and not wanted(text, start)):
                 continue
@@ -1082,28 +1222,19 @@ class _Android(_Lane):
             if k < len(spans) and spans[k][0] < end:
                 state["literals"] += 1
                 continue
-            if value not in judged:  # a file may hold one literal a hundred thousand times
-                judged[value] = jsscan.mask(value) == value and hide_assigned(value) == value
-            if not judged[value]:
-                state["literals"] += 1
+            if done is None:
+                done = judged[value] = self.judge(em, value)
+                if done[0] is not None:
+                    self.track(state, done[0], value)
+            key, counted = done
+            if key is None:
+                state[counted] += 1
                 continue
-            raw, value = value, keyed.get(value)
-            if value is None:
-                value = _literal(raw)
-            k = bisect.bisect_right(starts, start) - 1
-            commented = k >= 0 and start < comments[k][1]
-            if value not in found or found[value][2] and not commented:
-                _, sep, rest = value.partition("://")
-                route = "/" + rest.partition("/")[2] if sep else value
-                if em.holds(route):
-                    state["folder"] += 1
-                    continue
+            commented = bisect.bisect_right(starts, start) - 1
+            commented = commented >= 0 and start < comments[commented][1]
+            if key not in found or found[key][2] and not commented:
                 appended = wanted is None and _APPEND.match(text, end) is not None
-                found[value] = (start, end, commented, appended, decoded)
-            keyed[raw] = value
-            seen = state["literals_of"].setdefault(value, set())
-            if len(seen) < 2:
-                seen.add(raw.rstrip("/"))
+                found[key] = (start, end, commented, appended, decoded)
         if not found:
             return
         hide = []
@@ -1119,8 +1250,12 @@ class _Android(_Lane):
             made = em.emit("mobile.endpoint", value, f"The code holds the endpoint {value}.", path=rel, digest=digest,
                     line=_line_of(lines, start), col=start, data={"from": "source"}, limitations=lims,
                     coverage="partial" if replaced or commented or appended else "complete")
-            if made is not None:
-                state["endpoints"].append((value, made))
+            key = _hash(value)
+            state["uncompared"] += key not in state["literals_of"]
+            if made in em.records:  # past the cap of its kind it is not
+                state["endpoints"][made] = key
+        if len(state["endpoints"]) > 4 * em.budget.limits["evidencePerKind"]:
+            state["endpoints"] = {k: v for k, v in state["endpoints"].items() if k in em.records}
 
     def manifest(self, target, em, rel, state, fill=None, partly=False):
         found = self.read(target, em, rel, state)
@@ -1201,13 +1336,16 @@ class _Marked:
         return self.em.emit(kind, *args, coverage=coverage, **kwargs)
 
 
-def _value(name, value, left):
+def _value(name, value, left, holds):
     """An attribute value as manifest_facts may take it; None when it is left out (counted)."""
     if len(value) > VALUE_MAX:
         left["long"] += 1
         return None
     if safety.scrub(safety.clean_text(value))[1]:
         left["secret"] += 1
+        return None
+    if holds(value):
+        left["url"] += 1  # a folder of this machine
         return None
     route = name in ("path", "pathPrefix", "pathPattern")
     if name == "host":
@@ -1225,8 +1363,11 @@ def _value(name, value, left):
         left["url"] += 1  # a URL, an address or a password where a name belongs
         return None
     value = jsscan.hide_emails(value, "{id}")
-    if jsscan.mask(value) != value or hide_assigned(value) != value:  # password=..., a query value, the user part of a URL
+    if holds_credential(value):  # password=..., a query value, the user part of a URL
         left["secret"] += 1
+        return None
+    if holds(value):
+        left["url"] += 1
         return None
     # a deep link's /home/... is a route of the app; anywhere else it is a path of the computer
     return value if route and value.startswith("/") else hide_paths(value)
@@ -1246,7 +1387,7 @@ def _node(element, em, left):
         elif not (key == "package" and name == "manifest"):
             continue
         if key in _ATTRS:
-            value = _value(key, value, left)
+            value = _value(key, value, left, em.holds)
             if value is not None:
                 attrs[key] = value
             elif name == "data" and key in _LINK and key != "scheme":  # without a scheme the links are only fewer
@@ -1327,8 +1468,9 @@ def _facts(em, root, rel, digest, by, lims, replaced, fill, partly):
     lims, cut = list(lims), any(left.values())
     if cut:
         lims.append("some values of the manifest were not read")
-        em.note("some values of a manifest were not read: too long, holding a credential-like string, not the name or "
-                "link part they stand for, or too many link combinations", force=True)
+        em.note("some values of a manifest were not read: too long, holding a credential-like string, naming a "
+                "folder of this machine, not the name or link part they stand for, or too many link combinations",
+                force=True)
     extra = {"mobile.package": YML_PARTLY} if partly else {}
     coverage = "partial" if replaced or cut else "complete"
     for chunk, more in [(c, {}) for c in chunks or [[]]] + [(c, {"mobile.deeplink": NARROWED}) for c in narrowed]:
@@ -1492,7 +1634,7 @@ class _Apktool(_Android):
             if value in ("", "null"):
                 continue
             if value is not None:
-                value = _value(m.group(1), value, {"long": 0, "secret": 0, "url": 0})
+                value = _value(m.group(1), value, {"long": 0, "secret": 0, "url": 0}, em.holds)
             if value is None:
                 partly = True
             else:

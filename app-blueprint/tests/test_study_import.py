@@ -346,7 +346,9 @@ class CaptureFixtureTest(Project):
 
     def test_query_names_follow_the_web_lane(self):
         names = ["q", "page.1", "page.123456", "a=", "x%3D", "12345", "a1b2c3d4e5f6a7b8", EMAIL, "n" * 101, "v.12345"]
-        flow = capture._Flow(mock.Mock())
+        em = mock.Mock()
+        em.holds = lambda value: False
+        flow = capture._Flow(em)
         for name in names:
             expected = not (len(name) > 100 or web._is_value(name))
             self.assertEqual(flow.query_name(name) is not None, expected, name)
@@ -1697,12 +1699,15 @@ class CredentialTest(Project):
         import inspect
         for name in ("credential_name", "hide_assigned", "hide_paths", "_looks_encoded", "_int", "_float", "_Long",
                      "secret_segment", "without_query", "hide_url_tokens",
-                     "_token", "names_machine", "_Guard"):
+                     "_token", "names_machine", "_Guard", "_straight", "views", "_cut_assigned", "holds_credential",
+                     "hides_credential", "token_segment", "held_segment", "_hash"):
             self.assertEqual(inspect.getsource(getattr(capture, name)), inspect.getsource(getattr(importers, name)),
                              name)
         for name in ("_USERPASS", "_ASSIGNED", "_CAMEL", "_FOREIGN", "_PATH_END", "_RUN", "_AUTHORITY", "_BARE_URL"):
             self.assertEqual(getattr(capture, name).pattern, getattr(importers, name).pattern, name)
-        self.assertEqual((capture._WORDS, capture._WORD_PAIRS), (importers._WORDS, importers._WORD_PAIRS))
+        for name in ("_WORDS", "_WORD_PAIRS", "ROUNDS", "CUT", "ALIKE", "ALIKE_MAX"):
+            self.assertEqual(getattr(capture, name), getattr(importers, name), name)
+        self.assertEqual([d for d, _ in capture.READINGS], [d for d, _ in importers.READINGS])
 
 
 SLACK = "https://hooks.slack.com/services/T0000AAAA/B0000BBBB/" + "abCd1fGh2jKl3nOp" + "4qRs5tUv"
@@ -2169,7 +2174,7 @@ class SchemeTest(Project):
             self.assertEqual(list(links), [scheme + "://"], scheme)
             self.assertEqual(links[scheme + "://"]["coverage"], "complete", scheme)
         _, links, _ = self.links("s" * 255)  # the longest; the emitter cuts so long a key
-        self.assertEqual([r["coverage"] for r in links.values()], ["complete"])
+        self.assertEqual([(r["coverage"], importers.CUT in r["limitations"]) for r in links.values()], [("partial", True)])
 
     def test_a_bad_scheme_costs_only_itself(self):
         for bad in ("s" * 256, "1app", "_app", "a b", "https://h.test", "password=Hunter22secret"):
@@ -2353,7 +2358,8 @@ class SweepTest(Project):
     def test_the_documents_hold_every_key_the_modules_read(self):
         named = self.names(CAPTURE_FULL) | self.names(HAR_FULL) | self.names(REA_FULL)
         # read from the engine's own study record, not from a foreign file
-        mine = {"skipped", "truncated", "stoppedBy", "own", "name", "id", "evidence", "secrets", "folder", "repeats", "escaped", "narrowed", "literals_of"}
+        mine = {"skipped", "truncated", "stoppedBy", "own", "name", "id", "evidence", "secrets", "folder", "repeats", "escaped", "narrowed", "literals_of",
+                "evidencePerKind", "unlearned", "timeLimit", "uncompared"}
         # the modules' own tables: counts, state, folder names, limits
         mine |= {"urls", "java", "kotlin", "literals", "repeat", "shapes", "query", "packages", "resources", "key",
                  "textBytes", "captureBytes", "reaBundleBytes",
@@ -2409,7 +2415,7 @@ REGEX_CASES = {  # pattern -> (prefix, filler, terminator)
     importers._ASSIGNED.pattern: [("a", "a", "!"), ("a=", "a", "/"), ("password", " ", "!"), ("a", "=", "a"),
                                   ("a", "\"", "!"), ("a", "]", "!")],
     importers._CAMEL.pattern: [("A", "A", "a"), ("a", "a", "!"), ("1", "1", "a")],
-    importers._AUTHORITY.pattern: [("//", "a", "!"), ("a", "a.", "!"), ("a.", "a", "!"), ("//", "//", "!"),
+    importers._AUTHORITY.pattern: [("//", "a", "!"), ("//a", "/", "!"), ("h.aa", "/", "!"), ("a", "a.", "!"), ("a.", "a", "!"), ("//", "//", "!"),
                                    ("h.aa:", "1", "!"), (" ", "a.a ", "!")],
     importers._RUN.pattern: [("a", "a", "!")],
     importers._ID.pattern: [("1", "1", "!"), ("a", "a", "!"), ("aaaaaaaa-", "a", "!")],
@@ -2420,6 +2426,9 @@ REGEX_CASES = {  # pattern -> (prefix, filler, terminator)
                                   (" ", "a.a ", "!")],
     importers._NAME.pattern: [("a", "a", "!")],
     importers._EMBEDDED.pattern: [("http://", "a", " "), ("h", "http:", "/"), ("h", "ttp", "!")],
+    capture._LABEL_URL.pattern: [("http://", "a", " "), ("h", "http:", "/"), ("http://a", "/", '"')],
+    capture._MARK.pattern: [("<typed:", "1", "!"), ("<secret:", "a", "!"), ("<", "<url", "!")],
+    capture._PLACED.pattern: [("<secret:", "a", "!")],
     capture._PATHLIKE.pattern: [("/home", "/", "x")],
     importers._FOREIGN.pattern: [("C:", "a", "\\"), ("Users", "\\", "!"), ("file:", "/", "!"), ("C%3", "A", "!"), ("\\\\", "a", "!"), ("/mnt/a/", "a", "!"), ("/home", "/", "x")],
     importers._PATH_END.pattern: [("a", "a", '"')],
@@ -2989,13 +2998,14 @@ class RoundTwoMutantTest(Project):
 
     def test_a_refused_record_is_noted_by_every_lane(self):
         def only(value, forms):
-            return "zzfolder" in value
+            return value in ("zzfolder", "s://zz/folder", "1 click a")  # whole keys: nothing asks before the guard
 
         with mock.patch.object(importers, "names_machine", only), mock.patch.object(capture, "names_machine", only):
             studies = [self.rea([rec(1, subject={"name": "zzfolder"}, locations=[])])[0],
                        self.tree("jadx", {"resources/AndroidManifest.xml": manifest(
-                           '<uses-permission android:name="a.zzfolder"/>')})[0],
-                       self.cap([step(1, "click", target="a", requests=[request("https://a.test/x?zzfolder=1")])])[0]]
+                           '<application><activity android:name=".A">%s</activity></application>' % intent(
+                               '<data android:scheme="s" android:host="zz" android:path="/folder"/>'))})[0],
+                       self.cap([step(1, "click", target="a", requests=[request("https://a.test/x")])])[0]]
         for study in studies:
             self.assertIn("not stored: a value names a folder", " ".join(study["coverage"]["notes"]))
 
@@ -3007,6 +3017,476 @@ class RoundTwoMutantTest(Project):
         steps = [step(i, "type", target=f"f{i}", value=f"value{i:04d}") for i in range(400)]
         _, records = self.cap(steps + [step(900, "click", target="kept label")])
         self.assertIn("900 click kept label", by_kind(records)["flow.step"])
+
+
+ANY_ID = "7439" + "79915630"
+MODULES = (capture, importers)
+
+
+def every_byte(text):
+    """text with every character that is no letter or digit percent encoded."""
+    return "".join(c if c.isalnum() else "".join("%%%02X" % b for b in c.encode()) for c in text)
+
+
+class FolderInEveryFormTest(Project):
+    """The folder question is asked on the text as given, decoded and as stored (third review, M1)."""
+
+    FOLDERS = ("/srv/" + ANY_ID + "/secretproj", "D:/work/" + ANY_ID + "/secretproj", "/srv/" + "ab12" * 6 + "/secretproj",
+               "/srv/build/secretproj")
+
+    def setUp(self):
+        super().setUp()
+        known = tuple(f for x in self.FOLDERS for f in evidence.path_forms(x))
+        patch = mock.patch.object(evidence, "known_folders", lambda *a: known)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def spelled(self):
+        for folder in self.FOLDERS:
+            path = "/d" + folder[2:] if folder[1] == ":" else folder
+            yield from (path, path.replace("wor", "%77or").replace("srv", "s%72v"), path.replace("/", "%2F"),
+                        path.replace("/", "%25252F"))
+
+    def texts(self):
+        for path in self.spelled():
+            yield from ("https://h.test" + path + "/x", "h.test" + path + "/x", "h.test/" + path + "/x",
+                        "https://h.test/" + path + "/x", "see h.test:80//" + path + "/x now")
+
+    def assertGone(self):
+        self.assertNotIn("secretproj", self.stored())
+
+    def test_in_a_rea_bundle(self):
+        texts = list(self.texts())
+        _, records = self.rea([rec(i, {"v": x, x: 1}, limitations=[x], authority=x, locations=[
+            {"kind": "artifact-path", "path": x}, {"kind": "address", "address": x}]) for i, x in enumerate(texts)],
+            [{"unknown_id": x, "question": "q"} for x in texts] + [{"unknown_id": "u", "question": x} for x in texts])
+        self.assertGone()
+        got = by_kind(records)
+        self.assertEqual(len(got["rea.list-strings"]), len(texts))  # the records themselves are kept
+        self.assertEqual(len(got["rea.unknown"]), 2 * len(texts))
+        for r in got["rea.list-strings"].values():
+            self.assertEqual(r["limitations"][0], "<path>")
+
+    def test_in_source_code_and_its_excerpt(self):
+        texts = [x for x in self.texts() if x.startswith("https")]
+        code = "".join('a("%s"); b("/api/ok%d"); c("/api%s/x");\n' % (x, i, p)
+                       for i, (x, p) in enumerate(zip(texts, list(self.spelled()) * 2)) if "/d/" not in p)
+        study, records = self.tree("jadx", {"sources/a.java": code})
+        self.assertIn("mobile.endpoint", by_kind(records))
+        for r in records:
+            if r["kind"] == "mobile.endpoint" and not r["key"].startswith("/api"):
+                self.fail(r["key"])
+            if r["source"]["excerpt"]:
+                self.assertNotIn("h.test", r["source"]["excerpt"])
+        self.assertTrue(any("named a folder of this machine" in n for n in study["coverage"]["notes"]))
+
+    def test_in_a_manifest(self):
+        for path in self.spelled():
+            _, records = self.tree("jadx", {"resources/AndroidManifest.xml": manifest(
+                '<application><activity android:name=".A">%s</activity></application>'
+                % intent('<data android:scheme="s" android:host="h" android:pathPrefix="%s/x"/>' % path),
+                'package="com.x" android:versionName="%s"' % path)})
+            self.assertEqual(by_kind(records)["mobile.package"]["com.x"]["coverage"], "partial", path)
+        self.assertGone()
+
+    def test_in_a_capture(self):
+        texts = list(self.texts())
+        steps = [step(0, "type", target="job", value=ANY_ID)]  # typed: the marker would hide a part of the folder
+        steps += [step(i, "click", target=x, screen="on " + x) for i, x in enumerate(texts, 1)]
+        steps += [step(1000 + i, "navigate", url=x) for i, x in enumerate(texts) if x.startswith("https")]
+        steps.append(step(2000, "observe", target="fine", requests=[
+            request(x, requestShape={x: 1}) for x in texts if x.startswith("https")]
+            + [request("https://h.test/q?%s=1" % x) for x in self.spelled()]))
+        har = {"log": {"entries": [{"request": {"method": "GET", "url": x}, "response": {"status": 200}}
+                                   for x in texts if x.startswith("https")]}}
+        _, records = self.cap(steps, har=har)
+        self.assertGone()
+        self.assertEqual({k for k in by_kind(records)["web.endpoint"]}, {"GET h.test/q"})
+
+    def test_a_host_and_the_slashes_after_it_are_taken_away_together(self):
+        known = tuple(evidence.path_forms("/srv/build/secretproj"))
+        for module in MODULES:
+            for text in ("h.test//srv/build/secretproj/x", "https://h.test//srv/build/secretproj",
+                         "h.test:8080///srv/build/secretproj/x"):
+                self.assertTrue(module.names_machine(text, known), text)
+            for text in ("h.test/srv/build/other", "src/srv/build/secretproj", "h.test//srv/build"):
+                self.assertFalse(module.names_machine(text, known), text)
+
+
+class CredentialInEveryFormTest(Project):
+    """The credential rules are asked on every decoding and on what is stored (third review, M2)."""
+
+    def forms(self):
+        yield from ("password%3D" + PW, "password%253D" + PW, "password%3A" + PW, "token%25253D" + PW, "pin%3A" + PW,
+                    "bob%3A" + PW + "%40x", "pass%77ord%3D" + PW, "passw\uff4frd%3D" + PW, "password%EF%BC%9D" + PW,
+                    "password%252525252525252525253D" + PW)
+        for name in ("slack", "stripe-live", "jwt"):
+            yield every_byte(HIDDEN[name])
+
+    def assertGone(self):
+        text = self.stored()
+        for _ in range(8):
+            for value in (PW, HIDDEN["slack"], HIDDEN["stripe-live"], HIDDEN["jwt"]):
+                self.assertNotIn(value, text)
+            text = unquote(text)
+
+    def test_in_a_capture(self):
+        for form in self.forms():
+            with self.subTest(form=ascii(form)):
+                url = "https://h.test/%s/x" % form
+                _, records = self.cap([step(1, "navigate", url=url, screen=form, requests=[
+                    request(url), request("https://h.test/q?" + form.replace("%", "%25") + "=1"),
+                    request("https://h.test/s", responseShape={form: 1, "ok": 1})]),
+                    step(2, "click", target="see h.test/" + form, screen="at " + url)],
+                    har={"log": {"entries": [{"request": {"method": "GET", "url": url}, "response": {"status": 200}}]}})
+                self.assertGone()
+                got = by_kind(records)
+                # one that is still encoded after five rounds is no URL that can be read safely
+                read = [] if "2525252525" in form else ["GET h.test/{id}/x"]
+                self.assertEqual(sorted(got["web.endpoint"]), ["GET h.test/q", "GET h.test/s"] + read)
+                for r in records:
+                    if r["kind"] != "secret.embedded" and r["key"] != "GET h.test/s":  # its shape is
+                        self.assertEqual(r["coverage"], "partial", r["key"])
+
+    def test_a_name_and_its_value_in_two_segments(self):
+        url = "https://h.test/password%3D/" + PW
+        _, records = self.cap([step(1, requests=[request(url)])])
+        self.assertEqual([r["coverage"] for r in records if r["kind"] == "web.endpoint"], ["partial"])
+        self.rea([rec(1, [url], limitations=[url])])
+        self.tree("jadx", {"sources/a.java": 'a("%s");\n' % url})
+        self.assertGone()
+
+    def test_an_access_key_and_what_stands_beside_it(self):
+        self.cap([step(1, requests=[request("https://h.test/s/" + HIDDEN["aws-key"] + "%3A" + PW + "/x")])])
+        self.assertGone()
+
+    def test_in_source_code_and_a_manifest(self):
+        for form in self.forms():
+            with self.subTest(form=ascii(form)):
+                study, records = self.tree("jadx", {
+                    "sources/a.java": 'a("https://h.test/%s/x"); b("/api/%s"); c("/api/ok");\n' % (form, form),
+                    "resources/AndroidManifest.xml": manifest(
+                        '<application><activity android:name=".A">%s</activity></application>'
+                        % intent('<data android:scheme="s" android:host="h" android:path="/%s"/>' % form))})
+                self.assertGone()
+                got = by_kind(records)
+                self.assertEqual(list(got["mobile.endpoint"]), ["/api/ok"])
+                self.assertNotIn("mobile.deeplink", got)
+                self.assertIn("2 literals or names held a credential-like string and were not recorded",
+                              study["coverage"]["notes"])
+
+    def test_in_a_rea_bundle(self):
+        texts = []
+        for form in self.forms():
+            texts += [form, "https://h.test/%s/x" % form, "/api/" + form, "see " + form + " there", "h.test/" + form]
+        self.rea([rec(i, {"v": x, x: 1, "name": x}, limitations=[x], authority=x, subject={"name": x.split("/")[-1]},
+                      locations=[{"kind": "artifact-path", "path": x}]) for i, x in enumerate(texts)]
+                 + [rec(900 + i, operation=x) for i, x in enumerate(texts)],
+                 [{"unknown_id": x, "question": x} for x in texts])
+        self.assertGone()
+
+    def test_an_address_does_not_take_the_name_away_from_the_rest(self):
+        text = "password%3Dbob" + "@x.test:" + PW
+        self.rea([rec(1, limitations=[text])], [{"unknown_id": "u", "question": text}])
+        self.cap([step(1, "click", target=text)])
+        self.assertGone()
+
+    def test_an_encoded_name_hides_its_value(self):
+        self.rea([rec(1, {"pass%77ord": PW}), rec(2, ["pass%77ord", PW]), rec(3, {"name": "pass%77ord", "value": PW})])
+        self.assertGone()
+
+    def test_ordinary_texts_stay(self):
+        kept = ["100%25 done + more", "a+b%20c", "see https://h.test/a?next=%2Fx%3Fa%3D1 now", "C++ and 50% off"]
+        _, records = self.rea([rec(1, limitations=kept)])
+        self.assertEqual(records[0]["limitations"][:4], [kept[0], kept[1], "see https://h.test/a now", kept[3]])
+        _, records = self.cap([step(i, "click", target=x) for i, x in enumerate(("100%25 done + more", "C++ + 50% off"))]
+                              + [step(9, requests=[request("https://h.test/a%20b/c+d/100%25")])])
+        got = by_kind(records)
+        self.assertEqual({r["coverage"] for r in records}, {"complete"})
+        self.assertEqual(list(got["web.endpoint"]), ["GET h.test/a%20b/c+d/100%25"])
+
+
+class RawTypedValueTest(Project):
+    """Typed values are searched for before anything is masked (third review, M3)."""
+
+    def test_a_value_that_holds_something_the_masks_take(self):
+        for held in ("bob" + "@x.test", HIDDEN["aws-key"], HIDDEN["jwt"], HIDDEN["bearer"], "https://u:pw@h.test/a"):
+            for value in (held + " merger-9000", "merger-9000 " + held):
+                with self.subTest(value=value[:20]):
+                    path = value.replace("%", "%25").replace("/", "%2F").replace(" ", "%20").replace(":", "%3A")
+                    url = "https://h.test/s/" + path + "/x"
+                    _, records = self.cap([step(1, "type", target="search", value=value),
+                                           step(2, "click", target="open " + value, screen="Results for " + value),
+                                           step(3, "navigate", url=url, requests=[
+                                               request(url), request("https://h.test/q?" + path + "=1"),
+                                               request("https://h.test/k", requestShape={value: 1})])])
+                    self.assertNotIn("merger", self.stored())
+                    screen = by_kind(records)["flow.screen"][f"Results for <typed:{len(value)} chars>"]
+                    self.assertEqual(screen["coverage"], "partial")
+
+    def test_after_a_known_key_in_a_url(self):
+        value = HIDDEN["aws-key"] + ":" + PW
+        self.cap([step(1, "type", value=value), step(2, "navigate", url="https://h.test/s/" + value.replace(":", "%3A")
+                                                     + "/x")])
+        self.assertNotIn(PW, self.stored())
+
+    def test_over_two_segments_of_which_one_is_an_address(self):
+        value = "bob" + "@x.test/merger-9000"
+        _, records = self.cap([step(1, "type", value=value), step(2, requests=[request("https://h.test/s/" + value)])])
+        self.assertEqual(list(by_kind(records)["web.endpoint"]), ["GET h.test/s/{id}/{id}"])
+
+    def test_a_typed_address_of_a_page(self):
+        _, records = self.cap([step(1, "type", value="shop.test/orders"),
+                               step(2, requests=[request("https://shop.test/orders"), request("https://shop.test/a")])])
+        self.assertEqual(sorted(by_kind(records)["web.endpoint"]), ["GET shop.test/a", "GET {host}/{id}"])
+
+    def test_what_templating_joins(self):
+        _, records = self.cap([step(1, "type", value="ab/cd"), step(2, requests=[request("https://h.test/ab//cd")])])
+        self.assertEqual(list(by_kind(records)["web.endpoint"]), ["GET h.test/{id}/{id}"])
+
+    def test_a_secret_and_a_typed_value_side_by_side(self):
+        _, records = self.cap([step(1, "type", value="hello"),
+                               step(2, "click", target="hello " + HIDDEN["aws-key"] + " and bob" + "@x.test hello")])
+        self.assertIn("2 click <typed:5 chars> <secret:aws-key> and ********** <typed:5 chars>",
+                      by_kind(records)["flow.step"])
+
+    def test_a_value_that_overlaps_a_secret_is_one_replacement(self):
+        _, records = self.cap([step(1, "type", value="x bob"), step(2, "click", target="a x bob" + "@x.test end")])
+        self.assertIn("2 click a <typed:12 chars> end", by_kind(records)["flow.step"])
+
+
+class MergedScreenTest(Project):
+    """Two screens that read alike once replaced are never one complete record (third review, M4)."""
+
+    def test_the_record_says_how_many_it_stands_for(self):
+        for labels in (("Profile of a@x.test", "Profile of b@y.test"), ("Open C:\\a\\x", "Open C:\\b\\y"),
+                       ("password: abc", "password: def"), ("At https://h.test/a", "At https://h.test/b"),
+                       ("Pay " + HIDDEN["aws-key"], "Pay " + HIDDEN["aws-key"][:-1] + "9"), ("z" * 210 + "a", "z" * 210 + "b")):
+            with self.subTest(labels=labels[0][:20]):
+                _, records = self.cap([step(1, "click", screen=labels[0]), step(2, "click", screen=labels[1]),
+                                       step(3, "click", screen=labels[0]), step(4, "click", screen="Home")])
+                got = by_kind(records)
+                self.assertEqual(len(got["flow.screen"]), 2)
+                self.assertEqual(got["flow.screen"].pop("Home")["coverage"], "complete")
+                (screen,) = got["flow.screen"].values()
+                self.assertEqual(screen["coverage"], "partial")
+                self.assertIn(capture.ALIKE.format(2), screen["limitations"])
+                if len(labels[0]) < 200:
+                    self.assertEqual({r["coverage"] for r in got["flow.step"].values()}, {"partial", "complete"})
+                    self.assertIn(capture.REPLACED_LABEL, got["flow.step"]["1 click"]["limitations"])
+
+    def test_one_screen_seen_twice_is_one(self):
+        _, records = self.cap([step(1, "click", screen="Home"), step(2, "click", screen=" Home ")])
+        (screen,) = by_kind(records)["flow.screen"].values()
+        self.assertEqual((screen["coverage"], screen["limitations"]), ("complete", []))
+
+    def test_a_replaced_screen_alone_is_partial(self):
+        _, records = self.cap([step(1, "click", screen="At https://h.test/a")])
+        (screen,) = by_kind(records)["flow.screen"].values()
+        self.assertEqual((screen["coverage"], screen["limitations"]), ("partial", [capture.REPLACED_LABEL]))
+
+    def test_said_when_the_time_runs_out_too(self):
+        real, calls = capture._step_requests, []
+
+        def stopping(*args):
+            calls.append(1)
+            if len(calls) > 2:
+                raise safety.Stop("time-limit")
+            return real(*args)
+
+        with mock.patch.object(capture, "_step_requests", stopping):
+            _, records = self.cap([step(i, "click", screen="password: %d" % i) for i in range(5)])
+        (screen,) = by_kind(records)["flow.screen"].values()
+        self.assertIn(capture.ALIKE.format(2), screen["limitations"])
+
+    def test_keys_that_are_cut_to_the_same_text(self):
+        long = "https://h.test/" + "abc/" * 60
+        _, records = self.cap([step(1, requests=[request(long + "one"), request(long + "two")])])
+        (end,) = by_kind(records)["web.endpoint"].values()
+        self.assertEqual(end["coverage"], "partial")
+        self.assertIn(capture.ALIKE.format(2), end["limitations"])
+        _, records = self.tree("jadx", {"sources/a.java": 'a("%sone"); b("%stwo");\n' % (long, long)})
+        (end,) = by_kind(records)["mobile.endpoint"].values()
+        self.assertEqual(end["coverage"], "partial")
+        self.assertIn(importers.ALIKE.format(2), end["limitations"])
+
+
+class IdAndOperationTest(Project):
+    """unknown_id and operation follow the rules of the other fields (third review, M5)."""
+
+    LINES = ("Bearer " + PW, "mysql -u root -p" + PW, "curl -u bob:" + PW + " https://h.test/", "Password is " + PW,
+             "login Bearer " + PW, "password%20is%20" + PW, "tool --password " + PW)
+
+    def test_an_unknown_id(self):
+        _, records = self.rea([], [{"unknown_id": x, "question": "q"} for x in self.LINES]
+                              + [{"unknown_id": "u-1", "question": "q"}])
+        self.assertEqual(len(records), len(self.LINES) + 1)
+        self.assertIn("u-1", by_kind(records)["rea.unknown"])
+        self.assertNotIn(PW, self.stored())
+
+    def test_an_operation(self):
+        study, records = self.rea([rec(i, operation=x) for i, x in enumerate(self.LINES)]
+                                  + [rec(90, operation=" list_strings "), rec(91, operation="a.b-c")])
+        self.assertEqual(sorted(r["key"] for r in records), ["a.b-c:91", "list_strings:90"])
+        self.assertNotIn(PW, self.stored())
+        self.assertNotIn(PW, "".join(r["kind"] for r in records))
+        self.assertIn("%d records were skipped: their operation is not a name that can be stored" % len(self.LINES),
+                      study["coverage"]["notes"])
+
+
+class LearningCostTest(Project):
+    """Learning the typed values costs their length, and leaves time for the records (third review, S3)."""
+
+    def flow(self, budget=None):
+        em = mock.Mock()
+        em.budget = budget or safety.Budget()
+        return capture._Flow(em)
+
+    def test_many_empty_values(self):
+        started = time.monotonic()
+        self.flow().learn([{"action": "type", "value": ""}] * 60000)
+        self.assertLess(time.monotonic() - started, 20)
+
+    def test_a_long_value_before_many_short_ones(self):
+        import tracemalloc
+        steps = [{"action": "type", "value": "q" * 990}] + [{"action": "type", "value": "v%05d" % i} for i in range(20000)]
+        flow = self.flow()
+        tracemalloc.start()
+        try:
+            flow.learn(steps)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 60 * 1024 * 1024)
+
+    def test_when_the_time_runs_short_the_records_are_stored_as_templates(self):
+        now = [0.0]
+        real = capture._strings_of
+
+        def slow(value, budget):
+            now[0] += 1
+            return real(value, budget)
+
+        steps = [step(i, "type", target="field", value="value-%d" % i) for i in range(700)]
+        steps.append(step(900, "click", target="Save", screen="value-699", requests=[
+            request("https://value-699.test/value-699?value-699=1", requestShape={"value-699": 1})]))
+        with mock.patch.object(capture, "_strings_of", slow):
+            study, records = self.study(None, self.put("c.json", {"format": capture.FORMAT, "steps": steps}),
+                                        clock=lambda: now[0])
+        self.assertFalse(study["coverage"]["truncated"])
+        self.assertIn(capture._COUNTED["unlearned"], study["coverage"]["notes"])
+        got = by_kind(records)
+        self.assertEqual(len(got["flow.step"]), 701)
+        self.assertEqual({r["coverage"] for r in records}, {"partial"})
+        self.assertIn(capture.UNLEARNED, got["web.endpoint"]["GET {host}/{id}"]["limitations"])
+        self.assertNotIn("value-699", self.stored())
+
+
+class TrackedEndpointTest(Project):
+    """What is kept to compare the literals of a study is bounded (third review, S4)."""
+
+    def test_past_the_bound_the_records_say_so(self):
+        files = {"sources/a%d.java" % n: "".join('x("/api/e%d");\n' % (10 * n + i) for i in range(10)) for n in range(3)}
+        with mock.patch.object(importers, "TRACKED_MAX", 15):
+            study, records = self.tree("jadx", files)
+        got = [r for r in records if r["kind"] == "mobile.endpoint"]
+        self.assertEqual(len(got), 30)
+        left = [r for r in got if r["coverage"] == "partial"]
+        self.assertEqual(len(left), 15)
+        for r in left:
+            self.assertIn(importers.UNCOMPARED, r["limitations"])
+        self.assertTrue(any("for 15 more" in n for n in study["coverage"]["notes"]))
+
+    def test_no_text_and_no_record_past_the_cap_is_held(self):
+        states = []
+        real = importers._Android.shared
+
+        def spy(lane, em, state):
+            states.append(state)
+            return real(lane, em, state)
+
+        files = {"sources/a%d.java" % n: "".join('x("/api/%s%d");\n' % ("long" * 100, 3000 * n + i) for i in range(3000))
+                 for n in range(4)}
+        with mock.patch.object(importers._Android, "shared", spy):
+            self.tree("jadx", files)
+        (state,) = states
+        self.assertEqual(len(state["literals_of"]), 12000)
+        self.assertTrue(all(type(x) is int for pair in state["literals_of"].items() for x in pair))
+        self.assertLessEqual(len(state["endpoints"]), 8000)
+
+
+class SharedGuardTest(unittest.TestCase):
+    """The guards of the shared text rules, in both copies (survivors of the third review's mutants)."""
+
+    def guard(self, module):
+        em = mock.Mock()
+        em.target.root, em.target.folders = "x", ()
+        em.records = {}
+        with mock.patch.object(evidence, "known_folders", lambda *a: tuple(evidence.path_forms("/srv/build/app"))):
+            return module._Guard(em), em
+
+    def test_emit_asks_every_field(self):
+        folder = "/srv/build/app/x"
+        for module in MODULES:
+            for field, value in (("data", {"a": folder}), ("data", {folder: 1}), ("data", {"a": [{folder: 1}]}),
+                                 ("limitations", [folder]), ("artifact", folder), ("path", folder)):
+                with self.subTest(module=module.__name__, field=field):
+                    guard, em = self.guard(module)
+                    self.assertIsNone(guard.emit("a.b", "k", "c", **{field: value}))
+                    self.assertEqual((guard.refused, em.emit.called), (1, False))
+            for key, claim in ((folder, "c"), ("k", folder)):
+                guard, em = self.guard(module)
+                self.assertIsNone(guard.emit("a.b", key, claim))
+            guard, em = self.guard(module)
+            guard.emit("a.b", "k", "c", data={"a": "ok"}, limitations=["l"], artifact="a", path="p")
+            self.assertTrue(em.emit.called)
+
+    def test_a_token_that_shows_once_decoded(self):
+        token = random_tokens(24, 1, string.ascii_letters + string.digits)[0]
+        text = "h.test/a/" + token[:12] + "%" + "%02X" % ord(token[12]) + token[13:] + "/b"
+        text = text.replace(token[1], "%" + "%02X" % ord(token[1]), 1)
+        for module in MODULES:
+            self.assertEqual(module.hide_url_tokens(text), "h.test/a/{id}/b")
+
+    def test_where_a_token_begins(self):
+        for module in MODULES:
+            # 20 characters, not 24
+            self.assertTrue(module._token("a1" * 10))
+            self.assertFalse(module._token("a1" * 9 + "a"))
+            # under 3.5 characters a piece: 24 in 7 pieces are, 28 in 8 are not, 32 in 8 are not
+            self.assertTrue(module._token("abcd1234abcd1234abcd123a"))
+            self.assertFalse(module._token("abcd-1234-abcd-1234-abcd"))
+            self.assertFalse(module._token("abc-1234-abcd-1234-abc-1234"))
+            # a quarter of the letters in the other case is strongly mixed, less is not
+            self.assertTrue(module._token("AbbbAbbbAbbbAbbbAbbbbAbb".replace("bbb", "bb") + "AbbAbb"))
+            self.assertFalse(module._token("Abbbbbbb-bb-bb-bb-bb-bb-bb-bb"))
+
+    def test_each_rule_for_credentials_counts_by_itself(self):
+        only = {"scrub": HIDDEN["stripe-live"], "mask": "?q=" + PW, "hide_assigned": "pin:4821"}
+        for module in MODULES:
+            for text in only.values():
+                self.assertTrue(module.holds_credential(text), text)
+                self.assertTrue(module.holds_credential(every_byte(text)), text)
+                self.assertTrue(module.held_segment(every_byte(text)), text)
+            self.assertEqual((jsscan.mask(only["scrub"]), module.hide_assigned(only["scrub"])), (only["scrub"],) * 2)
+            self.assertEqual((safety.scrub(only["mask"])[1], module.hide_assigned(only["mask"])), ([], only["mask"]))
+            self.assertEqual((safety.scrub(only["hide_assigned"])[1], jsscan.mask(only["hide_assigned"])),
+                             ([], only["hide_assigned"]))
+            for text in ("orders", "a+b", "100%25", "a%20b", "", "%", "%zz"):
+                self.assertFalse(module.holds_credential(text), text)
+
+    def test_a_route_with_either_kind_of_credential(self):
+        for route in ("/api/pin:4821", "/api/a%3Fq%3D" + PW, "/api/bob" + "%40x.test:" + PW):
+            self.assertIsNone(importers._route(route), route)
+
+    def test_a_text_that_does_not_settle_answers_yes(self):
+        deep = "a%" + "25" * 12 + "41"
+        for module in MODULES:
+            self.assertEqual(module.views(deep)[1], False)
+            self.assertTrue(module.holds_credential(deep))
+            self.assertTrue(module.hides_credential(deep))
+            self.assertTrue(module.names_machine(deep, ()))
+            self.assertEqual(module.views("a%252541"), (["a%252541", "a%2541", "a%41", "aA"], True))
 
 
 if __name__ == "__main__":

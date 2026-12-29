@@ -10,6 +10,7 @@ Imports core, learn.redact and the shared study helpers (engine, safety, keys, j
 """
 import base64
 import bisect
+import hashlib
 import heapq
 import json
 import os
@@ -50,7 +51,8 @@ NOT_JSON = "body not parseable as JSON; not shaped"
 TOO_DEEP = "body nested deeper than the parser allows; not shaped"
 NOT_BASE64 = "body not valid base64; not shaped"
 NO_LABEL = "a label of this step was not stored"
-REPLACED_LABEL = "part of a label of this step held a credential or a path and was replaced"
+REPLACED_LABEL = "part of a label held a credential, an address, a URL or a path and was replaced"
+HIDDEN_PART = "a part of the URL held a credential and was replaced; different things may read alike"
 NO_QUERY = "some query names were not recorded"
 NO_KEYS = "some keys were not recorded"
 BAD_STATUS = "some response statuses were not understood"
@@ -61,11 +63,17 @@ SOME_LEFT = "some requests or steps were not read; counts and shapes may be inco
 MANY_KEYS = "more than 50 keys in an object; the rest not read"
 STOPPED = "the reading stopped early; what was not yet read is missing from this study"
 TYPED_PART = "a part of this held a value typed in the flow and was replaced; different things may read alike"
-TYPED_HOST = "the host held a typed value; it is stored as {host}"
+TYPED_HOST = "the host held a typed value, or could not be checked for one; it is stored as {host}"
 MANY_VALUES = "over 500 distinct typed values: labels, path segments, query names and key names were not stored"
+UNLEARNED = "not every typed value was learned in the time allowed: hosts, labels, path segments, query names and key " \
+            "names were not stored"
+# a URL as learn.redact replaces it: what follows its host is never stored in a label
+_LABEL_URL = re.compile(r"\bhttps?://[^/\s'\"<>]+[^\s'\"<>]*")
 # a key or a query name that is a path of a computer (a file listing may use them)
 _PATHLIKE = re.compile(r"\\|^[A-Za-z]:/|/(?:home|Users|root|var|tmp|private|mnt|opt|srv|Volumes)/")
 _SCHEMES = {"http": "http", "https": "https", "ws": "http", "wss": "https"}  # the same default ports
+_MARK = re.compile(r"<(?:typed:[0-9]{1,20} chars|secret:[a-z-]{1,20}|url:|path>|redacted>|email>|token>)")
+_PLACED = re.compile(r"<secret:[a-z-]{1,20}>")
 _COUNTED = {
     "steps": "{} steps were not understood and were skipped",
     "repeat": "{} steps repeat the number of an earlier step",
@@ -79,6 +87,8 @@ _COUNTED = {
     "labels": "{} element or screen labels were too long to be labels and were not stored",
     "many": "the capture types more than 500 different values: labels, path segments, query names and key names "
             "were not stored",
+    "unlearned": "the time ran short while the typed values were learned: hosts, labels, path segments, query names "
+                 "and key names were not stored",
     "folder": "{} requests or navigate URLs named a folder of this machine and were left out",
     "bodies": "{} bodies of the HAR could not be shaped",
     "encoded": "{} labels that look like encoded data were not stored",
@@ -162,16 +172,20 @@ def credential_name(name):
         or any(a + b in _WORD_PAIRS for a, b in zip(low, low[1:]))
 
 
-def hide_assigned(text):
-    """text with everything after a credential name and ':' or '=' replaced, to the end of its line, and with the user
-    and password of a URL written without its scheme replaced."""
-    lines = _USERPASS.sub("<redacted>@", text).split("\n")
+def _cut_assigned(text):
+    """text with everything after a credential name and ':' or '=' replaced, to the end of its line."""
+    lines = text.split("\n")
     for i, line in enumerate(lines):
         for found in _ASSIGNED.finditer(line):
             if found.end() < len(line) and credential_name(found.group(1)):
                 lines[i] = line[:found.end()] + "<redacted>"
                 break
     return "\n".join(lines)
+
+
+def hide_assigned(text):
+    """_cut_assigned, and with the user and password of a URL written without its scheme replaced."""
+    return _cut_assigned(_USERPASS.sub("<redacted>@", text))
 
 
 def hide_paths(text):
@@ -209,6 +223,67 @@ def secret_segment(segment):
     return any(map(_token, runs)) or any(len(a) >= 16 and len(b) >= 16 and _token(a + b) for a, b in zip(runs, runs[1:]))
 
 
+ROUNDS = 5  # of percent decoding a question is asked through; a text that still changes after them answers yes
+
+
+def _straight(text):
+    """text as it reads: NFKC, format characters (a zero-width space) out."""
+    if text.isascii():
+        return text
+    return "".join(c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) != "Cf")
+
+
+# the ways a text is decoded, round by round: '+' as itself and as a space, each also as it reads
+READINGS = tuple((decode, fold) for decode in (unquote, unquote_plus) for fold in (str, _straight))
+
+
+def views(text):
+    """(every form a question is asked on: text as written first, then percent decoded until it stays the same, '+' as
+    itself and as a space, each also as it reads (READINGS); True when that ended within ROUNDS). names_machine,
+    holds_credential and the search for typed values all ask on these."""
+    if "%" not in text and "+" not in text and text.isascii():
+        return [text], True
+    forms, settled = {text: None}, True
+    for decode, fold in READINGS:
+        now = text
+        for _ in range(ROUNDS + 1):
+            again = fold(decode(now))
+            if again == now:
+                break
+            forms[again] = None
+            now = again
+        else:
+            settled = False
+    return list(forms), settled
+
+
+def holds_credential(text, rules=(hide_assigned, jsscan.mask)):
+    """True when a rule for credentials finds something in any form of text (views). Asked on a name or segment as
+    given, and on every text as it is to be stored."""
+    forms, settled = views(text)
+    return not settled or any(safety.scrub(v)[1] or any(rule(v) != v for rule in rules) for v in forms)
+
+
+def hides_credential(text, rules=(hide_assigned,)):
+    """True when text holds a credential that only shows once it is decoded. Asked on a sentence before anything is
+    taken out of it: a part taken out could be the name that gives the rest away. What the rules see as it is written
+    they replace themselves."""
+    forms, settled = views(_cut_assigned(safety.scrub(text)[0]))
+    return not settled or any(safety.scrub(v)[1] or any(rule(v) != v for rule in rules) for v in forms[1:])
+
+
+def token_segment(segment):
+    """secret_segment in any form of the segment."""
+    return any(map(secret_segment, views(segment)[0]))
+
+
+def held_segment(segment):
+    """True for a path segment that may not be stored, in any form: a token, or password=... and the like."""
+    if len(segment) < 15 and segment.isascii() and segment.replace("-", "").replace("_", "").replace(".", "").isalnum():
+        return False  # too short for every pattern, and nothing in it assigns
+    return token_segment(segment) or holds_credential(segment)
+
+
 # host and path without a scheme: what stands in a sentence or a label as a URL does
 _BARE_URL = re.compile(r"(?<![\w.%-])((?:[\w-]{1,63}\.){1,10}[A-Za-z]{2,24}(?::[0-9]{1,5})?)(/[^\s\"'<>`]*)")
 
@@ -216,7 +291,7 @@ _BARE_URL = re.compile(r"(?<![\w.%-])((?:[\w-]{1,63}\.){1,10}[A-Za-z]{2,24}(?::[
 def hide_url_tokens(text):
     """text with {id} for each token segment of a URL written without its scheme (and of one with it)."""
     return _BARE_URL.sub(lambda m: m.group(1) + "/".join(
-        "{id}" if secret_segment(unquote(seg)) else seg for seg in m.group(2).split("/")), text)
+        "{id}" if token_segment(seg) else seg for seg in m.group(2).split("/")), text)
 
 
 def without_query(rest):
@@ -234,33 +309,40 @@ def _looks_encoded(text):
             and any(c.isdigit() for c in text) and any(c.isupper() for c in text) and any(c.islower() for c in text))
 
 
-# '//host', or a host name before its path: what follows is also looked at alone, since a folder that is not on a drive
-# is not looked for behind a host name
-_AUTHORITY = re.compile(r"//[^/\\\s\"'<>`]{1,512}(?=/)"
-                        r"|(?<![\w.%-])(?:[\w-]{1,63}\.){1,10}[A-Za-z]{2,24}(?::[0-9]{1,5})?(?=/)")
+# '//host', or a host name before its path, and the slashes after it but one: what follows is also looked at alone,
+# since a folder that is not on a drive is not looked for behind a host name
+_AUTHORITY = re.compile(r"//[^/\\\s\"'<>`]{1,512}/*(?=/)"
+                        r"|(?<![\w.%-])(?:[\w-]{1,63}\.){1,10}[A-Za-z]{2,24}(?::[0-9]{1,5})?/*(?=/)")
 
 
-def names_machine(text, forms):
-    """True when a text names a folder of this machine (forms: evidence.known_folders): as written and percent decoded
-    (one to three rounds), and each time also with the host of every URL taken away."""
-    for _ in range(4):
-        if evidence.names_folder(text, forms) or evidence.names_folder(_AUTHORITY.sub("\n", text), forms):
-            return True
-        again = unquote(text)
-        if again == text:
-            break
-        text = again
-    return False
+def names_machine(text, known):
+    """True when a text names a folder of this machine (known: evidence.known_folders), in any form (views), each also
+    with the host of every URL taken away."""
+    forms, settled = views(text)
+    return not settled or any(evidence.names_folder(v, known)
+                              or evidence.names_folder(_AUTHORITY.sub("\n", v), known) for v in forms)
+
+
+def _hash(text):
+    """What is kept of a text only compared with others: its length does not count."""
+    return int.from_bytes(hashlib.blake2b(text.encode("utf-8", "replace"), digest_size=8).digest(), "big") or 1
+
+
+CUT = "the key was cut; different things may share it"
+ALIKE = "{} different things read alike once parts were replaced or cut; this record stands for all of them"
+ALIKE_MAX = 1000  # counted up to here
 
 
 class _Guard:
     """The emitter as a lane uses it. A record any field of which names a folder of this machine is not stored: the
-    last word, after each field has been treated by its own rule."""
+    last word, after each field has been treated by its own rule. A record that stands for several things says so."""
 
     def __init__(self, em):
         self.em = em
         self.forms = evidence.known_folders(em.target.root, em.target.folders)
         self.refused = 0
+        self.stands = {}  # id -> the hashes of what the record stands for
+        self.room = 10000
 
     def __getattr__(self, name):
         return getattr(self.em, name)
@@ -280,13 +362,33 @@ class _Guard:
                 stack.extend(v)
         return False
 
-    def emit(self, kind, key, claim, **kwargs):
+    def emit(self, kind, key, claim, was=None, **kwargs):
+        """was: the text the key was made of, when parts of it may have been replaced."""
         if self.holds([key, claim] + [kwargs.get(k) for k in ("data", "limitations", "artifact", "path")]):
             self.refused += 1
             return None
-        return self.em.emit(kind, key, claim, **kwargs)
+        cut = len(key) > evidence.KEY_MAX
+        if cut and kwargs.get("coverage", "complete") == "complete":
+            kwargs.update(coverage="partial", limitations=list(kwargs.get("limitations", ())) + [CUT])
+        made = self.em.emit(kind, key, claim, **kwargs)
+        if (cut or was is not None) and made in self.em.records:
+            held = self.stands.setdefault(made, set())
+            if len(held) < ALIKE_MAX:
+                held.add(_hash(key if was is None else was))
+            if len(self.stands) > self.room:  # a record the cap of its kind took away never comes back
+                self.stands = {k: v for k, v in self.stands.items() if k in self.em.records}
+                self.room = 2 * len(self.stands) + 10000
+        return made
 
-    def note_refused(self):
+    def close(self):
+        """The last words of a lane: what the records stand for, and how many were not stored."""
+        for made, held in self.stands.items():
+            record = self.em.records.get(made)
+            if record is not None and len(held) > 1:
+                record["coverage"] = "partial" if record["coverage"] == "complete" else record["coverage"]
+                many = len(held) == ALIKE_MAX
+                record["limitations"].append(ALIKE.format(f"{ALIKE_MAX} or more" if many else len(held)))
+        self.stands = {}
         if self.refused:
             self.em.note(f"{self.refused} records were not stored: a value names a folder of this computer",
                          force=True)
@@ -329,10 +431,7 @@ def _low(text):
 def _plain(text):
     """text as it is compared with typed values, both sides alike: NFKC, format characters out, white space one space,
     trimmed (case is folded by _fold)."""
-    text = safety.clean_text(text)
-    if not text.isascii():
-        text = "".join(c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) != "Cf")
-    return safety.one_line(text)
+    return safety.one_line(_straight(safety.clean_text(text)))
 
 
 def _fold(text):
@@ -347,19 +446,35 @@ def _fold(text):
     return "".join(out), index
 
 
-_DECODERS = (unquote, unquote_plus)
+def _changed(text, masked):
+    """(start, end) of each part of text that its masked copy, of the same length, shows otherwise."""
+    start = None
+    for i, (a, b) in enumerate(zip(text, masked)):
+        if a != b and start is None:
+            start = i
+        elif a == b and start is not None:
+            yield start, i
+            start = None
+    if start is not None:
+        yield start, len(text)
 
 
-def _decodings(text):
-    """text and what it says after one to three rounds of percent decoding, '+' read as itself and as a space."""
-    yield text
-    if "%" not in text and "+" not in text:
-        return
-    for decode in _DECODERS:
-        out = text
-        for _ in range(3):
-            out = decode(out)
-            yield out
+class _Run:
+    """Texts typed one after another, joined, up to the length that is learned. An empty one adds nothing."""
+
+    def __init__(self):
+        self.texts, self.length = [], 0
+
+    def add(self, text):
+        if text and self.length < TYPED_LEARNED:
+            self.texts.append(text[:TYPED_LEARNED])
+            self.length += len(text)
+
+    def take(self):
+        """The joined text when it is of more than one, else ""; the run starts anew."""
+        out = "".join(self.texts) if len(self.texts) > 1 else ""
+        self.texts, self.length = [], 0
+        return out
 
 
 class _Typed:
@@ -470,20 +585,24 @@ class _Flow:
         self.em = em
         self.counts = dict.fromkeys(_COUNTED, 0)
         self.typed = _Typed()
-        self.many = False
+        self.many = False    # templates only: too many typed values, or not all of them learned
         self.unlabelled = 0  # labels not stored
         self.replaced = 0    # labels stored with part of them replaced
         self.swapped = 0     # path segments, labels and keys in which a typed value was replaced
         self.unnamed = 0     # query names not stored
+        self.hidden = 0      # URL paths in which a credential was replaced
+        self.closed = None   # why nothing concrete is stored (a limitation), when that is so
 
     def learn(self, steps):
         """Every value of every step, and joined: the values of consecutive type steps (all of them, and those into one
         target), those typed into one screen whatever happens between them (a code typed box by box), and each two of
         those with a space (a first and a last name): a value typed in parts comes back whole."""
         values, forms, bare = set(), set(), set()
-        runs = [[], []]  # [the consecutive type steps], [those of them into one target]
+        runs = [_Run(), _Run()]  # the consecutive type steps; those of them into one target
         target = None
-        screen, held = None, []  # the values typed into the screen the flow is on
+        screen, held, last = None, _Run(), ""  # what was typed into the screen the flow is on; the last of it
+        budget = self.em.budget
+        late = budget.started + budget.limits["timeLimit"] / 2  # the rest is for the records
 
         def add(text, count=True):
             text = text[:TYPED_LEARNED]
@@ -500,70 +619,87 @@ class _Flow:
                 forms.add(coded)
                 forms.add(coded.rstrip("="))
 
-        def close(run):
-            if len(run) > 1:
-                add("".join(run), count=False)
-            run.clear()
-
         for i, step in enumerate(steps):
             if not i % 256:
-                self.em.budget.check_time()
+                budget.check_time()
+                if budget.clock() > late:
+                    self.closed = UNLEARNED
+                    break
             step = step if isinstance(step, dict) else {}
             texts = []
-            for text in _strings_of(step.get("value"), self.em.budget):
+            for text in _strings_of(step.get("value"), budget):
+                budget.check_time()
                 texts.append(text)
-                self.em.budget.check_time()
                 add(text)
             typed = step.get("action") == "type" and len(texts) == 1
             named = step.get("screen")
             if step.get("action") in ("navigate", "submit") or isinstance(named, str) and named != screen:
-                close(held)
+                add(held.take(), count=False)
+                last = ""
                 screen = named if isinstance(named, str) else None
-            if typed:
-                if held:
-                    add(held[-1] + " " + texts[0], count=False)
-                if sum(map(len, held)) < TYPED_LEARNED:
-                    held.append(texts[0])
             here = step.get("target") if typed else None
             if not typed:
-                close(runs[0])
+                add(runs[0].take(), count=False)
             if not typed or here != target:
-                close(runs[1])
+                add(runs[1].take(), count=False)
             target = here
-            if typed:
-                for run in runs:
-                    if sum(map(len, run)) < TYPED_LEARNED:
-                        run.append(texts[0])
+            if typed and texts[0]:
+                if last:
+                    add(last + " " + texts[0][:TYPED_LEARNED], count=False)
+                last = texts[0][:TYPED_LEARNED]
+                for run in runs + [held]:
+                    run.add(last)
         for run in runs + [held]:
-            close(run)
-        self.many = len(values) > TYPED_DISTINCT
-        self.counts["many"] = int(self.many)
+            add(run.take(), count=False)
+        self.counts["unlearned"] = int(self.closed is not None)
+        if len(values) > TYPED_DISTINCT:
+            self.counts["many"] = 1
+            self.closed = self.closed or MANY_VALUES
+        self.many = self.closed is not None
         self.typed = _Typed(forms, bare)
 
     def holds_typed(self, text):
         """True when text holds a typed value, as written or percent decoded."""
-        for view in _decodings(text):
+        for view in views(text)[0]:
             if self.typed.spans(_fold(_plain(view))[0]):
                 return True
         return False
 
-    def untype(self, text):
-        """A label (already plain) with every typed value in it replaced by <typed:N chars>; None when one is left that
+    def replace(self, text):
+        """A label (already plain) with every typed value and every secret in it replaced, both found on the text as
+        it is given: replacing one kind first would leave a part of the other. None when a typed value is left that
         cannot be cut out, because it is there only percent encoded."""
         folded, index = _fold(text)
-        parts, pos = [], 0
+        found = []
         for start, end in self.typed.spans(folded):
             if index is not None:
                 start, end = index[start], index[end - 1] + 1
-            start = max(start, pos)
-            parts += [text[pos:start], f"<typed:{end - start} chars>"]
+            found.append((start, end, 0, f"<typed:{end - start} chars>"))
+        typed = bool(found)
+        found += [(s, e, 1, f"<secret:{name}>") for s, e, name in safety.Prepared(text).secret_spans()]
+        masked = jsscan.mask(text)  # it covers whole a secret it touches
+        found += [(s, e, 2, masked[s:e]) for s, e in _changed(text, masked)]
+        spans = []
+        for span in sorted(found, key=lambda x: (x[0], -x[1], x[2])):
+            if spans and span[0] < spans[-1][1]:  # they overlap: one, shown as the kind that covers it, else as typed
+                start, end, kind, mark = spans[-1]
+                if span[1] > end:
+                    kind = min(kind, span[2])
+                    mark = f"<typed:{span[1] - start} chars>" if not kind else "*" * (span[1] - start)
+                    spans[-1] = (start, span[1], kind, mark)
+            else:
+                spans.append(span)
+        parts, pos = [], 0
+        for start, end, _, mark in spans:
+            parts += [text[pos:start], mark]
             pos = end
         rest = "\n".join(parts[::2] + [text[pos:]])
-        if parts or self.holds_typed(text):
+        if typed or self.holds_typed(text):
             self.counts["typed"] += 1
         if self.holds_typed(rest):
             return None
-        self.swapped += bool(parts)
+        self.swapped += typed
+        self.replaced += any(kind for _, _, kind, _ in found)
         return "".join(parts) + text[pos:]
 
     def label(self, value):
@@ -579,32 +715,35 @@ class _Flow:
         if len(value) > LABEL_MAX:
             self.counts["labels"] += 1
             return None
-        if self.many:
+        if self.many or self.em.holds(value):  # asked before a part of the folder reads {id} or <typed:N chars>
             return None
-        text = safety.clean_text(value)
-        if safety.scrub(text)[1]:
+        text = _plain(value)  # one line before anything is searched for
+        secrets = safety.scrub(safety.clean_text(value))[1]
+        if secrets:
             self.counts["secrets"] += 1
-        text = safety.scrub(jsscan.mask(text))[0]  # mask() covers whole a secret it touches
-        text = _plain(text)  # one line before anything is searched for
-        if _looks_encoded(text):
+            if len(secrets) > len(safety.scrub(text)[1]):
+                return None  # one that is no longer seen in the text on one line
+        elif _looks_encoded(text):
             self.counts["encoded"] += 1
             return None
-        text = self.untype(text)
-        if text is None:
+        if hides_credential(_LABEL_URL.sub("<url>", text)):
             return None
-        kept = hide_url_tokens(hide_assigned(hide_paths(text)))
-        if self.em.holds(kept):
+        shown = self.replace(text)
+        if shown is None:
             return None
-        if kept != text or "<secret:" in kept or "****" in kept:
-            self.replaced += 1
-        return safety.one_line(redact(kept)) or None
+        out = safety.one_line(redact(hide_url_tokens(hide_assigned(hide_paths(shown)))))
+        self.replaced += out != shown
+        # and once more as it is stored
+        if self.em.holds(out) or holds_credential(out) or self.holds_typed(_MARK.sub("\n", out)):
+            return None
+        return out or None
 
     def url(self, url):
         """(host, path template, query names) of an http or websocket URL; None when it is not one; "" when it is one
         that cannot be read safely. The web lane's rules (6.5), through the shared helpers."""
         if not isinstance(url, str):
             return None
-        text = safety.clean_text(url)
+        text = given = safety.clean_text(url)
         if safety.scrub(text)[1]:  # on the whole URL, before it is split
             self.counts["secrets"] += 1
             text = safety.scrub(text)[0]
@@ -630,34 +769,59 @@ class _Flow:
         if not host or len(host) > 255 or not all(c.isalnum() or c in ".-_:[]" for c in host):
             self.counts["urls"] += 1
             return ""
+
         def a_folder(route):
             return self.em.holds([f"http://{host}{route}", route])
 
-        if a_folder(path):
+        # the path as it was given: a secret or an address replaced first could be part of a typed value
+        behind = without_query(given.partition("://")[2])
+        at = behind.find("/")
+        raw = (behind[at:] if at >= 0 else "/").split("/")
+        if a_folder("/".join(raw)) or a_folder(path):
             self.counts["folder"] += 1
             return ""
-        if self.holds_typed(host):
-            self.counts["typed"] += 1
-            host = "{host}"
-        segments = []
-        raw = path.split("/")
-        typed = self.typed_segments(raw)
-        for i, seg in enumerate(raw):
-            if seg and i in typed:
-                self.counts["typed"] += 1
-                self.swapped += 1
-                seg = "{id}"
-            plain = unquote(seg)
-            if plain == "@fs" or (len(plain) == 2 and plain[1] in ":|" and plain[0].isalpha()):
-                segments += [seg, "{rest*}"]  # a development server naming a file of its computer
+        segments = path.split("/")
+        if len(raw) != len(segments):  # a key block over several segments
+            self.counts["urls"] += 1
+            return ""
+        shown, segments = self.untyped(host, raw, segments)
+        for i, seg in enumerate(segments):
+            forms = views(seg)[0]
+            if any(p == "@fs" or (len(p) == 2 and p[1] in ":|" and p[0].isalpha()) for p in forms):
+                segments[i + 1:] = ["{rest*}"]  # a development server naming a file of its computer
                 break
-            held = jsscan.mask(seg) != seg or hide_assigned(seg) != seg  # password=... written as a segment
-            segments.append("{id}" if held or secret_segment(plain) or (seg and self.many) else seg)
+            beside = "<secret:" in seg and not _PLACED.fullmatch(seg)  # AKIA...:password
+            held = beside or held_segment(seg)
+            if "<secret:" in seg or held and holds_credential(seg):  # a token alone is an id like any other
+                self.hidden += 1
+            if seg and self.many or held:
+                segments[i] = "{id}"
         template = keys.path_template("/".join(segments), concrete=True)
+        # and once more as it is stored: templating joins what stood apart
+        shown, segments = self.untyped(shown, template.split("/"), template.split("/"))
+        template = "/".join(segments)
+        if holds_credential(template):  # a name and its value in two segments
+            self.hidden += 1
+            template = "/{id}"
         if a_folder(template):
             self.counts["folder"] += 1
             return ""
-        return host, template, self.query_names(query)
+        return shown, template, self.query_names(query)
+
+    def untyped(self, host, raw, segments):
+        """(host, segments) with {host} and {id} for what a typed value covers in raw, the segments as they were
+        given: host and path are compared as one text."""
+        typed = self.typed_segments([host] + raw[1:])
+        if host != "{host}" and (0 in typed or self.closed == UNLEARNED):
+            self.counts["typed"] += 0 in typed
+            host = "{host}"
+        segments = list(segments)
+        for i in typed:
+            if i and segments[i] and segments[i] != "{id}":
+                self.counts["typed"] += 1
+                self.swapped += 1
+                segments[i] = "{id}"
+        return host, segments
 
     def typed_segments(self, segments):
         """The indexes of the path segments a typed value covers: the path is compared as one text, percent decoded in
@@ -665,13 +829,16 @@ class _Flow:
         out = set()
         if not self.typed.values:
             return out
-        views = [list(segments)]
-        for decode in _DECODERS:
+        seen = [list(segments)]
+        for decode, fold in READINGS:
             view = segments
-            for _ in range(3):
-                view = [decode(s) for s in view]
-                views.append(view)
-        for view in views:
+            for _ in range(ROUNDS):
+                again = [fold(decode(s)) for s in view]
+                if again == view:
+                    break
+                view = again
+                seen.append(view)
+        for view in seen:
             self.em.budget.check_time()
             folded = [_fold(_plain(s))[0] for s in view]
             ends, at = [], 0
@@ -699,9 +866,12 @@ class _Flow:
             return None
         plain = name.replace("%3D", "=").replace("%3d", "=").rstrip("=")
         parts = plain.replace("/", ".").split(".")
-        if jsscan.hide_emails(plain) != plain or _PATHLIKE.search(name) or any(
+        if jsscan.hide_emails(plain) != plain or _PATHLIKE.search(name) or self.em.holds(name) or any(
                 _is_id(p.rstrip("=")) and not (len(parts) > 1 and p.isdigit() and len(p) <= 4) for p in parts):
             self.counts["values"] += 1
+            return None
+        if holds_credential(name):
+            self.counts["secrets"] += 1
             return None
         if self.holds_typed(name):
             self.counts["typed"] += 1
@@ -744,8 +914,12 @@ class _Flow:
                         lost[0] = True
                         continue
                     name = key
-                    if self.many or len(name) > 100 or _is_id(name) or _PATHLIKE.search(name):
+                    if self.many or len(name) > 100 or _is_id(name) or _PATHLIKE.search(name) or self.em.holds(name):
                         name = "{id}"
+                    elif holds_credential(name):
+                        self.counts["secrets"] += 1
+                        lost[0] = True
+                        continue
                     elif self.holds_typed(name):
                         self.counts["typed"] += 1
                         swapped[0] = True
@@ -791,7 +965,7 @@ class _Requests:
     """web.endpoint and web.payload-shape aggregated over one file (6.5)."""
 
     def __init__(self):
-        self.endpoints, self.shapes = {}, {}
+        self.endpoints, self.shapes = {}, {}  # each no more than the file they come from
         self.left = 0  # entries of the file that are not in these
 
     def add(self, method, target, status, given=True):
@@ -900,13 +1074,13 @@ def run(target, em, opts):
         finally:  # a Stop goes on to the engine; what was gathered is kept, marked
             some = flow.counts["steps"] or flow.counts["requests"]
             lims = ([safety.UTF8_NOTE] if replaced else []) + ([] if finished else [STOPPED]) \
-                + ([SOME_LEFT] if some else []) + ([MANY_VALUES] if flow.many else [])
+                + ([SOME_LEFT] if some else []) + ([flow.closed] if flow.closed else [])
             requests.emit(em, digest, "partial" if lims else "complete", lims)
         if opts.get("har"):
             _har(em, flow, opts["har"])
     finally:
         flow.note()
-        em.note_refused()
+        em.close()
 
 
 def _understood(step):
@@ -940,14 +1114,18 @@ def _steps(em, flow, steps, requests, digest, replaced):
         numbers[n] = numbers.get(n, 0) + 1
         if numbers[n] > 1:
             flow.counts["repeat"] += 1
-        lims = list(base) + ([MANY_VALUES] if flow.many else []) + ([REPEATED] if times[n] > 1 else [])
+        lims = list(base) + ([flow.closed] if flow.closed else []) + ([REPEATED] if times[n] > 1 else [])
         lims += _step_requests(em, flow, step.get("requests"), requests)
         unlabelled, hidden, swapped = flow.unlabelled, flow.replaced, flow.swapped
         screen = flow.label(step.get("screen"))
-        screen_lims = base + ([TYPED_PART] if flow.swapped > swapped else [])
+        screen_lims = base + ([REPLACED_LABEL] if flow.replaced > hidden else []) \
+            + ([TYPED_PART] if flow.swapped > swapped else [])
         value = _marker(step["value"]) if step.get("value") is not None else None
         if action == "navigate":
+            covered = flow.hidden
             where = flow.url(step.get("url"))
+            if flow.hidden > covered:
+                lims.append(HIDDEN_PART)
             what = where[0] + where[1] if where else ""
             if where and where[0] == "{host}":
                 lims.append(TYPED_HOST)
@@ -976,8 +1154,8 @@ def _steps(em, flow, steps, requests, digest, replaced):
                 data={"screen": screen, "next": after[at]}, limitations=lims,
                 coverage="partial" if lims else "complete")
         if screen:
-            em.emit("flow.screen", screen, f"The flow reaches the screen {screen}.", path=".", digest=digest,
-                    data={}, limitations=screen_lims, coverage="partial" if screen_lims else "complete")
+            em.emit("flow.screen", screen, f"The flow reaches the screen {screen}.", was=_plain(step["screen"]),
+                    path=".", digest=digest, data={}, limitations=screen_lims, coverage="partial" if screen_lims else "complete")
 
 
 def _step_requests(em, flow, items, requests):
@@ -994,7 +1172,7 @@ def _step_requests(em, flow, items, requests):
             flow.counts["requests"] += 1
             lims[NOT_REQUEST] = None
             continue
-        unnamed, swapped = flow.unnamed, flow.swapped
+        unnamed, swapped, covered = flow.unnamed, flow.swapped, flow.hidden
         target = flow.url(item["url"])
         if not target:
             flow.counts["requests"] += 1
@@ -1006,6 +1184,8 @@ def _step_requests(em, flow, items, requests):
             requests.endpoints[key]["limitations"][NO_QUERY] = None
         if flow.swapped > swapped:
             requests.endpoints[key]["limitations"][TYPED_PART] = None
+        if flow.hidden > covered:
+            requests.endpoints[key]["limitations"][HIDDEN_PART] = None
         for side, value in (("request", item.get("requestShape")), ("response", item.get("responseShape"))):
             if value is None:
                 continue
@@ -1093,7 +1273,7 @@ def _har(em, flow, path):
             _secrets(em, text, pieces, None, "the HAR file")
         finally:
             lims = ([safety.UTF8_NOTE] if replaced else []) + ([] if finished else [STOPPED]) \
-                + ([SOME_LEFT] if requests.left else []) + ([MANY_VALUES] if flow.many else [])
+                + ([SOME_LEFT] if requests.left else []) + ([flow.closed] if flow.closed else [])
             requests.emit(em, None, "partial" if lims else "complete", lims)
 
 
@@ -1105,7 +1285,7 @@ def _har_entry(em, flow, i, entry, requests, pieces):
         em.note("HAR entries that are not a request and a response were skipped")
         requests.left += 1
         return
-    unnamed, swapped = flow.unnamed, flow.swapped
+    unnamed, swapped, covered = flow.unnamed, flow.swapped, flow.hidden
     target = flow.url(request["url"])
     if target is None:
         flow.counts["other"] += 1
@@ -1132,6 +1312,8 @@ def _har_entry(em, flow, i, entry, requests, pieces):
         requests.endpoints[key]["limitations"][NO_QUERY] = None
     if flow.swapped > swapped:
         requests.endpoints[key]["limitations"][TYPED_PART] = None
+    if flow.hidden > covered:
+        requests.endpoints[key]["limitations"][HIDDEN_PART] = None
     post, content = _obj(request.get("postData")), _obj(response.get("content"))
     for side, container, encoded in (("request", post, False),
                                      ("response", content, content.get("encoding") == "base64")):
