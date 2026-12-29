@@ -12,6 +12,7 @@ import io
 import json
 import os
 import plistlib
+import py_compile
 import random
 import re
 import shutil
@@ -29,9 +30,10 @@ from unittest import mock
 import support as S
 import fixtures_text as FT
 import venv
-from bp import core, evidence
+from bp import core, evidence, install
 from bp.core import BlueprintError
 from bp.study import compare, datafiles, engine, safety
+from bp.version import TOOL_VERSION
 from test_evidence import JSON_VALUES, damaged, places
 
 FIVE_MIB = 5 * 1024 * 1024
@@ -2899,6 +2901,19 @@ class CompareFinishedTest(CompareBase):
         self.left_out_with(self.fake, self.record(key="zzz " + cut, limitations=[evidence.KEY_CUT]),
                            self.record(key="y", data={"v": f"in {FAKE}{os.sep}a"}))
 
+    def test_the_last_check_alone_marks_the_other_records_of_the_kind(self):
+        cut = FAKE.replace(BS, "/")[:-2].replace("big a", "big\ta")
+        bad = self.record(key="zzz " + cut, limitations=[evidence.KEY_CUT])
+        dropped, real = [], compare._Output._leave_out
+
+        def leave_out(out, about):
+            dropped.append(len(out.records))
+            real(out, about)
+
+        with mock.patch.object(compare._Output, "_leave_out", leave_out):
+            self.left_out_with(self.fake, bad)
+        self.assertEqual(dropped, [1])      # after both were stored: the first check saw nothing
+
     def test_a_claim_that_its_own_cut_ends_inside_a_folder(self):
         cut = FAKE.replace(BS, "/")[:-2].replace("big a", "big\ta")
         room = 299 - len("Recorded in S-b and not in S-a: the behaviour cli ") - len(cut)
@@ -2922,6 +2937,22 @@ class CompareFinishedTest(CompareBase):
             self.compare(replace=True)
         self.assertEqual(self.study_json("S-a-vs-b")["authorization"]["statement"],
                          f"comparison of S-a ({compare.FOLDER_STATEMENT}) and S-b ({compare.FOLDER_STATEMENT})")
+
+    def test_a_folder_that_the_joined_statement_completes(self):
+        """compare puts a bracket after each statement, and a folder's name can end in one."""
+        folder = FAKE.replace("big app", "app (1)")
+        forms = evidence.folder_forms([folder])
+        spelled = [folder, folder.replace(BS, "/")] + (["/d/work/app (1)", "/mnt/d/work/app (1)"] if os.name == "nt" else [])
+        for spelling in spelled:
+            for bad in ("S-a", "S-b"):
+                for sid in ("S-a", "S-b"):
+                    text = f"mine, from {spelling[:-1]}" if sid == bad else "mine, all of it"
+                    self.make(sid, [], authorization={"statement": text, "by": None, "at": "2026-01-01T00:00:00Z"})
+                with mock.patch.object(evidence, "known_folders", lambda root, folders=(): forms):
+                    self.compare(replace=True)
+                stored = self.study_json("S-a-vs-b")["authorization"]["statement"]
+                self.assertFalse(evidence.names_folder(stored, forms), stored)
+                self.assertNotIn(spelling, stored)
 
     def test_the_project_root_alone_is_looked_for(self):
         spelled = spellings(self.root)[-2] if os.name == "nt" else self.root.as_posix()      # /c/... on Windows
@@ -3358,6 +3389,166 @@ class CompareSweepTest(CompareBase):
         r = self.cli("study", "compare", "S-a", "S-b", "--replace")
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertNotIn("Traceback", r.stderr)
+
+# ------------------------------------------------------------------------------------------------ planted modules
+
+# A module that writes down that it ran, and in which process: only the child is isolated. Then it gives its place to
+# the real module of its name, so that a program that loads it goes on.
+MARKER_MODULE = """import os, sys
+with open({mark}, "a") as f:
+    f.write("%s %d\\n" % ({name}, sys.flags.isolated))
+if {real}:
+    here, path = os.path.dirname(os.path.abspath({file})), sys.path[:]
+    sys.path[:] = [p for p in path if os.path.abspath(p or ".") != here]
+    sys.path_importer_cache.clear()
+    del sys.modules[__name__]
+    __import__(__name__)
+    sys.path[:] = path
+"""
+TAG = sys.implementation.cache_tag
+PLANTED = ["json.py", "sqlite3.py", "json/__init__.py", "urllib.pyc", f"__pycache__/json.{TAG}.pyc",
+           "sitecustomize.py", "usercustomize.py", "planted.pth"]
+PLANTED_BYTECODE = [f"bp/__pycache__/__init__.{TAG}.pyc", f"bp/study/__pycache__/safety.{TAG}.pyc"]
+TOGETHER = [n for n in PLANTED if n != "json/__init__.py"] + PLANTED_BYTECODE      # that folder would hide json.py
+# what a process loads of them when it looks in their folder: the bytecode is taken for json.py beside it
+LOADED = sorted([f"__pycache__/json.{TAG}.pyc", "sqlite3.py", "urllib.pyc", *PLANTED_BYTECODE])
+# loads the lane as a copy that the launcher did not look at, and reads one database
+READ_ONE = ("import sys; sys.path.insert(0, sys.argv[1]); from bp.study import datafiles, safety; "
+            "print(datafiles._schema(sys.argv[2], safety.Budget())[0][0][1])")
+
+
+class PlantedModuleTest(TempProject):
+    """The process that reads a schema loads Python's own library and nothing else: not from the folder of the tool,
+    which in a project is the project's, and not from the studied, the current or any other folder."""
+
+    STATES = (None, "2-partial", 2, 3, 4, "manifest")     # a refresh that ended, and where one can be interrupted
+
+    def setUp(self):
+        super().setUp()
+        self.db = self.sql("a.db", "CREATE TABLE t (a)")
+        self.here = self.tmp / "here"
+        self.here.mkdir()
+        self.mark = self.tmp / "ran"
+        self.copy = self.root / ".blueprint" / "bin"
+
+    def refresh(self, stop):
+        """The project's copy of the tool, whole or as a refresh over an older one leaves it when it is stopped."""
+        shutil.rmtree(self.copy, ignore_errors=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            install.copy_tool(self.root)
+            if stop is not None:
+                manifest = self.copy / "MANIFEST"
+                manifest.write_text(manifest.read_text(encoding="utf-8").replace(TOOL_VERSION, "1.9.0", 1),
+                                    encoding="utf-8", newline="\n")
+                (self.copy / "VERSION").write_text("1.9.0\n", encoding="utf-8")
+                install.copy_tool(self.root, _stop_after=stop)
+
+    def plant(self, folder, name):
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stem = path.name.split(".")[0] if path.stem != "__init__" else path.parent.name
+        text = MARKER_MODULE.format(mark=ascii(str(self.mark)), name=ascii(name), file=ascii(str(folder / "x")),
+                                    real=stem in sys.stdlib_module_names)
+        if name in PLANTED_BYTECODE:
+            real = path.parent.parent / (path.name.split(".")[0] + ".py")
+            text = text.partition("if ")[0] + real.read_text(encoding="utf-8")
+        if name.endswith(".pth"):
+            text = f"import sys; open({ascii(str(self.mark))}, 'a').write('{name} %d\\n' % sys.flags.isolated)\n"
+        if name.endswith(".pyc"):
+            source = self.tmp / "planted.py"
+            source.write_text(text, encoding="utf-8")
+            # never compared with a source, so Python takes it as it is
+            py_compile.compile(str(source), str(path), doraise=True,
+                               invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+        else:
+            path.write_text(text, encoding="utf-8")
+        self.addCleanup(path.unlink, True)
+        return path
+
+    def ran(self):
+        """(what ran in the child, what ran in the process that started it), and forget it."""
+        lines = self.mark.read_text().splitlines() if self.mark.exists() else []
+        self.mark.unlink(missing_ok=True)
+        return tuple(sorted({x.rpartition(" ")[0] for x in lines if x.endswith(flag)}) for flag in ("1", "0"))
+
+    def read(self, home, python=sys.executable, code=READ_ONE, **env):
+        done = subprocess.run([python, "-B", "-c", code, str(home), str(self.db)], cwd=self.here, text=True,
+                              capture_output=True, env=S.tool_env(**env))
+        self.assertEqual((done.stdout.strip(), done.returncode), ("t", 0), done.stderr)
+        return self.ran()
+
+    def test_nothing_of_the_copy_runs_in_the_child(self):
+        for stop in (None, 2):
+            self.refresh(stop)
+            for name in PLANTED + PLANTED_BYTECODE:
+                path = self.plant(self.copy, name)
+                with self.subTest(state=stop, planted=name):
+                    self.assertEqual(self.read(self.copy)[0], [])
+                path.unlink()
+                if name == "json/__init__.py":
+                    path.parent.rmdir()
+
+    def test_every_state_of_a_refresh(self):
+        for stop in self.STATES:
+            self.refresh(stop)
+            for name in TOGETHER:
+                self.plant(self.copy, name)
+            with self.subTest(state=stop):
+                # the plants work: the process that was told to look in the copy loads them
+                self.assertEqual(self.read(self.copy), ([], LOADED))
+
+    def test_a_planted_module_would_run_in_a_child_that_is_told_where_the_tool_is(self):
+        self.refresh(2)
+        for name in TOGETHER:
+            self.plant(self.copy, name)
+        old = "import sys; sys.path.insert(0, %r); import json, sqlite3, urllib.parse, bp.study.safety\n" % str(self.copy)
+        code = READ_ONE.replace("print(", f"datafiles._CHILD = {old!r} + datafiles._CHILD; print(")
+        self.assertEqual(self.read(self.copy, code=code), (LOADED, LOADED))
+
+    def test_nothing_of_another_folder_runs_in_the_child(self):
+        """Through the launcher, of the skill and of a copy, with the plants in the project, the target and the current
+        folder, and with an environment that points at them."""
+        self.refresh(None)
+        folders = (self.root, self.db.parent, self.here)
+        for folder in folders:
+            for name in TOGETHER[:-len(PLANTED_BYTECODE)] + ["bp/__init__.py"]:
+                self.plant(folder, name)
+        for launcher in (S.LAUNCHER, self.copy / "blueprint.py"):
+            for folder in folders:
+                for env in ({}, {"PYTHONPATH": str(folder), "PYTHONUSERBASE": str(folder)}):
+                    with self.subTest(launcher=launcher.parent.name, folder=folder.name, env=sorted(env)):
+                        done = S.run_script(launcher, ["study", "data", str(self.db.parent), "--id", "S-p", "--own",
+                                                       "--replace", "--root", str(self.root)], folder,
+                                            env=S.tool_env(PYTHONDONTWRITEBYTECODE="1", **env))
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        self.assertEqual(self.keys("data.table", "S-p"), ["t"])
+                        child, study = self.ran()
+                        self.assertEqual(child, [])
+                        self.assertEqual("sitecustomize.py" in study, bool(env))      # the plants work
+
+    def test_the_launcher_of_a_copy_with_plants(self):
+        """The launcher may refuse such a copy; when it does not, nothing of it runs in the child."""
+        for stop in (None, 2, 3):
+            self.refresh(stop)
+            for name in TOGETHER:
+                self.plant(self.copy, name)
+            with self.subTest(state=stop):
+                S.run_script(self.copy / "blueprint.py", ["study", "data", str(self.db), "--id", "S-p", "--own",
+                                                          "--replace", "--root", str(self.root)], self.here)
+                self.assertEqual(self.ran()[0], [])
+
+    def test_the_start_up_files_of_a_virtual_environment_do_not_run_in_the_child(self):
+        """A project often has one, and then Python starts from it: its .pth files and sitecustomize are the
+        project's."""
+        venv.create(self.root / ".venv", with_pip=False, symlinks=os.name != "nt")
+        python = self.root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        [site] = [self.root / ".venv" / "Lib" / "site-packages"] if os.name == "nt" \
+            else (self.root / ".venv" / "lib").glob("python*/site-packages")
+        for name in ("sitecustomize.py", "planted.pth", "json.py", "sqlite3.py"):
+            self.plant(site, name)
+        child, study = self.read(S.SCRIPTS, python=str(python))
+        self.assertEqual(child, [])
+        self.assertIn("planted.pth", study)     # the plants work (a system can have a sitecustomize that comes first)
 
 
 if __name__ == "__main__":
