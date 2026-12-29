@@ -11,8 +11,10 @@ second run changes no byte.
 
 Text goes into the plan as the behaviour has it or not at all: a behaviour whose text holds a credential, an e-mail
 address, a path of this machine, a control character, a format character that is no spelling (JOINERS) or, in its
-title or area, a line break is skipped, never rewritten. Secrets, addresses and names are looked for with every
-character removed that shows nothing (synth.bare). What is not caught is said in LIMIT_OF_NAMES:
+title or area, a line break is skipped. One thing is left out of a text, and a note says so: the direction marks
+U+200E and U+200F next to Hebrew or Arabic (_unmarked()), which editors put there. Secrets, addresses and names are
+looked for with every character removed that shows nothing (synth.bare), and in the text as it is stored and as it
+was written. What is not caught is said in LIMIT_OF_NAMES:
 "password: at least 8 characters" is a rule and not a password. The texts made by joining (the
 statement, the question) are judged as well, before and after they are cut.
 A change that would give the plan a new validation error is refused, and so is one that would put two areas into one
@@ -60,11 +62,14 @@ LIMIT_OF_NAMES = (
     "right after its name ('password is ...', '**password**: ...', 'password (admin): ...'), with full-width signs, or "
     "with accents or look-alike letters in it; and a short note such as 'Password: required' is left out as if it were "
     "one")
-# U+200C and U+200D are spelling between two letters or signs of one script that uses them. The standard library has no
-# joining data, so by block: the Arabic script, and the ten Indic blocks (Devanagari to Sinhala), 128 characters each
+# U+200C and U+200D are spelling after a letter or sign of a script that uses them, before another one of that script or
+# at the end of the word, and between a digit and such a letter. The standard library has no joining data, so by block:
+# the Arabic script, and the ten Indic blocks (Devanagari to Sinhala), 128 characters each
 JOINERS = "\u200c\u200d"
 ARABIC = ((0x600, 0x6FF), (0x750, 0x77F), (0x870, 0x8FF))
 INDIC = (0x900, 0xDFF)
+MARKS = "\u200e\u200f"  # left-to-right and right-to-left mark
+FIELDS = ("area", "title", "given", "when", "then", "mustNot")  # what goes into the plan
 # what stands for a value: {token}, ${token}, {{ token }}, <your token>; letters, _, - and spaces, so {hunter2} is one
 _AFTER = r"""(?=[\s.,;)"'`\\]|$)"""
 _ANGLED = r"<(?:[^\W\d]|[ -]){1,40}>" + _AFTER
@@ -142,37 +147,68 @@ def _named_forms(text):
     return [text, kept, synth.decode("".join(out) + kept[pos:])]
 
 
-def _script(c):
+def _script(c, classes="LM"):
     """The script of a letter or a sign on one, when words of that script are spelled with joiners, else None."""
     o = ord(c)
-    if unicodedata.category(c)[0] not in "LM":
+    if unicodedata.category(c)[0] not in classes:
         return None
     if any(a <= o <= b for a, b in ARABIC):
         return "Arabic"
     return o >> 7 if INDIC[0] <= o <= INDIC[1] else None
 
 
-def _hidden(text):
-    """Whether text holds a format character that is no spelling."""
-    for i, c in enumerate(text):
-        if unicodedata.category(c) == "Cf":
-            script = _script(text[i - 1]) if 0 < i < len(text) - 1 and c in JOINERS else None
-            if script is None or script != _script(text[i + 1]):
-                return True
+def _spelling(before, after):
+    """Whether a joiner between these two characters ("" for none) is spelling."""
+    here, there = before and _script(before), after and _script(after)
+    if here:
+        return here == there or not after or after.isspace() or unicodedata.category(after)[0] in "PSZ"
+    if there and before and unicodedata.category(before) == "Nd":
+        return before.isascii() or _script(before, "N") == there
     return False
 
 
+def _hidden(text):
+    """The format characters of text that are no spelling, as U+XXXX, each once."""
+    if text.isascii():
+        return []
+    return [f"U+{ord(c):04X}" for c in dict.fromkeys(
+        c for i, c in enumerate(text) if unicodedata.category(c) == "Cf"
+        and not (c in JOINERS and _spelling(text[i - 1:i], text[i + 1:i + 2])))]
+
+
+def _unmarked(text):
+    """(text without the direction marks whose nearest letter to the left or right is Hebrew or Arabic, those marks as
+    U+XXXX). They set the order of what stands around them on the screen and are no part of a word."""
+    if not any(m in text for m in MARKS):
+        return text, []
+    out = bytearray(len(text))
+    for places in (range(len(text)), range(len(text) - 1, -1, -1)):
+        beside = False
+        for i in places:
+            c = text[i]
+            if c.isalpha():
+                beside = c >= "\u0590" and unicodedata.name(c, "").startswith(("HEBREW", "ARABIC"))
+            elif beside and c in MARKS:
+                out[i] = 1
+    gone = sorted({f"U+{ord(c):04X}" for c, o in zip(text, out) if o})
+    return "".join(c for c, o in zip(text, out) if not o), gone
+
+
 def _cut(text, length=TEXT_MAX):
-    return text[:length].rstrip(JOINERS)
+    return text if len(text) <= length else text[:length].rstrip(JOINERS)
 
 
-def _unfit(root, *texts, made=()):
-    """Why texts may not go into the plan, or None: judged one by one, joined, as JSON writes them, and as a person
-    would read them (decoded), always without characters that show nothing. made: what was put together from
-    fields and maybe cut; a name and its value are looked for in the fields, where the end of a text is known."""
+def _unfit(root, texts, made=(), raw=()):
+    """Why texts, {field: text as it is stored}, may not go into the plan, or None: judged one by one, joined, as JSON
+    writes them, and as a person would read them (decoded), without characters that show nothing and with them. made:
+    what was put together from fields and maybe cut; a name and its value are looked for in the fields, where the end
+    of a text is known. raw: the fields as they were written."""
+    names, texts = list(texts), list(texts.values())
     fields = [safety.clean_text(synth.bare(t)) for t in texts]
     shown = fields + [safety.clean_text(synth.bare(t)) for t in made]
-    named = fields + ["\n".join(fields)]  # a value may stand in the field after its name
+    fields += [safety.clean_text(t) for t in dict.fromkeys((*texts, *raw)) if synth.bare(t) != t]
+    shown += fields[len(texts):]
+    named = fields + ["\n".join(fields[:len(texts)])]  # a value may stand in the field after its name
     named = [form for t in named for form in _named_forms(t)]
     whole = "".join(shown)  # a token may be cut in two; a name and its value are not glued to other words
     for t in dict.fromkeys((*shown, whole, " ".join(shown), *(form for t in shown for form in synth.forms(t)), *named)):
@@ -182,12 +218,14 @@ def _unfit(root, *texts, made=()):
             return "its text holds an e-mail address; remove it from behaviours.json"
     if any(map(_credential, dict.fromkeys(named))):
         return CREDENTIAL
-    if evidence.typed_path(root, "\n".join((*texts, *made, *shown))):  # typed by a person or an agent
+    if evidence.typed_path(root, "\n".join((*texts, *raw, *made, *shown))):  # typed by a person or an agent
         return "its text holds a path of this machine; remove it from behaviours.json"
     if any(synth.has_control(t, "\n\r\t") for t in (*texts, *made)):
         return "its text holds a control character; remove it from behaviours.json"
-    if any(map(_hidden, (*texts, *made))):
-        return "its text holds an invisible format character; remove it from behaviours.json"
+    odd = [f"{_some(codes)} in {name}" for name, codes in zip(names, map(_hidden, texts)) if codes]
+    odd = odd or [_some(codes) for codes in map(_hidden, made) if codes]
+    if odd:
+        return f"its text holds a format character that shows nothing: {'; '.join(odd)}; remove it from behaviours.json"
     return None
 
 
@@ -200,12 +238,13 @@ def _uncertain(f):
 
 
 def judged_items(root, study, behaviours, resolvers):
-    """(items, Judgement): per behaviour its fields, its name, `early` (why it is no input at all) and `refused` (why
-    it may not be adopted). Everything here is done before the lock."""
+    """(items, Judgement): per behaviour its fields as the plan gets them, its name, `early` (why it is no input at
+    all), `refused` (why it may not be adopted) and `note` (what was left out of its text, or None). Everything here
+    is done before the lock."""
     j = synth.judge(root, study, behaviours, resolvers)
     items, judged = [], {}
     for i, f in enumerate(j.fields):
-        early = refused = None
+        early = refused = note = None
         if f["status"] != "reviewed":
             known = f["status"] in evidence.BEHAVIOUR_STATUSES
             early = f"status is {f['status']}, not reviewed" if known else "status is not reviewed"
@@ -214,16 +253,23 @@ def judged_items(root, study, behaviours, resolvers):
         elif i in j.stale:
             refused = "all its evidence is stale or missing"
         else:
-            words = (*(f[k] for k in ("area", "title", "given", "when", "then", "mustNot") if f[k]),)
-            if words not in judged:
-                judged[words] = _unfit(root, *words, made=(_question(f), _cut(_question(f))))
-            refused = judged[words]
+            raw = tuple(f[k] for k in FIELDS)
+            clean = {k: _unmarked(v) for k, v in zip(FIELDS, raw) if v}
+            f = dict(f, **{k: text for k, (text, _) in clean.items()})
+            gone = sorted({c for _, codes in clean.values() for c in codes})
+            if gone:
+                note = (f"behaviour {j.names[i]}: left out direction marks that show nothing ({', '.join(gone)}) in "
+                        + ", ".join(k for k, (_, codes) in clean.items() if codes))
+            if raw not in judged:
+                judged[raw] = _unfit(root, {k: f[k] for k in clean}, (_question(f), _cut(_question(f))),
+                                     [v for v in raw if v])
+            refused = judged[raw]
             if not refused and any(synth.has_control(f[k]) for k in ("area", "title")):
                 refused = "its title or area holds a line break or a tab; put it on one line in behaviours.json"
             if not refused and not any(c.isascii() and c.isalnum() for c in f["area"]):
                 refused = ("its area has no letter a to z and no digit to make a feature id from; rename the area in "
                            "behaviours.json")
-        items.append({"name": j.names[i], "fields": f, "early": early, "refused": refused})
+        items.append({"name": j.names[i], "fields": f, "early": early, "refused": refused, "note": note})
     return items, j
 
 
@@ -237,6 +283,17 @@ def _same_id(items):
             name = " ".join("".join(c if c.isalnum() else " " for c in synth.bare(f["area"]).casefold()).split())
             areas.setdefault("F-" + core.slug(f["area"]), {}).setdefault(name, safety.one_line(f["area"])[:80])
     return {fid: sorted(names.values()) for fid, names in areas.items() if len(names) > 1}
+
+
+def _notes(items, clashes):
+    """What the author of the adopted items should know: marks left out of a text, and areas that differ in their
+    signs only ("C", "C++") and go into one feature."""
+    notes, areas = [i["note"] for i in items if i["note"]], {}
+    for area in (i["fields"]["area"] for i in items):
+        name = " ".join(area.casefold().replace("-", " ").replace("_", " ").split())
+        areas.setdefault("F-" + core.slug(area), {}).setdefault(name, safety.one_line(area)[:80])
+    return notes + [f"the areas {_some(sorted(names.values()))} go into one feature, {fid}"
+                    for fid, names in areas.items() if len(names) > 1 and fid not in clashes]
 
 
 # ------------------------------------------------------------------------------------------------ the change (6.13)
@@ -487,14 +544,15 @@ def command(sub, args, root):
     if wanted:
         have = {i["name"] for i in items}
         items = [i for i in items if i["name"] in wanted]
-        items += [{"name": b, "fields": None, "early": "the study has no such behaviour", "refused": None}
+        items += [{"name": b, "fields": None, "early": "the study has no such behaviour", "refused": None,
+                   "note": None}
                   for b in wanted if b not in have]
     verdicts = {}
 
     def bad_titles(fields, whole, cut):
         key = whole, tuple(f["id"] for f in fields)
         if key not in verdicts:
-            why = _unfit(root, made=(whole, cut))
+            why = _unfit(root, {}, (whole, cut))
             try:
                 if not why and j.copies.titles(fields):
                     why = ("the titles of its area, read one after another, repeat text of the studied app; reword "
@@ -524,12 +582,13 @@ def command(sub, args, root):
     taken = {i["name"] for i in items} - {s["behaviour"] for s in out["skipped"]}
     warnings = [w for w in j.warnings if w["code"] in (synth.REPEATED, synth.NOTHING)
                 or w["entry"].removeprefix(f"behaviour {sid}/") in taken]
-    emit(args, args.cmd, dict(out, warnings=warnings, written=written, refusal=refusal.code, problems=refusal.problems,
+    notes = _notes([i for i in items if i["name"] in taken], same_id)
+    emit(args, args.cmd, dict(out, warnings=warnings, notes=notes, written=written, refusal=refusal.code, problems=refusal.problems,
                               next=refusal.next, filesWithoutFeature=refusal.files, **synth.open_data(j)),
-         _lines(root, out, changed, written, refusal, j, warnings))
+         _lines(root, out, changed, written, refusal, j, warnings, notes))
 
 
-def _lines(root, out, changed, written, refusal, j, warnings):
+def _lines(root, out, changed, written, refusal, j, warnings, notes):
     def one(v):  # an existing draft is hand-edited, so its title or a criterion may be anything
         return safety.one_line(v) if isinstance(v, str) else ""
     lines = []
@@ -539,6 +598,7 @@ def _lines(root, out, changed, written, refusal, j, warnings):
                   for c in _section(f, "criteria")]
     lines += [f"unknown {u['id']}: {one(u['question'])}" for u in out["unknowns"]]
     lines += [f"skipped {s['behaviour']}: {s['reason']}" for s in out["skipped"]]
+    lines += [f"note: {n}" for n in notes]
     lines += [synth.finding_line(w) for w in warnings] + synth.open_lines(j)
     if j.compared and j.compared["excerpts"]:  # else a warning says so
         lines.append(synth.compared_line(j))

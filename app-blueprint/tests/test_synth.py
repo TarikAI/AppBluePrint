@@ -1306,6 +1306,10 @@ class TimingTest(Base):
             with self.subTest(bit):
                 self.timed(adopt._named_forms, (bit * (n // len(bit) + 1))[:n])
         self.timed(adopt._credential, "password:" + " " * n)
+        for bit in ("\u200e", "\u05d0\u200e", "\u0645\u200c", "\u0645\u200c.", "\u06f1\u200c\u0645", "\u200b"):
+            for fn in (adopt._unmarked, adopt._hidden):
+                with self.subTest(ascii(bit), fn=fn.__name__):
+                    self.timed(fn, bit * (n // len(bit.encode("utf-8"))))
 
     def test_every_scan_is_linear(self):
         excerpts = [COPY] + [("a" * n + "b" * 160)[:160] for n in range(160)]
@@ -1454,7 +1458,7 @@ class AdoptTest(Base):
                  "severity": "medium", "status": "open", "blocks": ["F-snag-list"], "evidenceFor": [self.ev],
                  "evidenceAgainst": [], "from": "S-app/B-ask"}
         twin = dict(asked, id="U-close-a-snag-2", blocks=["F-trades"], **{"from": "S-app/B-high"})
-        self.assertEqual(data, {"features": [first, second], "unknowns": [asked, twin], "skipped": [], "warnings": [], "written": True,
+        self.assertEqual(data, {"features": [first, second], "unknowns": [asked, twin], "skipped": [], "warnings": [], "notes": [], "written": True,
                                 "refusal": None, "problems": [], "next": None, "filesWithoutFeature": [],
                                 "notChecked": {}, "unknown": 1, "unreadStudies": [],
                                 "compared": {"records": 1, "excerpts": 1, "dataStrings": 0}})
@@ -1839,16 +1843,86 @@ class AdoptTest(Base):
                          (((0x600, 0x6FF), (0x750, 0x77F), (0x870, 0x8FF)), (0x900, 0xDFF)))  # as documented
         self.assertEqual([adopt._script(c) for c in "\u0620\u06ff\u0750\u077f\u08ff\u0900\u0dba\u0e01"],
                          ["Arabic"] * 5 + [0x900 >> 7, 0xD80 >> 7, None])
-        self.assertTrue(adopt._hidden("\u200c\u0645"))  # the end of a text is no neighbour of its start
+        self.assertEqual(adopt._hidden("\u200c\u0645"), ["U+200C"])  # the end of a text is no neighbour of its start
         fa = words["Persian"]
-        for text in ("a\u200cb", "\u0645\u200c", "\u200c\u0645", "\u0645\u200c \u0634", "\u0645\u200c\u200c\u0634", "\u0645\u200ca",
-                     "a\u200c\u0645", "\u0645\u200c\u0915", "\u0915\u200d\u0995", "\u0661\u200c\u0662", "\u05d0\u200c\u05d1",
-                     "\u1820\u200d\u1820", "\ufe8e\u200c\ufe8e", "\U0001f468\u200d\U0001f4bb", fa + "\u200e", "\u0645\u200b\u0634",
-                     "\u0645\u2060\u0634", "\u0915\u00ad\u0915"):
+        for text in ("\u06f1\u06f2\u200c\u0645\u0627\u0647\u0647", "12\u200c\u0645\u0627\u0647\u0647", "\u0967\u200d\u0915",  # after a digit
+                     "\u0645\u200c", "\u0645\u200c \u0634", "\u0645\u200c. \u0634", "(\u0645\u200c)", "\u0645\u200c\n\u0634",  # at a word end
+                     "\u0c15\u0c4d\u200c", "\u0d28\u0d4d\u200d \u0d15"):
             with self.subTest(ascii(text)):
-                data = self.adopt(self.beh(then="x " + text))
-                self.assertIn("invisible format character", data["skipped"][0]["reason"])
+                data = self.adopt(self.beh(title=text.replace("\n", " "), then=text))
+                self.assertEqual((data["skipped"], data["notes"]), ([], []))
+                self.assertEqual(data["features"][0]["criteria"][0]["expected"], text)
+                self.assertTrue(data["features"][0]["statement"].endswith(text.replace("\n", " ")))  # not cut: whole
+        for text, code in (("a\u200cb", "200C"), ("\u200c\u0645", "200C"), ("\u0645 \u200c\u0645", "200C"),
+                           ("\u0645\u200c\u200c\u0634", "200C"), ("\u0645\u200ca", "200C"), ("\u0645\u200c5", "200C"),
+                           ("a\u200c", "200C"), ("5\u200c", "200C"), ("5\u200ca", "200C"), ("\u0661\u200c\u0662", "200C"),
+                           ("\u06f1\u200c\u0915", "200C"), ("\u0967\u200d\u0645", "200D"), ("\u00b2\u200d\u0645", "200D"),
+                           ("a\u200c\u0645", "200C"), ("\u0645\u200c\u0915", "200C"), ("\u0915\u200d\u0995", "200D"),
+                           ("\u05d0\u200c\u05d1", "200C"), ("\u1820\u200d\u1820", "200D"), ("\ufe8e\u200c\ufe8e", "200C"),
+                           ("\U0001f468\u200d\U0001f4bb", "200D"), ("\u0645\u200b\u0634", "200B"), ("\u0645\u2060\u0634", "2060"),
+                           ("\u0915\u00ad\u0915", "00AD"), ("\u0645\u061c\u0634", "061C"), ("\u0645 \U000e0041", "E0041")):
+            with self.subTest(ascii(text)):
+                for field in ("then", "title"):
+                    data = self.adopt(self.beh(**{field: "x " + text}), write=True)
+                    self.assertEqual(data["skipped"][0]["reason"], "its text holds a format character that shows nothing: "
+                                     f"U+{code} in {field}; remove it from behaviours.json")
+        data = self.adopt(self.beh(given="a\u200bb\u200b", then="".join(f"x{chr(c)}" for c in range(0x2060, 0x2065)) + "\u00ad"))
+        self.assertIn("U+200B in given; U+2060, U+2061, U+2062, U+2063, U+2064 and 1 more in then; remove",
+                      data["skipped"][0]["reason"])
+        self.assertNotIn("features", self.read_plan())
         self.seed_text(fa)
+
+    def test_direction_marks_beside_hebrew_and_arabic_are_removed_with_a_note(self):
+        he, ar = "\u05e9\u05dc\u05d5\u05dd", "\u0645\u0631\u062d\u0628\u0627"
+        for word in (he, ar):
+            for text, clean in ((f"{word}\u200e", word), (f"\u200f{word}", word), (f"{word}!\u200f", word + "!"),
+                                (f"{word} (\u200e12\u200e) PDF", f"{word} (12) PDF"), (f"PDF\u200f, {word}", f"PDF, {word}"),
+                                (f"{word}\u05b0\u200e\u200f", word + "\u05b0")):
+                with self.subTest(ascii(text)):
+                    fields = {k: text for k in ("title", "given", "when", "then", "mustNot")}
+                    data = self.adopt(self.beh(area="snags " + text, **fields))
+                    self.assertEqual(data["skipped"], [])
+                    f = data["features"][0]
+                    self.assertEqual((f["title"], f["statement"]), ("Snags " + clean, "Learned from study S-app: " + clean))
+                    c = f["criteria"][0]
+                    self.assertEqual([c[k] for k in ("scenario", "action", "expected", "mustNot")], [clean] * 4)
+                    self.assertEqual(len(data["notes"]), 1)
+                    self.assertRegex(data["notes"][0], r"^behaviour B-one: left out direction marks that show nothing \(U\+200[EF]"
+                                     r"(, U\+200F)?\) in area, title, given, when, then, mustNot$")
+        for text in ("a\u200eb", "\u200fabc", "12\u200e", f"{he} abc\u200edef", f"{he} abc\u200e", "\u0915\u200e"):
+            with self.subTest(ascii(text)):
+                data = self.adopt(self.beh(then=text))
+                self.assertRegex(data["skipped"][0]["reason"], r"U\+200[EF] in then")
+                self.assertEqual(data["notes"], [])
+        data = self.adopt(self.beh(then=f"\u0645\u200c\u200e {ar}"))  # a joiner is judged in the text as it is stored
+        self.assertEqual(data["features"][0]["criteria"][0]["expected"], f"\u0645\u200c {ar}")
+        self.assertIn("U+200C", self.adopt(self.beh(then=f"{ar} \u200f\u200c{ar}"))["skipped"][0]["reason"])
+        # what is stored is judged, and what was written
+        key, slash = FT.SECRETS["aws-key"], chr(92)
+        for text, why in ((f"{he} \u200e{key}", "credential"), (f"{he}\u200e{key}", "credential"), (f"{he}\u200e password\u200f: hunter2", "credential"),
+                          (f"{he}\u200eC:{slash}Users{slash}x", "path of this machine"),
+                          (f"{he} \u200ejane.doe\u200e" + "@" + "acme.example.com", "e-mail")):
+            with self.subTest(ascii(text)):
+                self.assertIn(why, self.adopt(self.beh(then=text), write=True)["skipped"][0]["reason"])
+        self.assertNotIn("features", self.read_plan())
+        text = " ".join([he] * 12)
+        self.ev = self.make([fact("note.x", "k", excerpt=text)], replace=True)["note.x", "k"]
+        self.assertIn("behaviour-copied-text", self.adopt(self.beh(then="\u200f".join(text)))["skipped"][0]["reason"])
+        self.write(self.beh(then=he + "\u200e"), self.beh("B-two", status="candidate", then=he + "\u200e"))
+        said = self.run_cmd("adopt", json=False)[1]
+        self.assertIn("note: behaviour B-one: left out direction marks that show nothing (U+200E) in then\n", said)
+        self.assertNotIn("behaviour B-two: left", said)
+        self.assertTrue(self.adopt(write=True)["written"])
+        self.assertEqual(self.read_plan()["features"][0]["criteria"][0]["expected"], he)
+        self.assertEqual(self.adopt(write=True)["notes"], [])  # already adopted: nothing is changed
+
+    def test_areas_that_become_one_feature_are_named(self):
+        data = self.adopt(self.beh("B-1", area="C"), self.beh("B-2", area="C++"), self.beh("B-3", area="C#"), self.beh("B-4", area="x y"),
+                          self.beh("B-5", area="X  Y"), self.beh("B-6", area="C%", status="candidate"))
+        self.assertEqual((data["refusal"], len(data["features"])), (None, 2))
+        self.assertEqual(data["notes"], ["the areas C, C#, C++ go into one feature, F-c"])
+        self.assertIn("note: the areas C, C#, C++ go into one feature, F-c\n", self.run_cmd("adopt", json=False)[1])
+        self.assertEqual(self.adopt(behaviour=["B-1", "B-4"])["notes"], [])
 
     def seed_text(self, fa):
         """What is cut never ends in a joiner, and a joiner makes no other area and hides no copy."""
@@ -1880,13 +1954,13 @@ class AdoptTest(Base):
         for field in ("area", "title", "given", "when", "then", "mustNot"):
             for c in "\u202e\u200b\u2066\u00ad\ufeff":
                 data = self.adopt(self.beh(**{field: f"Log{c} it"}))
-                self.assertIn("invisible format character", data["skipped"][0]["reason"], (field, ascii(c)))
+                self.assertIn(f"U+{ord(c):04X} in {field}", data["skipped"][0]["reason"], (field, ascii(c)))
 
     def test_text_is_judged_raw_and_as_json_writes_it(self):
         for json_only in (True, False):
             with mock.patch.object(safety, "scrub", lambda t, j=json_only: (t, {"x": 1} if t[:1] == '"' and j or
                                                                             t[:1] != '"' and not j else {})):
-                self.assertIn("credential", adopt._unfit(self.root, "abc"))
+                self.assertIn("credential", adopt._unfit(self.root, {"then": "abc"}))
 
     def test_joined_titles_are_judged(self):
         """Neighbours in the file may belong to other areas; the statement joins titles of one area."""
@@ -1903,12 +1977,12 @@ class AdoptTest(Base):
         self.plan()
         long = [self.beh("B-0", title="t" * 230), parts[0], parts[1], parts[2]]
         self.assertEqual([f["id"] for f in self.adopt(*long)["features"]], ["F-other"])  # judged before the cut
-        with mock.patch.object(adopt, "_unfit", lambda root, *t, made=(): "cut" if any(
+        with mock.patch.object(adopt, "_unfit", lambda root, fields, made=(), raw=(): "cut" if any(
                 len(x) == 300 - len("Learned from study S-app: ") for x in made) else None):
             data = self.adopt(self.beh("B-0", title="t" * 280), self.beh("B-1"))  # and after it
             self.assertEqual({s["reason"] for s in data["skipped"]}, {"cut"})
         key = FT.SECRETS["slack"]
-        self.assertTrue(adopt._unfit(self.root, "a", key))
+        self.assertTrue(adopt._unfit(self.root, {"title": "a", "then": key}))
 
     def test_unknown_ids_fit_2_2(self):
         taken, suffix = {"U-a", "U-a-2"}, {}
