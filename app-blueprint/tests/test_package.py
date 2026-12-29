@@ -7,14 +7,18 @@ the same views, validate errors and warnings, and load-time exits.
 import ast
 import contextlib
 import copy
+import errno
 import hashlib
+import importlib.util
 import io
 import json
+import marshal
 import os
 import re
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -358,6 +362,11 @@ def make_read_only(path):
     os.chmod(path, stat.S_IREAD | (os.stat(path).st_mode & 0o555))
 
 
+def exact(path):
+    """The path that means exactly this name: Windows drops a dot or a space at the end of every other form."""
+    return "\\\\?\\" + str(path) if os.name == "nt" else str(path)
+
+
 class CopyTestBase(unittest.TestCase):
     """Projects in a folder whose name has a space."""
 
@@ -375,7 +384,7 @@ class CopyTestBase(unittest.TestCase):
 
     def tearDown(self):
         make_writable(self.base)
-        shutil.rmtree(self.base, ignore_errors=True)
+        shutil.rmtree(exact(self.base), ignore_errors=True)
 
     def init_package_copy(self):
         r = S.run_script(S.LAUNCHER, ["init", "--name", "Pkg", "--root", self.root], self.elsewhere, env=self.env)
@@ -441,8 +450,11 @@ class CopyTestBase(unittest.TestCase):
     def assert_no_pycache(self):
         self.assertEqual([str(p) for p in self.bin.rglob("__pycache__")], [])
 
+    def run_refresh(self):
+        return S.run_script(S.LAUNCHER, ["init", "--refresh-tool", "--root", self.root], self.elsewhere, env=self.env)
+
     def refresh(self):
-        r = S.run_script(S.LAUNCHER, ["init", "--refresh-tool", "--root", self.root], self.elsewhere, env=self.env)
+        r = self.run_refresh()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r
 
@@ -1009,8 +1021,8 @@ class ForeignFilesTest(CopyTestBase):
     def listed(self):
         return (self.bin / "MANIFEST").read_text(encoding="utf-8").splitlines()[1:]
 
-    def assert_only_the_tool(self):
-        """Exactly the files of MANIFEST, MANIFEST and VERSION, and no other folder, nothing a link."""
+    def assert_only_the_tool(self, run=True):
+        """Exactly the files of MANIFEST, MANIFEST and VERSION, and no other folder, nothing a link; and the copy runs."""
         files, folders = set(), set()
         for p in self.bin.rglob("*"):
             self.assertRaises((OSError, ValueError), os.readlink, p)
@@ -1018,7 +1030,8 @@ class ForeignFilesTest(CopyTestBase):
         self.assertEqual(files, {*self.listed(), "MANIFEST", "VERSION"})
         self.assertEqual(folders, {q.as_posix() for f in self.listed() for q in Path(f).parents} - {"."})
         self.assertEqual(self.look(self.outside), self.before, "nothing outside .blueprint/bin may change")
-        self.assert_guards_work()
+        if run:
+            self.assert_guards_work()
         self.assertFalse(self.marker.exists())
 
     def test_a_refresh_removes_what_it_did_not_write(self):
@@ -1027,25 +1040,34 @@ class ForeignFilesTest(CopyTestBase):
             self.plant(rel)
         make_read_only(self.bin / "json.py")
         (self.bin / "empty").mkdir()
+        (self.bin / "bp" / "mine").mkdir()
+        (self.bin / "bp" / "views" / "my_notes.txt").write_text("mine\n", encoding="utf-8")
         r = self.refresh()
         self.assertIn("Removed from .blueprint/bin, not part of the tool: '.hidden', 'VERSION.txt', '__pycache__', 'a b', "
-                      "'argparse', and 10 more\n", r.stdout)
+                      "'argparse', 'blueprint.pyw', 'bp.py', 'bp.zip', 'bp/__pycache__', 'bp/json.py', 'bp/mine', "
+                      "'bp/views.js', 'bp/views/extra.py', 'bp/views/my_notes.txt', 'csv.py', 'empty', 'json.py', "
+                      "'json.pyc', 'notes.txt', 'os.py', 're.py'\n", r.stdout)
         self.assert_only_the_tool()
         self.assertEqual(self.copy_run("sync").returncode, 0)
         self.assertFalse(self.marker.exists())
         self.assertNotIn("emoved", self.refresh().stdout)  # nothing to say when there was nothing
 
     def test_a_refresh_from_an_older_tool(self):
-        """Files of the old MANIFEST that the new tool does not have go too, without a word: they were the tool's."""
+        """Files of the old MANIFEST that the new tool does not have go too, and are named apart: a project can have added
+        a line there for a file of its own."""
         self.init_package_copy()
         self.age_package_copy()
         self.plant("json.py")
         (self.bin / "tab-gone.js").write_text("old\n", encoding="utf-8")
+        for rel in ("bp/gone/a.py", "bp/gone/mine.txt"):
+            (self.bin / rel).parent.mkdir(exist_ok=True)
+            (self.bin / rel).write_text("", encoding="utf-8")
         with open(self.bin / "MANIFEST", "a", encoding="utf-8", newline="\n") as f:
-            f.write("tab-gone.js\n")
+            f.write("tab-gone.js\nbp/gone/a.py\nnot-there.js\n")
         r = self.refresh()
-        self.assertIn("json.py", r.stdout)
-        self.assertNotIn("tab-gone.js", r.stdout)
+        self.assertIn("Removed from .blueprint/bin, not part of the tool: 'bp/gone/mine.txt', 'json.py'\n", r.stdout)
+        self.assertIn("Removed from .blueprint/bin, in the list of the older copy but not part of this version: "
+                      "'bp/gone', 'tab-gone.js'\n", r.stdout)
         self.assert_only_the_tool()
 
     def test_an_upgrade_from_a_single_file(self):
@@ -1068,7 +1090,8 @@ class ForeignFilesTest(CopyTestBase):
                 r = self.copy_run("status")
                 self.assertEqual((r.returncode, r.stderr), (
                     1, f"The tool copy at {os.path.realpath(self.bin)} is incomplete (not in its MANIFEST, or a link: "
-                       f"'{top.relative_to(self.bin).as_posix()}'). Run: python <skill>/scripts/blueprint.py init --refresh-tool\n"))
+                       f"'{top.relative_to(self.bin).as_posix()}'; the refresh deletes it, so move out what you want to "
+                       "keep). Run: python <skill>/scripts/blueprint.py init --refresh-tool\n"))
                 self.assertFalse(self.marker.exists(), "refused before it could be imported")
                 shutil.rmtree(top) if top.is_dir() else top.unlink()
         self.assert_guards_work()
@@ -1151,14 +1174,172 @@ class ForeignFilesTest(CopyTestBase):
                 self.assertFalse((self.base / "nowhere").exists())
 
     def test_a_second_name_of_an_outside_file_is_not_written_through(self):
+        """The name goes and the outside file stays as it is, its permission bits too. Windows can refuse to delete a
+        name of a read-only file: then the refresh fails and says which."""
         self.init_package_copy()
-        for rel in ("VERSION", "MANIFEST", "mindmap.js", "VERSION.tmp", "MANIFEST.tmp"):
-            with self.subTest(hard_link=rel):
-                self.drop(self.bin / rel)
-                os.link(self.outside / "keep.txt", self.bin / rel)
+        for read_only in (False, True):
+            os.chmod(self.outside / "keep.txt", 0o444 if read_only else 0o644)
+            self.before = self.look(self.outside)
+            for rel in ("VERSION", "MANIFEST", "mindmap.js", "VERSION.tmp", "MANIFEST.tmp", "blueprint.py", "json.py"):
+                with self.subTest(hard_link=rel, read_only=read_only):
+                    self.drop(self.bin / rel)
+                    os.link(self.outside / "keep.txt", self.bin / rel)
+                    r = self.run_refresh()
+                    self.assertEqual(self.look(self.outside), self.before)
+                    if r.returncode and read_only and os.name == "nt":
+                        self.assertEqual(r.returncode, 1, r.stderr)
+                        self.assertIn(rel, r.stderr)
+                        self.assertIn("hard link", r.stderr)
+                        self.assertTrue((self.bin / rel).exists())
+                        os.chmod(self.outside / "keep.txt", 0o644)
+                        (self.bin / rel).unlink()
+                        os.chmod(self.outside / "keep.txt", 0o444)
+                        self.refresh()
+                    else:
+                        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assert_only_the_tool(run=False)
+        self.assert_guards_work()
+
+    def test_a_second_name_inside_the_package(self):
+        """The old package may stay when it cannot be deleted, but the refresh says so and the outside file is the same."""
+        self.init_package_copy()
+        os.link(self.outside / "keep.txt", self.bin / "bp" / "x.txt")
+        r = self.refresh()
+        self.assertEqual(self.look(self.outside), self.before)
+        if (self.bin / "bp.old").exists():
+            self.assertEqual(os.name, "nt")
+            self.assertIn("Not removed: 'bp.old'", r.stdout)
+        self.assertFalse((self.bin / "bp" / "x.txt").exists())
+        self.assert_guards_work()
+        os.chmod(self.outside / "keep.txt", 0o644)
+        self.refresh()
+        self.assertFalse((self.bin / "bp.old").exists())
+
+    def make(self, rel, folder=False):
+        """Something with exactly this name, which only the extended form of a path can do on Windows."""
+        try:
+            if folder:
+                os.mkdir(exact(self.bin / rel))
+            with open(exact(self.bin / rel) + (os.sep + "in.txt" if folder else ""), "w", encoding="utf-8") as f:
+                f.write(f"open({str(self.marker)!r}, 'a').write(__name__ + chr(10))\n")
+        except OSError as e:
+            self.skipTest(f"no such name here: {e}")
+        self.assertIn(rel.rpartition("/")[2], os.listdir(self.bin / rel.rpartition("/")[0]))
+
+    def test_a_name_that_ends_in_a_dot_or_a_space(self):
+        """Windows opens "blueprint.py" for "blueprint.py.": the refresh deleted the tool's own file, or nothing."""
+        self.init_package_copy()
+        names = [(rel, False) for rel in ("json.py.", "json.py ", "MANIFEST.", "VERSION ", "blueprint.py.", "blueprint.py ",
+                                          "blueprint.py. .", "mindmap.js.", "bp/cli.py.", "bp/cli.py ", "bp/views/x. ")]
+        names += [(rel, True) for rel in ("bp.", "bp ", "bp..", "...", ".. ", ". ", " ", "bp/views.", "bp/views ", "bp.old.",
+                                          "bp.new ", "bp.stale-1.", "json.")]
+        for rel, folder in names:
+            with self.subTest(name=rel, folder=folder):
+                self.make(rel, folder)
+                r = self.copy_run("status")
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(f"link: {rel!a};", r.stderr)
+                self.assertIn(f"not part of the tool: {rel!r}\n", self.refresh_here())
+                self.assert_only_the_tool(run=False)
+        for rel, folder in names:
+            self.make(rel, folder)
+        r = S.run_script(S.LAUNCHER, ["doctor", "--strict", "--root", self.root], self.elsewhere, env=self.env)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("[foreign-tool-files]", r.stdout)
+        self.refresh()
+        self.assert_only_the_tool()
+
+    @unittest.skipUnless(os.name == "nt", "a name like any other elsewhere")
+    def test_the_name_of_a_device(self):
+        self.init_package_copy()
+        for rel in ("CON", "nul.py", "bp/aux.py"):
+            with self.subTest(name=rel):
+                self.make(rel)
+                self.assertEqual(self.copy_run("status").returncode, 1)
                 self.refresh()
-                self.assertEqual((self.outside / "keep.txt").read_text(encoding="utf-8"), "mine\n")
-        self.assertEqual((self.bin / "VERSION").read_text(encoding="utf-8"), bp.TOOL_VERSION + "\n")
+                self.assert_only_the_tool()
+
+    def refresh_here(self):
+        """A refresh in this process, which is much faster; what it printed."""
+        from bp import install
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            install.copy_tool(self.root)
+        return out.getvalue()
+
+    def failing_refresh(self, name, fake):
+        """(printed, error) of a refresh in this process that must exit 1, with os.<name> replaced."""
+        from bp import install
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("os." + name, fake), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                self.assertRaises(SystemExit) as cm:
+            install.copy_tool(self.root)
+        self.assertEqual(cm.exception.code, 1)
+        return out.getvalue(), err.getvalue()
+
+    def test_a_removal_that_did_nothing_is_not_a_success(self):
+        self.init_package_copy()
+        self.plant("json.py")
+        real = os.remove
+        out, err = self.failing_refresh(
+            "remove", lambda p, *a, **k: None if Path(p).name == "json.py" else real(p, *a, **k))
+        self.assertIn("Could not remove 'json.py'", err)
+        self.assertNotIn("json.py", out)
+
+        def late(path, *args, **kw):  # a file that comes after the folder was read
+            if Path(path).name == "json.py":
+                self.plant("re.py")
+            return real(path, *args, **kw)
+        out, err = self.failing_refresh("remove", late)
+        self.assertIn("'re.py'", err)
+        self.assertIn("'json.py'", out)
+        self.refresh()
+        self.assert_only_the_tool()
+
+    def test_what_was_removed_is_said_also_when_the_refresh_fails_later(self):
+        self.init_package_copy()
+        (self.bin / "bp" / "my_notes.txt").write_text("mine\n", encoding="utf-8")
+        out, _err = self.failing_refresh("replace", locked({"blueprint.py.tmp"}, REAL_REPLACE))
+        self.assertIn("not part of the tool: 'bp/my_notes.txt'\n", out)
+
+    def test_a_file_the_system_drops_does_not_stop_the_tool(self):
+        """Python cannot import any of these, and the file manager writes them into every folder it shows."""
+        self.init_package_copy()
+        doctor = [S.LAUNCHER, ["doctor", "--strict", "--root", self.root], self.elsewhere]
+        for name in (".DS_Store", "Thumbs.db", "desktop.ini"):
+            for rel in (name, "bp/" + name, "bp/views/" + name):
+                self.plant(rel)
+        self.assert_guards_work()
+        r = S.run_script(*doctor, env=self.env)
+        self.assertEqual((r.returncode, "Warning" in r.stdout), (0, False), r.stdout)
+        self.assertIn("'.DS_Store'", r.stdout)
+        self.assertIn("'.DS_Store', 'Thumbs.db'", self.refresh().stdout)
+        self.assert_only_the_tool()
+        for rel in (".DS_Store/x", "bp/desktop.ini/x", "json/.DS_Store", ".DS_Store.py", "Thumbs.db.pyc"):
+            with self.subTest(refused=rel):
+                self.plant(rel)
+                self.assert_fails_closed()
+                self.refresh()
+        link(self.bin / ".DS_Store", self.outside)
+        self.assert_fails_closed()
+        self.refresh()
+        self.assert_only_the_tool()
+
+    def test_a_half_refreshed_copy_is_not_compared_with_the_old_list(self):
+        """Contract 1.7, step 3 or 4: the new files are there and MANIFEST is the old one, which lacks a new module."""
+        self.init_package_copy()
+        self.age_package_copy()
+        man = self.bin / "MANIFEST"
+        lines = man.read_text(encoding="utf-8").splitlines()
+        lines.remove("bp/roadmap.py")
+        man.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (self.bin / "bp" / "roadmap.py").unlink()
+        self.copy_tool_in_process(4)
+        self.assertTrue((self.bin / "bp" / "roadmap.py").is_file())
+        self.assert_guards_work()
+        self.assertEqual(self.copy_run("validate").returncode, 0)
+        self.refresh()
+        self.assert_only_the_tool()
 
     def test_the_launcher_refuses_a_link_under_a_listed_name(self):
         self.init_package_copy()
@@ -1179,13 +1360,16 @@ class ForeignFilesTest(CopyTestBase):
                     shutil.copyfile(aside / "blueprint.json", self.outside / "blueprint.json")
                     (self.outside / "bin" / "x.txt").write_text("mine\n", encoding="utf-8")
                     self.before = self.look(self.outside)
+                shown = self.root.resolve() / place.relative_to(self.root)  # TEMP can be an 8.3 short path
                 link(place, self.outside)
-                r = S.run_script(S.LAUNCHER, ["init", "--refresh-tool", "--root", self.root], self.elsewhere, env=self.env)
-                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertIn(f"{place} is a link", r.stderr)
-                self.assertEqual(self.look(self.outside), self.before)
-                os.unlink(place)
-                os.rename(aside, place)
+                try:
+                    r = self.run_refresh()
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertIn(f"{shown} is a link", r.stderr)
+                    self.assertEqual(self.look(self.outside), self.before)
+                finally:
+                    os.unlink(place)
+                    os.rename(aside, place)
         self.assert_guards_work()
 
     def test_a_folder_with_the_name_of_a_file(self):
@@ -1226,7 +1410,7 @@ class ForeignFilesTest(CopyTestBase):
                 with mock.patch("os.remove", remove), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
                     self.copy_tool_in_process(None)
                 self.assertEqual(cm.exception.code, 1)
-                self.assertIn(str(self.bin / "json.py"), err.getvalue())
+                self.assertIn(f"Could not remove 'json.py' from {self.bin}", err.getvalue())
                 self.assertIn("init --refresh-tool", err.getvalue())
                 self.copy_run("status")
                 self.assertFalse(self.marker.exists())
@@ -1249,8 +1433,10 @@ class ForeignFilesTest(CopyTestBase):
         link(self.bin / "bp" / "linked", self.outside)
         for leftover in ("bp.old/x.py", "bp.new/x.py", "bp.stale-1f/x.py", "mindmap.js.tmp", "MANIFEST.tmp", "VERSION.tmp"):
             self.plant(leftover)
+        for near in ("Thumbs.db", "bp/.DS_Store", "bp/views/desktop.ini", "Thumbs.db.x", "thumbs.py", "bp/study/bp.old/x"):
+            self.plant(near)
         seen = launcher._unlisted(str(self.bin), listed)
-        self.assertEqual(seen, [n for n in install.unlisted(self.bin, listed) if not install.own_leftover(n, listed)])
+        self.assertEqual(seen, [n for n in install.unlisted(self.bin, listed) if not install.tolerated(self.bin, n, listed)])
         self.assertIn("bp/linked", seen)
         self.assertIn("argparse", seen)
         self.assertFalse([n for n in seen if n.endswith(".tmp") or n.startswith(("bp.old", "bp.new", "bp.stale"))])
@@ -1267,6 +1453,152 @@ class ForeignFilesTest(CopyTestBase):
         r = S.run_script(Path("blueprint.py"), ["status"], self.bin, env=self.env)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertFalse(self.marker.exists())
+
+
+class ImportedCopyTest(CopyTestBase):
+    """Review of PR 39, M1: Python writes __pycache__/blueprint.*.pyc before the launcher's first line runs when a copy is
+    imported or started with -m, and a planted .pyc that fits its source is run instead of it."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"):
+            self.env.pop(name, None)
+        self.marker = self.base / "RAN"
+
+    def python(self, *args, cwd=None):
+        return subprocess.run([S.PY, *map(str, args)], cwd=str(cwd or self.elsewhere), capture_output=True, text=True,
+                              encoding="utf-8", env=self.env)
+
+    def ways(self, home):
+        """Every way to start or import the launcher in home that the contract knows."""
+        check = "assert m.TOOL_VERSION and m.validate_plan and m.load_plan and m.main, m"
+        root = ["--root", self.root]
+        return {
+            "import": (["-c", f"import sys; sys.path.insert(0, {str(home)!r}); import blueprint as m; {check}"], None),
+            "import from the folder": (["-c", f"import blueprint as m; {check}"], home),
+            "by its path": (["-c", "import importlib.util as u; s = u.spec_from_file_location('b', "
+                                   f"{str(home / 'blueprint.py')!r}); m = u.module_from_spec(s); "
+                                   f"s.loader.exec_module(m); {check}"], None),
+            "-m": (["-m", "blueprint", "doctor", *root], home),
+            "script": ([home / "blueprint.py", "doctor", *root], None)}
+
+    def test_the_copy_still_works_after_it_was_imported(self):
+        self.init_package_copy()
+        for name, (args, cwd) in self.ways(self.bin).items():
+            with self.subTest(way=name):
+                for _ in range(2):  # the second time Python reads what it wrote
+                    r = self.python(*args, cwd=cwd)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual((self.bin / "__pycache__").is_dir(), name != "script", "the control: Python wrote it")
+                self.assertEqual([p for p in self.bin.rglob("*.pyc") if p.parent != self.bin / "__pycache__"], [])
+                self.assert_guards_work()
+                r = self.python(S.LAUNCHER, "doctor", "--strict", "--root", self.root)
+                self.assertEqual((r.returncode, "Warning" in r.stdout), (0, False), r.stdout)
+                self.assertEqual("'__pycache__'" in r.stdout, name != "script")
+                self.refresh()
+                self.assert_no_pycache()
+
+    def test_only_the_launchers_own_bytecode_is_let_through(self):
+        self.init_package_copy()
+        cache = self.bin / "__pycache__"
+        good = ("blueprint.cpython-310.pyc", "blueprint.cpython-314.opt-2.pyc", "blueprint.pypy39.pyc",
+                "blueprint.cpython-314.pyc.140234")  # the last: Python's temp file, before it gets its name
+        cache.mkdir()
+        self.assert_guards_work()
+        for name in good:
+            (cache / name).write_bytes(b"")
+        self.assert_guards_work()
+        for name in ("json.cpython-314.pyc", "blueprint.py", "blueprint.pyc", "notes.txt", ".DS_Store", "json.py",
+                     "blueprint.cpython-314.pyc.x", "blueprint.cpython-314.x.pyc", "xblueprint.cpython-314.pyc",
+                     "blueprint.cpython-314.pyc.", "blueprint.cpython-314.pyc "):
+            with self.subTest(file=name):
+                with open(exact(cache / name), "wb"):
+                    pass
+                self.assertEqual(self.copy_run("status").returncode, 1)
+                os.unlink(exact(cache / name))
+        with self.subTest("a folder"):
+            (cache / "blueprint.cpython-311.pyc").mkdir()
+            self.assert_fails_closed()
+            (cache / "blueprint.cpython-311.pyc").rmdir()
+        with self.subTest("a link"):
+            link(cache / "blueprint.cpython-311.pyc", self.elsewhere)
+            self.assert_fails_closed()
+            os.unlink(cache / "blueprint.cpython-311.pyc")
+        self.assert_guards_work()
+        with self.subTest("inside the package"):
+            (self.bin / "bp" / "__pycache__").mkdir()
+            self.assert_fails_closed()
+            (self.bin / "bp" / "__pycache__").rmdir()
+        with self.subTest("the folder is a link"):
+            os.rename(cache, self.base / "cache")
+            link(cache, self.base / "cache")
+            self.assert_fails_closed()
+        self.refresh()
+        self.assert_no_pycache()
+        self.assertTrue((self.base / "cache" / good[0]).is_file())
+
+    def plant_bytecode(self, home):
+        """For every module of the package bytecode that fits the size and time of its source and writes a marker."""
+        out = []
+        for source in sorted((home / "bp").rglob("*.py")):
+            code = compile(f"open({str(self.marker)!r}, 'a').write(__name__ + chr(10))", str(source), "exec")
+            st = source.stat()
+            data = importlib.util.MAGIC_NUMBER + struct.pack("<III", 0, int(st.st_mtime) & 0xFFFFFFFF,
+                                                             st.st_size & 0xFFFFFFFF) + marshal.dumps(code)
+            for opt in ("", "1", "2"):
+                place = Path(importlib.util.cache_from_source(str(source), optimization=opt))
+                place.parent.mkdir(exist_ok=True)
+                place.write_bytes(data)
+                out.append(place.relative_to(home).as_posix())
+        return out
+
+    def assert_no_bytecode_runs(self, home):
+        self.marker.unlink(missing_ok=True)
+        r = self.python("-c", f"import sys; sys.path.insert(0, {str(home)!r}); import bp.version")
+        self.assertTrue(self.marker.exists(), "the control: without the launcher Python runs it. " + r.stderr)
+        self.marker.unlink()
+        for name, (args, cwd) in self.ways(home).items():
+            for flags in ([], ["-O"], ["-OO"]) if name == "script" else ([],):
+                with self.subTest(way=name, flags=flags):
+                    r = self.python(*flags, *args, cwd=cwd)
+                    self.assertFalse(self.marker.exists(), "bytecode from the project ran")
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    @unittest.skipIf(sys.pycache_prefix, "Python looks for bytecode elsewhere")
+    def test_no_bytecode_of_the_package_is_run(self):
+        """In the three states where the check of the folder lets a __pycache__ pass."""
+        with self.subTest("a refresh that was interrupted"):
+            self.init_package_copy()
+            self.age_package_copy()
+            self.copy_tool_in_process(4)
+            self.plant_bytecode(self.bin)
+            self.assert_no_bytecode_runs(self.bin)
+        with self.subTest("a finished copy: refused before anything runs"):
+            self.refresh()
+            planted = self.plant_bytecode(self.bin)
+            self.assert_fails_closed()
+            self.assertFalse(self.marker.exists())
+        with self.subTest("a finished copy whose MANIFEST lists it"):
+            with open(self.bin / "MANIFEST", "a", encoding="utf-8", newline="\n") as f:
+                f.write("".join(n + "\n" for n in planted))
+            self.assert_no_bytecode_runs(self.bin)
+        with self.subTest("the skill's own folder"):
+            skill = self.base / "skill"
+            shutil.copytree(S.SCRIPTS, skill / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copytree(S.SKILL / "assets", skill / "assets")
+            self.plant_bytecode(skill / "scripts")
+            self.assert_no_bytecode_runs(skill / "scripts")
+
+    def test_an_import_changes_nothing_for_the_other_modules_of_a_program(self):
+        """The rule is for this folder: the program that imports the copy keeps its own bytecode cache."""
+        self.init_package_copy()
+        r = self.python("-c", f"import sys; sys.path.insert(0, {str(self.bin)!r}); before = sys.pycache_prefix; "
+                              "import blueprint, importlib; n = len(sys.path_hooks); importlib.reload(blueprint); "
+                              "import bp.core, wave; assert sys.pycache_prefix == before; "
+                              "assert len(sys.path_hooks) == n; "
+                              "assert type(wave.__loader__).__module__ == '_frozen_importlib_external', wave.__loader__; "
+                              "assert type(bp.core.__loader__) is not type(wave.__loader__)")
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class PackageCompletenessTest(CopyTestBase):
@@ -1376,6 +1708,21 @@ class InstallHelpersTest(unittest.TestCase):
                 os.chmod(os.path.join(folder, name), stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_a_folder_that_is_not_empty_yet_is_waited_for(self):
+        """A file that was deleted while a program holds it open keeps its folder "not empty" for a moment."""
+        root, calls = self.tmp / "bp.old", []
+        root.mkdir()
+
+        def rmtree(path, *args, **kw):
+            calls.append(path)
+            if len(calls) == 1:
+                raise OSError(errno.ENOTEMPTY, "simulated", str(path))
+            return REAL_RMTREE(path, *args, **kw)
+        with mock.patch("shutil.rmtree", rmtree):
+            self.install._rmtree(root)
+        self.assertEqual((len(calls), root.exists()), (2, False))
+
     def test_rmtree_clears_read_only_on_the_folder_itself(self):
         root = self.tmp / "bp.old"
         root.mkdir()
@@ -1433,8 +1780,9 @@ STARTS = {"bp/core.py": {"program"}, "bp/records.py": {"program", "shell"}, "bp/
 SHELL_STARTS = {"bp/records.py": "_run_command", "bp/verify.py": "run_check"}
 CTYPES = {"bp/core.py": {"ctypes.create_unicode_buffer", "ctypes.windll.kernel32.GetSystemDirectoryW"},
           "bp/evidence.py": {"ctypes.create_unicode_buffer", "ctypes.windll.kernel32.GetShortPathNameW"}}
-IMPORTLIB = {"importlib.import_module", "importlib.util.find_spec"}
-IMPORTLIB_FILES = {"bp/install.py", "bp/registry.py"}
+_IMPORTS_BP = {"importlib.import_module", "importlib.util.find_spec"}
+IMPORTLIB = {"bp/install.py": _IMPORTS_BP, "bp/registry.py": _IMPORTS_BP,  # and the launcher, to read no bytecode
+             "blueprint.py": {"importlib.machinery.FileFinder.path_hook", "importlib.machinery.SourceFileLoader"}}
 SUBPROCESS_NAMES = {"PIPE", "DEVNULL", "STDOUT", "SubprocessError", "TimeoutExpired", "CalledProcessError",
                     "CompletedProcess"}
 PLATFORM_NAMES = {"python_version", "system"}  # processor() and architecture() run uname and file by bare name
@@ -1460,7 +1808,7 @@ def program_start_problems(rel, source):
     allowed = set().union(*(names for folder, names in IMPORTS.items() if rel.startswith(folder)))
     allowed |= {"subprocess"} if kinds is not None else set()
     allowed |= {"ctypes"} if rel in CTYPES else set()
-    allowed |= {"importlib", "importlib.util"} if rel in IMPORTLIB_FILES else set()
+    allowed |= {"importlib", "importlib.util", "importlib.machinery"} if rel in IMPORTLIB else set()
     outside = {(a.asname or a.name).split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import)
                for a in node.names if a.name.split(".")[0] != "bp"}
 
@@ -1633,7 +1981,7 @@ def program_start_problems(rel, source):
                     or (full == "sys.executable" and not isinstance(node.ctx, ast.Load)) \
                     or (top == "platform" and rest not in PLATFORM_NAMES) \
                     or (whole and top == "ctypes" and full not in CTYPES.get(rel, ())) \
-                    or (whole and top == "importlib" and full not in IMPORTLIB):
+                    or (whole and top == "importlib" and full not in IMPORTLIB.get(rel, ())):
                 bad(node, full)
     if len(shells) > 1:
         bad(shells[1], "a second shell= start")

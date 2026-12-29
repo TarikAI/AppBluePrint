@@ -268,7 +268,10 @@ class LearningTest(Base):
         ("ssh://KESTREL@h/x", "ssh://h/x"), ("git+ssh://KESTREL:S3CR-T@h/x", "git+ssh://h/x"),
         ("jdbc:mysql://KESTREL:S3CR-T@h/x", "jdbc:mysql://h/x"), ("mongodb+srv://KESTREL:S3CR-T@h,i/x", "mongodb+srv://h,i/x"),
         ("my_own.scheme://KESTREL:S3CR-T@h", "my_own.scheme://h"), ("aa://KESTREL:S3CR-T@h;bb://KESTREL:S3CR-T@i", "aa://h;bb://i"),
-        ("aa://KESTREL:S3CR-T@h/ bb://KESTREL:S3CR-T@i/", "aa://h/ bb://i/"), ("'redis://KESTREL:S3CR-T@h/0'", "'redis://h/0'")]
+        ("aa://KESTREL:S3CR-T@h/ bb://KESTREL:S3CR-T@i/", "aa://h/ bb://i/"), ("'redis://KESTREL:S3CR-T@h/0'", "'redis://h/0'"),
+        # as JSON may write it, once and twice; with and without a port
+        (r'{"u":"ssh:\/\/KESTREL:S3CR-T@h\/x"}', r'{"u":"ssh:\/\/h\/x"}'), (r"ssh:\\/\\/KESTREL:S3CR-T@h", r"ssh:\\/\\/h"),
+        (r"ssh:\/\/KESTREL@h:80\/x", r"ssh:\/\/h:80\/x"), (r"ssh:\/\/KESTREL:S3CR\/T@h\/x", r"ssh:\/\/h\/x")]
 
     def test_redact_removes_user_and_password_of_a_url(self):
         for text, want in self.WITH_USER:
@@ -280,13 +283,14 @@ class LearningTest(Base):
         for text, want in {"http://localhost:3000/@fs/x": "<url:localhost:3000>", "https://h/@KESTREL/x": "<url:h>",
                            "http://[::1]:3000/@x": "<url:[::1]:3000>", "postgres://h/db?x=@y": "postgres://h/db?x=@y",
                            "http://h:80 'x@y'": "<url:h:80> 'x@y'", '"http://h","x@y"': '"<url:h>","x@y"',
-                           "aa://b": "aa://b", "://": "://", "xx://@": "xx://"}.items():
+                           "aa://b": "aa://b", "://": "://", "xx://@": "xx://",
+                           r"aa:\/\/b:80\/c 'x@y'": r"aa:\/\/b:80\/c 'x@y'", r'"aa:\/\/b\/c","x@y"': r'"aa:\/\/b\/c","x@y"'}.items():
             with self.subTest(text=text):
                 self.assertEqual(bp.redact(text), want)
 
     def test_the_search_for_a_user_takes_time_in_step_with_the_text(self):
         from bp import learn
-        for part in ("a://b:c/", "://", "a://b:", "a.a.", "a://b:c'", "a://b:c@"):
+        for part in ("a://b:c/", "://", "a://b:", "a.a.", "a://b:c'", "a://b:c@", ":\\/\\/", ":\\", "\\", "a:\\/\\/b:c\\/"):
             with self.subTest(part=part):
                 text = part * (400_000 // len(part))
                 start = time.perf_counter()

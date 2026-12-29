@@ -72,6 +72,7 @@ _RX_TOKEN = re.compile(r"\b(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{24,}\b")
 _URL_HOST_END = re.compile(r"[^\s'\"<>/?#]*")
 _URL_END = re.compile(r"[^\s'\"<>]*")
 _NOT_SPACE = re.compile(r"\S*")
+_URL_USER_START = re.compile(r":(?:\\*/){2}")  # JSON may write :\/\/
 
 
 def _drop_userinfo(text):
@@ -83,15 +84,15 @@ def _drop_userinfo(text):
     http://name:80/x@y nobody can tell, so only y is kept. Linear: a text without "@" is not searched twice."""
     out, pos, none_before = [], 0, 0
     while True:
-        start = text.find("://", pos)
-        if start < 0:
+        found = _URL_USER_START.search(text, pos)
+        if not found:
             return "".join(out) + text[pos:]
-        start += 3
+        start = found.end()
         out.append(text[pos:start])
         pos = start
         end = _URL_HOST_END.match(text, start).end()
         at = text.rfind("@", start, end)
-        host, colon, port = text[start:end].partition(":")
+        host, colon, port = text[start:end].rstrip("\\").partition(":")
         if at < 0 and colon and host not in ("localhost", "[") and end >= none_before:
             stop = (_URL_END if port.isdecimal() else _NOT_SPACE).match(text, end).end()
             at = text.rfind("@", end, stop)

@@ -9,7 +9,7 @@ import sys
 
 from bp.version import MIN_SCHEMA2_TOOL, TOOL_VERSION
 from bp.core import TOOL_HOME, append_log, bp_dir, die, find_root, git_is_ignored, read_json, read_jsonl
-from bp.install import read_manifest, some, unlisted
+from bp.install import read_manifest, some, tolerated, unlisted
 from bp.learn import (FEEDBACK_KINDS, ISSUES_URL, NO_CAPTURE_ENV, _copy_version, _version_tuple, capture_on, copy_layout,
                       installed_skill_versions, project_ident, redact, store_append, store_dir)
 from bp.migrate import plan_version
@@ -100,15 +100,20 @@ def cmd_doctor(args):
             stale = True
             print(f"  Out of date: run  python <skill>/scripts/blueprint.py init --refresh-tool  (newest is {newest})")
         manifest = read_manifest(vfile.parent)  # a 1.x copy has none
+        foreign, harmless = [], []
         try:
-            foreign = unlisted(vfile.parent, manifest[1]) if manifest else []
+            for name in unlisted(vfile.parent, manifest[1]) if manifest else []:
+                (harmless if tolerated(vfile.parent, name, manifest[1]) else foreign).append(name)
         except OSError as e:
             foreign = [f"a folder that cannot be read ({type(e).__name__})"]
+        if harmless:
+            print(f"  Also in .blueprint/bin, not the tool's: {some(harmless)}. Python cannot load a module from it, so it "
+                  "does no harm; the next refresh removes it.")
         if foreign:
             stale = True
             print(f"  Warning [foreign-tool-files]: .blueprint/bin holds what its MANIFEST does not list: {some(foreign)}. "
                   "Python looks for modules there, so it could run them; a finished copy of this version refuses to run. "
-                  "To remove them: python <skill>/scripts/blueprint.py init --refresh-tool")
+                  "Move out what you want to keep, then remove the rest: python <skill>/scripts/blueprint.py init --refresh-tool")
         if plan_version(raw) == 2 and copied != "missing" and _version_tuple(copied) < _version_tuple(MIN_SCHEMA2_TOOL):
             stale = True
             print(f"  This project's tool copy is older than {MIN_SCHEMA2_TOOL} and cannot read schema version 2: "

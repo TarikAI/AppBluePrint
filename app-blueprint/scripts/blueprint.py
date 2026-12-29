@@ -19,9 +19,24 @@ def _key(p):
     return os.path.normcase(os.path.realpath(p))
 
 
+def _own_bytecode(folder):
+    """True for a __pycache__ with nothing in it but bytecode of this file: Python writes it when a copy is imported or
+    started with -m, before the first line here runs. (The last part of the name: Python's temp file.)"""
+    with os.scandir(folder) as entries:
+        for e in entries:
+            parts = e.name.split(".")
+            if parts[-1].isdecimal():
+                del parts[-1]
+            if not (parts[0] == "blueprint" and parts[-1] == "pyc" and e.is_file(follow_symlinks=False)
+                    and (len(parts) == 3 or len(parts) == 4 and parts[2][:4] == "opt-")):
+                return False
+    return True
+
+
 def _unlisted(here, listed):
-    """What is in the tool's folder and not in the list, links included, except what a refresh leaves when it is
-    interrupted, which cannot be imported (install.own_leftover says the same)."""
+    """What is in the tool's folder and not in the list, links included, except what Python cannot import: files that a
+    system drops into every folder, bytecode of this file, and what a refresh leaves when it is interrupted
+    (install.tolerated says the same)."""
     keep, folders, out, todo = {*listed, "MANIFEST", "VERSION"}, set(), [], [""]
     for name in listed:
         while "/" in name:
@@ -37,8 +52,9 @@ def _unlisted(here, listed):
                 elif e.is_dir(follow_symlinks=False):
                     known = name in folders
                     todo += [name + "/"] * known
+                    known = known or name == "__pycache__" and _own_bytecode(e.path)
                 else:
-                    known = name in keep
+                    known = name in keep or e.name in (".DS_Store", "Thumbs.db", "desktop.ini")
                 if not (known or mine and (mine in ("bp.new", "bp.old") or mine[-4:] == ".tmp" and mine[:-4] in keep
                                            or mine[:9] == "bp.stale-" and not mine[9:].strip("0123456789abcdef")
                                            and mine[9:])):
@@ -59,8 +75,37 @@ def _check(here):
         return                                       # a refresh that was interrupted
     extra = _unlisted(here, [n for n in lines[1:] if n.strip()])
     if extra:
-        raise ImportError("not in its MANIFEST, or a link: %s%s" % (
+        raise ImportError("not in its MANIFEST, or a link: %s%s; the refresh deletes it, so move out what you want to keep" % (
             ", ".join(map(ascii, extra[:5])), ", and %d more" % (len(extra) - 5) if len(extra) > 5 else ""))
+
+
+def _from_source_only(here):
+    """Python runs a .pyc in __pycache__ instead of the source when the size and time in it fit, and a project can bring
+    one. From here on the modules in this folder are compiled from their .py: no bytecode is looked for, nor a .pyc or
+    a compiled module in place of a source. (sys.pycache_prefix would do it for every module of the program, Python's
+    own too, which makes each command 0.2 to 0.4 seconds slower.)"""
+    import importlib.machinery
+
+    class SourceOnly(importlib.machinery.SourceFileLoader):
+        def get_code(self, fullname):
+            path = self.get_filename(fullname)
+            return self.source_to_code(self.get_data(path), path)
+
+    def inside(path):
+        return path == here or path.startswith(here + os.sep)
+
+    find = importlib.machinery.FileFinder.path_hook((SourceOnly, [".py"]))
+
+    def hook(path):
+        if not (isinstance(path, str) and inside(path)):
+            raise ImportError("not in the tool's folder")
+        return find(path)
+
+    hook.app_blueprint = here
+    if here not in [getattr(h, "app_blueprint", None) for h in sys.path_hooks]:
+        sys.path_hooks.insert(0, hook)
+        for path in [p for p in sys.path_importer_cache if isinstance(p, str) and inside(p)]:
+            del sys.path_importer_cache[path]        # Python looked here for this file, the usual way
 
 
 _HERE = os.path.dirname(os.path.realpath(__file__))
@@ -73,6 +118,7 @@ if _m is not None and (not getattr(_m, "__file__", None)
         del sys.modules[_k]
 try:
     _check(_HERE)
+    _from_source_only(_HERE)
     sys.path.insert(0, _HERE)                        # always first, so a foreign bp on the path never wins
     from bp import version as _v
     if __name__ == "__main__":                       # bp is found: from here on nothing is looked for in this folder
