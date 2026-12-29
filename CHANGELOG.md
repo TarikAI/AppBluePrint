@@ -6,6 +6,10 @@ All notable changes to the app-blueprint skill. The format follows [Keep a Chang
 
 Work toward 2.0 on the `v2` branch. The tool reports version 1.9.N until 2.0.0 is released.
 
+### Security
+
+- The fix of 1.9.3 (below) is part of this branch: `git` is looked up on `PATH` only, by its full path, and the project's own git settings cannot start a program. On this branch every program the tool starts goes through one lookup (`core.program`), every git call through one function (`core.run_git`), and a test fails when any module starts a program another way.
+
 ### Changed
 
 - The tool is now a package: `scripts/blueprint.py` is a small launcher and the code lives in `scripts/bp/`. `python .blueprint/bin/blueprint.py <command>` works as before, and `init` copies the folder into `.blueprint/bin/`. Behaviour is unchanged from 1.3.0: a test compares the package against a frozen copy of 1.3.0 across 2,695 plans.
@@ -61,6 +65,24 @@ Work toward 2.0 on the `v2` branch. The tool reports version 1.9.N until 2.0.0 i
 - Maintainer tooling: the same crash now lands in one candidate whatever Python version the user runs, because it is named after the tool's own code and not after the standard library. A decision already made is never lost or hidden when old and new candidates are joined, and a shared bundle cannot move your own crash reports out of sight. `store sync` no longer breaks records that contain unusual line characters. The harvester, fixer and reviewer agents follow the new signal records.
 - The repository now plans itself: `.blueprint/` at the repo root holds this project's own blueprint, with one owner per file. `maintainers/check_owned.py` checks that a branch changed only its owner's files before it is merged; it reads the plan and the tool from the base branch only and must be run with `python -I`.
 - Test fixtures for the study lanes, all synthetic and built in code: APK, AAB, IPA, Electron asar and hostile archives (checked against the real `aapt2` and `dexdump`), and HAR files, source maps, bundles, captures, SQLite files and JADX, apktool and rea exports.
+- `study web` is built. Point it at a HAR recording, source maps, JavaScript bundles or a saved site and it records endpoints and body shapes, sign-in steps, hosts, pages, routes, API calls, feature flags, translation keys, frameworks and source folders. From a recording it keeps names and shapes only: no header values, cookies, query values or bodies.
+- `study mobile` is built. It reads APK, AAB, IPA, XAPK and APKS files (also inside a folder) without running or installing them: the app's id, screens, permissions, deep links, services, SDKs, endpoints, frameworks and settings, and the JavaScript of React Native, Capacitor and Cordova apps. Hermes bytecode is reported, not decoded. A name that holds a credential-like string is left out and counted.
+- `study source` is built. It reads a code repository without running it and records languages, frameworks, start files, routes, environment variables, tables and tests, each with the file and line it came from, plus the import graph. `study trace "GET /items" --study S-app` then lists the files behind a route, a file, a function or a piece of text: what they use, what uses them and which tests reach them.
+- What a study stores no longer depends on which files exist on the computer that runs it, and nothing that names the user's own folders is stored: such a text is left out and counted in a note, and an excerpt that names one is dropped while its record stays. A password in a URL (`scheme://user:PASSWORD@host`) is replaced before anything is written. Studying a target again removes the traces that described the old import graph. Readers leave out dependency folders such as `node_modules`.
+
+## [1.9.3] - 2026-12-25
+
+Versions 1.9.0 to 1.9.2 have no heading of their own: their changes were listed under Unreleased when 1.9.3 was released and are part of it. On this branch, Unreleased also holds what came after 1.9.3.
+
+A security fix for 1.9.2 and every earlier version. Update the skill, then update each project's copy of the tool (last line below).
+
+### Security
+
+- **Windows: a program in the project folder could be run.** The tool started `git` by its bare name, and Windows looks for such a name in the folder a program is started from before it looks anywhere else. If you worked in a folder from someone else that contained a file `git.exe`, the tool could run that file: in `sync`, in the automatic hook after each edit, in `feedback`, and in `validate` when the plan has an error. On Linux and macOS the same needed an unusual `PATH` (one with `.` or an empty entry).
+- **All systems: a folder that arrives with its own `.git` could name a program.** Such a folder (from a zip file or a shared drive) can carry git settings that make git start a program of its choice, and `sync` and the hook read the project with git. A normal `git clone` does not carry those settings.
+- Now `git` is looked up on `PATH` only, by its full path. A `git` in the current folder, in the project, or in the repository around the project is never started, also not through a link; with no other `git` on `PATH`, the tool works as it does without git. The project's own git settings can no longer start a program from the tool's git commands, and those commands never fetch anything.
+- The maintainers' scripts `check_owned.py` and `learn.py` look up `git` and `gh` in the same way.
+- **What to do:** update the skill, then run `init --refresh-tool` from the updated skill in each project, because the hooks run the project's own copy of the tool. Until both are done, do not run the tool in folders you do not trust. Afterwards the hooks still run the copy in `.blueprint/bin` of the project, and a project from someone else can bring a changed copy: delete the folder `.blueprint/bin` there, then run `init --refresh-tool` from the skill, before you turn hooks on.
 
 ## [1.3.0] - 2026-11-18
 

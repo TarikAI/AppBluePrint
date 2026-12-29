@@ -28,7 +28,9 @@ deliberately altered one: take the script from the base.)
     refuses and says to run the base's copy.
   - Every git call passes --no-replace-objects and runs in a scrubbed environment (no GIT_* variable, no global or
     system config; GIT_NO_REPLACE_OBJECTS=1).
-  - Changed paths come from `git diff-tree -r -z --name-only --no-renames --diff-filter=ACMRDT <merge-base> <head>`:
+  - A git call that fails is a refusal that says "git failed" with git's own message, never a finding about the branch.
+    Revisions are followed by --, so git does not ask whether a file has that name (which fails in a deep folder).
+  - Changed paths come from `git diff-tree -r -z --name-only --no-renames --diff-filter=ACMRDT <merge-base> <head> --`:
     a rename is a delete plus an add; type changes, mode changes and submodule entries count.
   - Each path is judged exactly as git reports it. If cleaning it (strip, separator change, leading ./) would
     alter it, it is unplanned. A path is the workstream's only when it is a planned file or an instance of a planned
@@ -38,7 +40,7 @@ The pass text ends with the head sha to merge: the orchestrator merges exactly t
 
 Exit codes: 0 every changed path is the workstream's; 1 at least one is unplanned or another's; 64 a refusal to
 judge (not isolated, unknown workstream, bad or ambiguous refs, shallow clone, script differs from the base, broken,
-missing or hostile base, nothing to check); 2 argparse argument errors (contract decision 9); 130 interrupted. With
+missing or hostile base, nothing to check, git failed); 2 argparse argument errors (contract decision 9); 130 interrupted. With
 --json every 0, 1 and 64 outcome (isolation aside) is one JSON object on stdout. Standard library only, Python 3.10+.
 """
 import os
@@ -260,23 +262,28 @@ def text(r):
     return r.stdout.decode("utf-8", "replace").strip()
 
 
-def last_line(r):
+def answered(r, what, codes=(0,)):
+    """r when git gave an answer (an exit code in `codes`); a Refusal with git's own message when it failed."""
+    if r.returncode in codes:
+        return r
     err = r.stderr.decode("utf-8", "replace").strip().splitlines()
-    return err[-1] if err else "unknown error"
+    raise Refusal("git failed, so nothing was judged: git %s: %s"
+                  % (what, safe(err[-1]) if err else "exit %d, no message" % r.returncode),
+                  "repair what git reports and run the check again (\"Filename too long\": use a checkout in a folder "
+                  "with a shorter path)")
 
 
 def list_refs(root):
-    r = git(root, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes", "refs/tags")
-    if r.returncode != 0:
-        raise Refusal("git could not list the refs: %s" % last_line(r), "check the repository")
+    r = answered(git(root, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes", "refs/tags"),
+                 "for-each-ref")
     return [line for line in text(r).splitlines() if line]
 
 
 def resolve(root, refs, value, what):
     """(full ref name or None, commit sha) from a full ref, a full sha or a short name matching exactly one ref."""
     if FULL_SHA.fullmatch(value):
-        r = git(root, "rev-parse", "--verify", "--quiet", value.lower() + "^{commit}")
-        if r.returncode != 0 or not text(r):
+        r = answered(git(root, "rev-parse", "--verify", "--quiet", value.lower() + "^{commit}"), "rev-parse", (0, 1))
+        if r.returncode != 0 or not text(r):  # 1: there is no such commit
             raise Refusal("%s %r is not a commit of this repository" % (what, value),
                           "fetch it (git fetch origin) or pass a full ref name")
         return None, text(r)
@@ -297,15 +304,19 @@ def resolve(root, refs, value, what):
                "pass the builder's branch with --head (a full ref name or sha), fetching it first if needed: "
                "git fetch origin")
         raise Refusal("%s %r was not found among refs/heads, refs/remotes and refs/tags" % (what, value), nxt)
-    r = git(root, "rev-parse", "--verify", "--quiet", found[0] + "^{commit}")
+    r = answered(git(root, "rev-parse", "--verify", "--quiet", found[0] + "^{commit}"), "rev-parse", (0, 1))
     if r.returncode != 0 or not text(r):
         raise Refusal("%s %r does not point at a commit" % (what, found[0]), "pass a branch or a commit sha")
     return found[0], text(r)
 
 
 def blob(root, sha, rel):
+    """The bytes of a file at the commit sha; None when the commit has no such file."""
     r = git(root, "cat-file", "blob", "%s:%s" % (sha, rel))
-    return r.stdout if r.returncode == 0 else None
+    if r.returncode == 0:
+        return r.stdout
+    there = answered(git(root, "ls-tree", "-z", "--full-tree", sha, "--", rel), "ls-tree").stdout
+    return answered(r, "cat-file") if there else None
 
 
 def check_script_is_the_bases(root, base_sha):
@@ -345,7 +356,8 @@ MAX_BYTES = 64 * 1024 * 1024
 def read_blobs(root, shas):
     """{sha: bytes} for every sha, through one `git cat-file --batch` process."""
     uniq = sorted(set(shas))
-    r = git(root, "cat-file", "--batch", input_bytes=b"".join(s.encode("ascii") + b"\n" for s in uniq))
+    r = answered(git(root, "cat-file", "--batch", input_bytes=b"".join(s.encode("ascii") + b"\n" for s in uniq)),
+                 "cat-file --batch")
     out, pos, data = {}, 0, r.stdout
     for sha in uniq:
         end = data.find(b"\n", pos)
@@ -364,8 +376,8 @@ def export_tool(root, base_sha, dest):
     """app-blueprint/scripts at the base sha, written from its committed blobs into dest. Every entry is checked
     before anything is written; an entry that is not a plain regular file is a refusal, never skipped. At most
     MAX_ENTRIES entries and MAX_BYTES bytes."""
-    r = git(root, "ls-tree", "-r", "-l", "-z", "--full-tree", base_sha, "--", TOOL_REL)
-    records = [raw for raw in (r.stdout.split(b"\0") if r.returncode == 0 else []) if raw]
+    r = answered(git(root, "ls-tree", "-r", "-l", "-z", "--full-tree", base_sha, "--", TOOL_REL), "ls-tree")
+    records = [raw for raw in r.stdout.split(b"\0") if raw]
     if len(records) > MAX_ENTRIES:
         raise Refusal("the base's %s has %d entries; the limit is %d entries" % (TOOL_REL, len(records), MAX_ENTRIES),
                       "do not use this base: the real tool has about 40 files; have the orchestrator repair it")
@@ -435,10 +447,8 @@ def load_base_plan(tool, root, base, base_sha, tmp):
 
 
 def changed_paths(root, merge_base, head_sha):
-    r = git(root, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv",
-            "--ignore-submodules=none", "--diff-filter=" + DIFF_FILTER, merge_base, head_sha)
-    if r.returncode != 0:
-        raise Refusal("git could not list the changes: %s" % last_line(r), "check that both commits are present")
+    r = answered(git(root, "diff-tree", "-r", "-z", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv",
+                     "--ignore-submodules=none", "--diff-filter=" + DIFF_FILTER, merge_base, head_sha, "--"), "diff-tree")
     return sorted({raw.decode("utf-8", "surrogateescape") for raw in r.stdout.split(b"\0") if raw})
 
 
@@ -475,24 +485,23 @@ def run(workstream, base, head):
     info = {"workstream": workstream, "base": base, "head": head}
     try:
         root = SCRIPT.parent
-        top = git(root, "rev-parse", "--show-toplevel")
-        if top.returncode != 0:
-            raise Refusal("%s is not inside a git repository" % root, "run the base's copy of this script, from a "
-                          "checkout of the repository")
+        answered(git(root, "rev-parse", "--show-toplevel"), "rev-parse in the folder of this script")
         refs = list_refs(root)
         info["baseRef"], info["baseSha"] = resolve(root, refs, base, "base")
         info["headRef"], info["headSha"] = resolve(root, refs, head, "head")
         base_sha, head_sha = info["baseSha"], info["headSha"]
         check_script_is_the_bases(root, base_sha)
-        mb = git(root, "merge-base", base_sha, head_sha)
-        if mb.returncode != 0 or not text(mb):
-            shallow = text(git(root, "rev-parse", "--is-shallow-repository")) == "true"
+        mb = answered(git(root, "merge-base", base_sha, head_sha), "merge-base", (0, 1))
+        if mb.returncode != 0 or not text(mb):  # 1: they share no commit
+            shallow = text(answered(git(root, "rev-parse", "--is-shallow-repository"), "rev-parse")) == "true"
             raise Refusal("%r and %r have no merge base" % (base, head),
                           "this is a shallow clone: git fetch --unshallow" if shallow else
                           "the branch does not share history with the base: rebase or recreate it from the base")
         merge_base = info["mergeBase"] = text(mb)
-        n = git(root, "rev-list", "--count", merge_base + ".." + head_sha)
-        if n.returncode != 0 or int(text(n) or 0) == 0:
+        n = answered(git(root, "rev-list", "--count", merge_base + ".." + head_sha, "--"), "rev-list")
+        if not text(n).isdecimal():
+            answered(n, "rev-list gave no number", ())
+        if int(text(n)) == 0:
             raise Refusal("nothing to check: %r has no commits beyond the merge-base %s" % (head, merge_base[:12]),
                           "check that --head names the builder's branch with its commits (not the base)")
         tmp = tempfile.mkdtemp(prefix="check-owned-")
