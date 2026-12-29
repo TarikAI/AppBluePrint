@@ -804,10 +804,11 @@ class CopiedTextTest(Base):
         self.ev = self.make([fact("source.route", name)], replace=True)["source.route", name]
         self.assertEqual(self.codes(self.beh(then=name)), [])
 
-    def test_every_kind_of_the_mobile_lane_is_decided(self):
+    def test_every_kind_of_the_lanes_is_decided(self):
         """Ids, hosts, links, names of settings and of screens are identifiers; the key of a translated text is not."""
-        from bp.study import mobile
-        self.assertEqual({k for k in mobile.KINDS if k not in synth.IDENTIFIERS}, {"web.i18n-key"})
+        from bp.study import datafiles, mobile, source, web
+        for lane, text in ((mobile, {"web.i18n-key"}), (web, {"web.i18n-key"}), (source, set()), (datafiles, {"data.plist-key"})):
+            self.assertEqual({k for k in lane.KINDS if k not in synth.IDENTIFIERS}, text, lane.LANE)
 
     def test_a_screen_named_by_a_sentence_is_text(self):
         """The words of a class name are counted: a name in code is short, a sentence without its spaces is not."""
@@ -2204,14 +2205,16 @@ class EndToEndTest(Base):
 
 class LanesTest(Base):
     def test_what_synth_writes_from_a_lane_is_adopted(self):
-        """The words of the tool itself are never copied text: from the studies of three lanes to the plan."""
+        """The words of the tool itself are never copied text: from the studies of four lanes to the plan."""
         import fixtures_archives as FA
-        from bp.study import mobile, source, web
+        from bp.study import datafiles, mobile, source, web
         apk = FA.SNAGDESK_MANIFEST, FA.SNAGDESK_STRINGS, FA.SNAGDESK_TYPES
         for name, lane, make in (("har", web, lambda p: FT.make_har(p / "a.har")), ("js", web, lambda p: FT.write_bundle(p / "a.js")),
                                  ("site", web, lambda p: FT.make_site(p / "site")), ("repo", source, lambda p: FT.make_repo(p / "repo")),
                                  ("apk", mobile, lambda p: FA.make_apk(p / "a.apk", *apk)),
-                                 ("ipa", mobile, lambda p: FA.make_ipa(p / "a.ipa", FA.IPA_INFO))):
+                                 ("ipa", mobile, lambda p: FA.make_ipa(p / "a.ipa", FA.IPA_INFO)),
+                                 ("openapi", datafiles, lambda p: FT.make_openapi_json(p / "a.json")), ("graphql", datafiles, lambda p: FT.make_graphql(p / "a.graphql")),
+                                 ("proto", datafiles, lambda p: FT.make_proto(p / "a.proto"))):
             with self.subTest(name):
                 folder = self.tmp / name
                 folder.mkdir()
