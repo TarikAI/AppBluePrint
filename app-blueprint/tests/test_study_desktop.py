@@ -1485,7 +1485,7 @@ class CodeTest(Project):
         for word in desktop._OPERATORS:  # can not be told from a name: partial
             for before in ("x = 1. ", "x = [...", "x = [... /* a */ "):
                 text = f"{before}{word} /\"TEXT/; CODE"
-                self.assertIsNotNone(desktop._Code(text, [(0, len(text))], lambda: None).doubts[0], text)
+                self.assertEqual(desktop._Code(text, [(0, len(text))], lambda: None).doubts, [text.index('/"')], text)
 
     def test_a_private_field_named_like_a_keyword(self):
         for name in ("this.#default", "this. default", "this.\ndefault", "this./**/default", "\u00e9default"):
