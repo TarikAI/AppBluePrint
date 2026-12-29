@@ -1251,7 +1251,7 @@ class _Code:
             return word
         number = text[self.name_start(dot):dot]  # the dot of "1." belongs to the number; that of 010. and .5. does not
         digits, before = number.replace("_", ""), dot - len(number)
-        if not (digits.isascii() and digits.isdigit()) or text[before - 1:before] in (".", "#") \
+        if not (digits.isascii() and digits.isdigit()) or text[before - 1:before] == "." \
                 or (len(digits) > 1 and digits[0] == "0" and not set(digits) & {"8", "9"}):
             return ""
         return word

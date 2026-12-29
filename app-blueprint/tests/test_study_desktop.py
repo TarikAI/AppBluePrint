@@ -1483,8 +1483,9 @@ class CodeTest(Project):
                         self.assertEqual((code.doubts, code.mask[text.index("TEXT")], code.mask[text.index("CODE")]),
                                          ([None], desktop._INSIDE, 0))
         for word in desktop._OPERATORS:  # can not be told from a name: partial
-            text = f"x = 1. {word} /\"TEXT/; CODE"
-            self.assertIsNotNone(desktop._Code(text, [(0, len(text))], lambda: None).doubts[0], word)
+            for before in ("x = 1. ", "x = [...", "x = [... /* a */ "):
+                text = f"{before}{word} /\"TEXT/; CODE"
+                self.assertIsNotNone(desktop._Code(text, [(0, len(text))], lambda: None).doubts[0], text)
 
     def test_a_private_field_named_like_a_keyword(self):
         for name in ("this.#default", "this. default", "this.\ndefault", "this./**/default", "\u00e9default"):
@@ -1697,7 +1698,8 @@ class PrivacyTest(Project):
         aws = FT.SECRETS["aws-key"]
         for secret in (aws, "password=" + PASSWORD, "root:" + PASSWORD + "@10.0.0.5", "login?token=" + PASSWORD,
                        "https://svc:" + PASSWORD + "@db.example.test/m.js"):
-            for form in self.spellings(secret) + ["&#65" + aws[1:].replace("I", "&#73;")] * (secret is aws):
+            for form in self.spellings(secret) + [
+                    "&#65" + aws[1:].replace("I", "&#73;"), "&#6%35;" + aws[1:]] * (secret is aws):  # the last: only %XX first
                 self.assertNotIn(secret, form)
                 self.assertTrue(desktop._unfit(form), form)
         for secret in (aws, "password=" + PASSWORD, "root:" + PASSWORD + "@10.0.0.5"):
@@ -1732,7 +1734,7 @@ class PrivacyTest(Project):
 
     def test_what_else_an_entity_hides(self):
         user, _, host = EMAIL.partition("@")
-        for name in (user + "&#64;" + host, user + "&commat;" + host, user + "&amp;#64;" + host, "a&#8238;b", "a%E2%80%8Bb"):
+        for name in (user + "&#64;" + host, user + "&commat;" + host, user + "&amp;#64;" + host, "a&#8238;b", "a%E2%80%8Bb", "a&shyb"):
             cov, records = self.js(f"ipcMain.on('{name}')")
             self.assertEqual((facts(records), cov["notes"]), ([], [desktop.LEFT["built"].format(1)]), name)
         deep = "&" + "amp;" * 9 + "#65;b"  # it can not be read to its end
