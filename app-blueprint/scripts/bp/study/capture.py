@@ -65,8 +65,8 @@ STOPPED = "the reading stopped early; what was not yet read is missing from this
 TYPED_PART = "a part of this held a value typed in the flow and was replaced; different things may read alike"
 TYPED_HOST = "the host held a typed value, or could not be checked for one; it is stored as {host}"
 MANY_VALUES = "over 500 distinct typed values: labels, path segments, query names and key names were not stored"
-UNLEARNED = "not every typed value was learned in the time allowed: hosts, labels, path segments, query names and key " \
-            "names were not stored"
+UNLEARNED = "not every typed value was learned in the time allowed: hosts, labels, path segments, query names and " \
+            "key names were not stored"
 # a URL as learn.redact replaces it: what follows its host is never stored in a label
 _LABEL_URL = re.compile(r"\bhttps?://[^/\s'\"<>]+[^\s'\"<>]*")
 # a key or a query name that is a path of a computer (a file listing may use them)
@@ -319,8 +319,13 @@ def names_machine(text, known):
     """True when a text names a folder of this machine (known: evidence.known_folders), in any form (views), each also
     with the host of every URL taken away."""
     forms, settled = views(text)
-    return not settled or any(evidence.names_folder(v, known)
-                              or evidence.names_folder(_AUTHORITY.sub("\n", v), known) for v in forms)
+    if not settled:
+        return True
+    for form in forms:
+        alone = _AUTHORITY.sub("\n", form)
+        if evidence.names_folder(form, known) or alone != form and evidence.names_folder(alone, known):
+            return True
+    return False
 
 
 def _hash(text):
@@ -460,13 +465,13 @@ def _changed(text, masked):
 
 
 class _Run:
-    """Texts typed one after another, joined, up to the length that is learned. An empty one adds nothing."""
+    """Texts typed one after another, joined, up to the length that is learned."""
 
     def __init__(self):
         self.texts, self.length = [], 0
 
     def add(self, text):
-        if text and self.length < TYPED_LEARNED:
+        if self.length < TYPED_LEARNED:
             self.texts.append(text[:TYPED_LEARNED])
             self.length += len(text)
 
@@ -798,8 +803,9 @@ class _Flow:
                 segments[i] = "{id}"
         template = keys.path_template("/".join(segments), concrete=True)
         # and once more as it is stored: templating joins what stood apart
-        shown, segments = self.untyped(shown, template.split("/"), template.split("/"))
-        template = "/".join(segments)
+        if template.split("/") != raw:
+            shown, segments = self.untyped(shown, template.split("/"), template.split("/"))
+            template = "/".join(segments)
         if holds_credential(template):  # a name and its value in two segments
             self.hidden += 1
             template = "/{id}"
@@ -829,15 +835,16 @@ class _Flow:
         out = set()
         if not self.typed.values:
             return out
-        seen = [list(segments)]
+        seen = {tuple(segments): None}  # the readings of one path are mostly the same
         for decode, fold in READINGS:
             view = segments
             for _ in range(ROUNDS):
+                self.em.budget.check_time()
                 again = [fold(decode(s)) for s in view]
                 if again == view:
                     break
                 view = again
-                seen.append(view)
+                seen[tuple(view)] = None
         for view in seen:
             self.em.budget.check_time()
             folded = [_fold(_plain(s))[0] for s in view]
@@ -1155,7 +1162,8 @@ def _steps(em, flow, steps, requests, digest, replaced):
                 coverage="partial" if lims else "complete")
         if screen:
             em.emit("flow.screen", screen, f"The flow reaches the screen {screen}.", was=_plain(step["screen"]),
-                    path=".", digest=digest, data={}, limitations=screen_lims, coverage="partial" if screen_lims else "complete")
+                    path=".", digest=digest, data={}, limitations=screen_lims,
+                    coverage="partial" if screen_lims else "complete")
 
 
 def _step_requests(em, flow, items, requests):

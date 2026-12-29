@@ -2286,7 +2286,7 @@ class TimeCheckTest(Project):
 
 PLACES = {"capture._har": 1, "capture._secrets": 1, "capture._step_requests": 1, "capture._steps": 2,
           "capture._strings": 1, "capture.clean": 1, "capture.learn": 2,
-          "capture.query_names": 1, "capture.typed_segments": 1,
+          "capture.query_names": 1, "capture.typed_segments": 2,
           "importers._facts": 1, "importers._found": 1, "importers._modules": 1, "importers._node": 1,
           "importers._record": 2, "importers._records": 1, "importers._strings": 1, "importers._unknowns": 1,
           "importers.endpoints": 2, "importers.read": 1, 
@@ -3192,7 +3192,7 @@ class CredentialInEveryFormTest(Project):
         self.assertGone()
 
     def test_an_encoded_name_hides_its_value(self):
-        self.rea([rec(1, {"pass%77ord": PW}), rec(2, ["pass%77ord", PW]), rec(3, {"name": "pass%77ord", "value": PW})])
+        self.rea([rec(1, {"%70assword": PW}), rec(2, ["%70assword", PW]), rec(3, {"name": "%70assword", "value": PW})])
         self.assertGone()
 
     def test_ordinary_texts_stay(self):
@@ -3349,7 +3349,7 @@ class LearningCostTest(Project):
 
     def test_a_long_value_before_many_short_ones(self):
         import tracemalloc
-        steps = [{"action": "type", "value": "q" * 990}] + [{"action": "type", "value": "v%05d" % i} for i in range(20000)]
+        steps = [{"action": "type", "value": x} for x in ["a" * 16, "q" * 985] + ["v%05d" % i for i in range(20000)]]
         flow = self.flow()
         tracemalloc.start()
         try:
@@ -3367,9 +3367,10 @@ class LearningCostTest(Project):
             now[0] += 1
             return real(value, budget)
 
-        steps = [step(i, "type", target="field", value="value-%d" % i) for i in range(700)]
-        steps.append(step(900, "click", target="Save", screen="value-699", requests=[
-            request("https://value-699.test/value-699?value-699=1", requestShape={"value-699": 1})]))
+        steps = [step(i, "type", target="field", value="value-%d" % i) for i in range(699)]
+        steps.append(step(800, "type", target="field", value="Quince77"))
+        steps.append(step(900, "click", target="Save", screen="Quince77", requests=[
+            request("https://quince77.test/Quince77?Quince77=1", requestShape={"Quince77": 1})]))
         with mock.patch.object(capture, "_strings_of", slow):
             study, records = self.study(None, self.put("c.json", {"format": capture.FORMAT, "steps": steps}),
                                         clock=lambda: now[0])
@@ -3379,7 +3380,7 @@ class LearningCostTest(Project):
         self.assertEqual(len(got["flow.step"]), 701)
         self.assertEqual({r["coverage"] for r in records}, {"partial"})
         self.assertIn(capture.UNLEARNED, got["web.endpoint"]["GET {host}/{id}"]["limitations"])
-        self.assertNotIn("value-699", self.stored())
+        self.assertNotIn("quince77", self.stored().lower())
 
 
 class TrackedEndpointTest(Project):
@@ -3487,6 +3488,93 @@ class SharedGuardTest(unittest.TestCase):
             self.assertTrue(module.hides_credential(deep))
             self.assertTrue(module.names_machine(deep, ()))
             self.assertEqual(module.views("a%252541"), (["a%252541", "a%2541", "a%41", "aA"], True))
+
+
+class EachFormCountsTest(Project):
+    """Each place and each form of the questions by itself (mutants of the third round)."""
+
+    known = staticmethod(lambda *a: tuple(evidence.path_forms("/srv/" + ANY_ID + "/secret proj"))
+                         + tuple(evidence.path_forms("/srv/build/secretproj"))
+                         + tuple(evidence.path_forms("D:/work/build/secretproj")))
+
+    def test_the_readings(self):
+        for module in MODULES:
+            self.assertIn("a b c", module.views("a+b%2Bc")[0])
+            self.assertTrue(module.names_machine("https://h.test/srv/" + ANY_ID + "/secret+proj/x", self.known()))
+            self.assertTrue(module.hides_credential("see " + every_byte(HIDDEN["slack"])))
+            self.assertFalse(module.hides_credential("password=x a%20b"))  # shown as it is written: replaced in place
+
+    def test_a_folder_that_shows_only_in_what_is_stored(self):
+        url = "https://h.test/d;x=1/work/build/secretproj/x"
+        cut = "x " * 138 + "/d/work/build/secretprojects/y"  # 300 characters end behind the folder's name
+        with mock.patch.object(evidence, "known_folders", self.known):
+            _, records = self.rea([rec(1, {"u": url, "v": "ok"}, limitations=[cut])])
+            study, more = self.cap([step(1, requests=[
+                request("https://h.test/srv;x=1/" + ANY_ID + "/secret%20proj/x"),
+                request("https://h.test/s", requestShape={"/d/work/build/secretproj/x": 1, "ok": 1})])])
+        self.assertEqual(records[0]["data"]["result"], {"u": "<path>", "v": "ok"})
+        self.assertEqual(records[0]["limitations"][0], "<path>")
+        got = by_kind(more)
+        self.assertEqual(list(got["web.endpoint"]), ["GET h.test/s"])
+        self.assertEqual(got["web.payload-shape"]["GET h.test/s request"]["data"]["shape"],
+                         {"{id}": "number", "ok": "number"})
+        self.assertIn("1 requests or navigate URLs named a folder of this machine and were left out",
+                      study["coverage"]["notes"])
+
+    def test_a_label_is_asked_about_once_more_as_it_is_stored(self):
+        steps = [step(1, "type", value="hello"), step(2, "click", target="kept hello")]
+        for name, answer in (("names_machine", lambda text, known: text == "kept <typed:5 chars>"),
+                             ("holds_credential", lambda text, rules=(): text == "kept <typed:5 chars>")):
+            with mock.patch.object(capture, name, answer):
+                _, records = self.cap(steps)
+            self.assertEqual(by_kind(records)["flow.step"]["2 click"]["limitations"][0], capture.NO_LABEL, name)
+
+    def test_a_secret_that_is_gone_from_the_text_on_one_line(self):
+        half = "\u00bd" * 12
+        _, records = self.cap([step(1, "click", target="eyJ" + half + ".eyJ" + half + "." + half)])
+        self.assertEqual(by_kind(records)["flow.step"]["1 click"]["limitations"], [capture.NO_LABEL])
+
+    def test_what_a_flag_hides_after_many_line_breaks(self):
+        self.rea([rec(1, limitations=["--password" + "\n" * 8 + PW])],
+                 [{"unknown_id": "--password" + "\n" * 8 + PW, "question": "q"}])
+        self.assertNotIn(PW, self.stored())
+
+    def test_an_encoded_name_beside_an_address_in_a_subject(self):
+        _, records = self.rea([rec(1, subject={"name": "password%3Dbob" + "@x.test:" + PW}, locations=[])])
+        self.assertEqual(records[0]["source"]["artifact"], "<name not stored>")
+        self.assertNotIn(PW, self.stored())
+
+    def test_an_encoded_credential_costs_its_segment_only(self):
+        _, records = self.rea([rec(1, ["https://h.test/password%3D" + PW + "/x"])])
+        self.assertEqual(records[0]["data"]["result"], ["https://h.test/{id}/x"])
+
+    def test_an_encoded_token_in_an_excerpt(self):
+        token = random_tokens(24, 1, string.ascii_letters + string.digits)[0]
+        shown = token[:10] + "".join("%%%02X" % ord(c) for c in token[10:14]) + token[14:]
+        _, records = self.tree("jadx", {"sources/a.java": 'a("/api/%s/x");\n' % shown})
+        (end,) = by_kind(records)["mobile.endpoint"].values()
+        self.assertEqual(end["key"], "/api/{id}/x")
+        self.assertNotIn(token, unquote(end["source"]["excerpt"]))
+
+    def test_what_records_stand_for_is_kept_for_stored_records_only(self):
+        for module in MODULES:
+            em = mock.Mock()
+            em.target.root, em.target.folders = "x", ()
+            em.records = {i: {"coverage": "complete", "limitations": []} for i in range(9)}
+            ids = iter([0, 0, 1, 2, 3])
+            em.emit = lambda *a, **k: next(ids)
+            guard = module._Guard(em)
+            guard.room = 2
+            for was in ("a", "b", "c", "d"):
+                guard.emit("a.b", "k", "c", was=was)
+                if was == "c":
+                    del em.records[1]
+            self.assertEqual(set(guard.stands), {0, 2})
+            guard.emit("a.b", "k", "c", was="e")
+            self.assertEqual(set(guard.stands), {0, 2, 3})
+            guard.close()
+            self.assertEqual(em.records[0], {"coverage": "partial", "limitations": [module.ALIKE.format(2)]})
+            self.assertEqual(em.records[2], {"coverage": "complete", "limitations": []})
 
 
 if __name__ == "__main__":

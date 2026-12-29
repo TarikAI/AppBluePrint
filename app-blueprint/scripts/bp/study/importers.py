@@ -301,8 +301,13 @@ def names_machine(text, known):
     """True when a text names a folder of this machine (known: evidence.known_folders), in any form (views), each also
     with the host of every URL taken away."""
     forms, settled = views(text)
-    return not settled or any(evidence.names_folder(v, known)
-                              or evidence.names_folder(_AUTHORITY.sub("\n", v), known) for v in forms)
+    if not settled:
+        return True
+    for form in forms:
+        alone = _AUTHORITY.sub("\n", form)
+        if evidence.names_folder(form, known) or alone != form and evidence.names_folder(alone, known):
+            return True
+    return False
 
 
 def _hash(text):
@@ -1143,9 +1148,9 @@ class _Android(_Lane):
         if holds_credential(value):
             return None, "literals"
         key = _literal(value)
-        for text in (value, key):
+        for text in {value: None, key: None}:  # mostly the same
             _, sep, rest = text.partition("://")
-            if em.holds([text, "/" + rest.partition("/")[2] if sep else text]):
+            if em.holds([text, "/" + rest.partition("/")[2]] if sep else text):
                 return None, "folder"
         return key, None
 
