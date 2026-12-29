@@ -2209,7 +2209,7 @@ class LanesTest(Base):
                     self.write(*[dict(b, status="reviewed", then=OWN, **how) for b in made], sid=sid)
                     self.assertEqual(self.check(sid=sid)["errors"], [])
                     data = self.adopt(sid=sid)
-                    self.assertEqual([s for s in data["skipped"] if "area" not in s["reason"]], [])
+                    self.assertEqual([s for s in data["skipped"] if not s["reason"].startswith("its area has no letter")], [])
                     self.assertTrue(data["features"])
 
 
