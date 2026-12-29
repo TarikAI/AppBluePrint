@@ -47,6 +47,8 @@ JS_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")   # also the order exten
 UNCLOSED = "input ends inside an unclosed block"          # reading rule 2
 VCS = frozenset(safety.VCS_FOLDERS)
 LITERAL_MAX = 2048                                        # reading rule 7
+EXPR_LINES = 64        # lines of an expression an excerpt is made of: 16 methods, one a line, with room for comments
+HELD_MAX = 2000        # records of a file held back for a place with an excerpt: stored in about 0.1 s after a stop
 LOCAL_MAX = 10_000     # texts whose check for a folder of this machine is remembered
 CALL_MAX = 4096        # how far into a call its methods= argument is looked for
 ALIAS_MAX = 1000       # tsconfig path aliases read per file
@@ -485,7 +487,14 @@ def _masked(text):
 
 _REGISTRIES = ("npm", "jsr", "node")       # what may stand before a ":" in the name of a package
 _TAGS = ("latest", "next", "beta", "alpha", "canary", "rc", "dev", "stable", "experimental")
-_MEDIA = ("application", "audio", "font", "image", "message", "model", "multipart", "text", "video")
+_MEDIA = {                                  # the media types of a data: URL that are stored
+    "application": ("ecmascript", "javascript", "json", "ld+json", "manifest+json", "octet-stream", "pdf", "typescript",
+                    "wasm", "x-javascript", "xml"),
+    "audio": ("mpeg", "ogg", "wav"), "font": ("otf", "ttf", "woff", "woff2"),
+    "image": ("avif", "bmp", "gif", "jpeg", "png", "svg+xml", "webp", "x-icon"),
+    "text": ("css", "csv", "ecmascript", "html", "javascript", "jsx", "markdown", "plain", "tsx", "typescript", "xml"),
+    "video": ("mp4", "ogg", "webm")}
+_DENSE_EXT = (".avif", ".bmp", ".css", ".gif", ".ico", ".jpeg", ".jpg", ".json", ".png", ".svg", ".webp") + JS_EXT
 
 
 def _data_url(name):
@@ -500,10 +509,24 @@ def _data_url(name):
 
 
 def _media_type(rest):
-    """"type/subtype" at the start of what follows "data:", "" when it is not plainly one."""
+    """The media type at the start of what follows "data:": "type/subtype" when it is a known one, "type" when only that
+    is known, else "". A word in the place of the subtype can be anything."""
     kind = rest.partition(",")[0].partition(";")[0]
-    top, _, sub = kind.partition("/")
-    return kind if "," in rest and top.lower() in _MEDIA and sub and all(c.isalnum() or c in ".+-" for c in sub) else ""
+    top, slash, sub = kind.partition("/")
+    if "," not in rest or not slash or top.lower() not in _MEDIA:
+        return ""
+    return kind if sub.lower() in _MEDIA[top.lower()] else top
+
+
+def _is_dense(segment):
+    """True for the file name of a picture for a denser screen: a name, then @2x.png or @1.5x.png. It reads as an
+    e-mail address and is none."""
+    name, _, rest = segment.partition("@")
+    size, _, ext = rest.rpartition(".")
+    whole, dot, part = size[:-1].partition(".")
+    if size[-1:] != "x" or "." + ext.lower() not in _DENSE_EXT or not all(c.isalnum() or c in "-_." for c in name):
+        return False
+    return all(n.isdigit() and len(n) < 3 for n in ([whole, part] if dot else [whole]))
 
 
 def _certain_host(host):
@@ -571,7 +594,8 @@ def _clean(name):
     out = out[2:] if name.startswith("//", k) else out
     out = out[:1] + out[1:].partition("#")[0]               # "#name" is a package's own import
     head, _, more = out.partition("&")
-    out = jsscan.path_of(name[:k] + (head if "=" in more else out))
+    out = name[:k] + (head if "=" in more else out)
+    out = "/".join(x if _is_dense(x) else jsscan.path_of(x) for x in out.split("/"))
     if "=" in out or any(_holds_user(x) for x in out.split("/")):
         return None
     return None if bare and "{id}" in out and "{id}" not in name and name[k:k + 1] not in ("/", ".") else out
@@ -1138,11 +1162,12 @@ class _Study:
         self.tables = {}                    # table -> its Prisma models
         self.imports, self.unresolved, self.routes, self.tests = {}, {}, {}, []
         self.secret_specs = 0               # import specifiers left out because they touch a secret
-        self.bare = set()                   # ids of records without an excerpt because their line holds a secret
+        self.bare = {"secret": set(), "long": set()}    # why -> ids of the records that have no excerpt for it
         self.unclean = {}                   # what -> how many texts held an address that cannot be taken out
         self.room = em.budget.limits["laneFileBytes"]   # what is left of the cap of graph.json
         self.left_out = {}                  # what -> how many texts named a path on this machine
         self._local = {}
+        self.ending = False                 # finish() runs: a second Stop there would lose the graph
         self.forms = evidence.known_folders(self.root, target.folders)  # evidence.machine_path, built once
 
     # ---- listing
@@ -1218,7 +1243,8 @@ class _Study:
         """True for a text that names a folder of this machine: it is not stored, and counted under what. Only for a
         text that would cost more than its own record: the engine refuses a graph, or a list in a record, as a whole."""
         if text not in self._local:
-            self.em.budget.check_time()
+            if not self.ending:
+                self.em.budget.check_time()
             if len(self._local) >= LOCAL_MAX:
                 self._local.clear()
             self._local[text] = evidence.names_folder(text, self.forms)
@@ -1305,8 +1331,17 @@ class _Study:
 
     # ---- the end: nothing here looks at the budget, so it also runs after a Stop
 
+    def kept_ids(self):
+        """The ids of the records the engine will keep: the lowest of each kind, and of these the lowest of all (6.3).
+        It cuts them when the lane is done."""
+        limits, kinds = self.em.budget.limits, {}
+        for rid, rec in self.em.records.items():
+            kinds.setdefault(rec["kind"], []).append(rid)
+        kept = [rid for ids in kinds.values() for rid in sorted(ids)[:limits["evidencePerKind"]]]
+        return set(sorted(kept)[:limits["evidence"]])
+
     def finish(self):
-        em = self.em
+        em, self.ending = self.em, True
         gaps = [] if self.listed else ["the listing of the folder was stopped by a limit"]
         if self.unlisted:
             gaps.append(f"{self.unlisted} entries of the folder were skipped when it was listed")
@@ -1328,10 +1363,12 @@ class _Study:
         for what in sorted(self.unclean):
             em.note(f"{self.unclean[what]} {what} hold an address that could not be taken out and were left out",
                     force=True)
-        n = len(self.bare & em.records.keys())
-        if n:
-            em.note(f"{n} excerpt{'s were' if n != 1 else ' was'} left out: the line holds a credential-like string",
-                    force=True)
+        kept = self.kept_ids()
+        for why, text in (("secret", "the line holds a credential-like string"),
+                          ("long", f"the expression spans more than {EXPR_LINES} lines")):
+            n = len(self.bare[why] & kept)
+            if n:
+                em.note(f"{n} excerpt{'s were' if n != 1 else ' was'} left out: {text}", force=True)
         if self.target.pruned:
             em.note(f"{self.target.pruned} folders that the plan's ignore rules drop (node_modules and the like) were "
                     "not listed", force=True)
@@ -1358,6 +1395,13 @@ class _Study:
             "routes": {k: sorted(v) for k, v in sorted(self.routes.items()) if v}, "tests": sorted(self.tests)})
 
 
+class _Secrets(safety.Prepared):
+    """The secret spans of a text without its table of lines: for five million lines that takes 190 MB."""
+
+    def __init__(self, text):
+        self.text, self._secrets = text, None
+
+
 def _touches(spans, start, end):
     """True when text[start:end] touches one of spans (sorted, not overlapping)."""
     k = bisect_left(spans, (end,)) - 1
@@ -1379,6 +1423,7 @@ class _File:
             self.cut_short()
         self.is_code = self.suffix in data_scan.SCAN_EXT
         self.seen = set()
+        self.held = {}                      # (kind, key) -> (why, arguments) of a record whose place gives no excerpt
         self.secrets = self.keys = None     # secret_spans() of the whole text, and those that are more than a password
         self.verdicts = {}                  # offset of a line -> (offset of the next, why its records get no excerpt)
 
@@ -1388,24 +1433,42 @@ class _File:
 
     def emit(self, kind, key, claim, data=None, at=None, shows=(), limits=()):
         """One record of this file, once per kind and key. at is an offset, for the line of the record; shows is what
-        its excerpt is made of (see excerpt)."""
-        if (kind, key) in self.seen:
+        its excerpt is made of (see excerpt). The first place that gives an excerpt counts. A record whose place gives
+        none is held back until the file is read: a later place may give one, and line and excerpt stay together. Past
+        HELD_MAX of them it is stored at once. Nothing looks at the clock once a record is stored or held."""
+        one = (kind, key)
+        if one in self.seen and one not in self.held:
             return
-        self.seen.add((kind, key))
+        self.seen.add(one)
         self.em.budget.check_time()
         text, why = self.excerpt(shows) if shows else (None, None)
-        extra = {} if at is None else {"line": self.src.line_start(at)[0], "excerpt": text}
+        if why and (one in self.held or len(self.held) < HELD_MAX):
+            self.held.setdefault(one, (why, (kind, key, claim, data, at, limits)))
+        elif why:
+            self.store_bare(why, (kind, key, claim, data, at, limits))
+        elif text is not None or one not in self.held:
+            self.held.pop(one, None)
+            self.store(kind, key, claim, data, at, limits, text)
+
+    def store(self, kind, key, claim, data, at, limits, excerpt=None):
+        extra = {} if at is None else {"line": self.src.line_start(at)[0], "excerpt": excerpt}
         limits = [*self.limits, *limits]
-        rid = self.em.emit(kind, key, claim, path=self.rel, digest=self.digest, data=data, limitations=limits,
-                           coverage="partial" if limits else "complete", **extra)
-        if why == "folder":
-            self.em._bare.add(rid)              # counted and said by the engine, as an excerpt it left out itself
-        elif why == "secret":
-            self.study.bare.add(rid)
+        return self.em.emit(kind, key, claim, path=self.rel, digest=self.digest, data=data, limitations=limits,
+                            coverage="partial" if limits else "complete", **extra)
+
+    def store_bare(self, why, args):
+        """Store a record without an excerpt, and count why. A folder is counted and said by the engine, as an excerpt
+        it left out itself."""
+        (self.em._bare if why == "folder" else self.study.bare[why]).add(self.store(*args))
+
+    def flush(self):
+        """Store the records no place gave an excerpt for. It also runs after a Stop: it never looks at the clock."""
+        for why, args in self.held.values():
+            self.store_bare(why, args)
 
     def spans(self):
         if self.secrets is None:
-            self.secrets = safety.Prepared(self.text).secret_spans()
+            self.secrets = _Secrets(self.text).secret_spans()
             self.keys = [s for s in self.secrets if s[2] != "url-password"]
         return self.secrets
 
@@ -1417,10 +1480,15 @@ class _File:
 
     def verdict(self, start, end):
         """Why the lines that hold text[start:end] give no excerpt: "folder" (one names a folder of this machine),
-        "secret" (one holds a credential-like string or a part of one), or None. Each whole line is judged as it
-        stands in the file, comments and literals with it, once however many records it gives."""
-        found, pos = set(), self.src.line_start(start)[1]
+        "secret" (one holds a credential-like string or a part of one), "long" (more than EXPR_LINES lines: they are
+        not judged), or None. Each whole line is judged as it stands in the file, comments and literals with it, once
+        however many records it gives."""
+        number, pos = self.src.line_start(start)
+        if self.src.line_start(end)[0] - number >= EXPR_LINES:
+            return "long"
+        found = set()
         while pos <= end:
+            self.em.budget.check_time()
             if pos not in self.verdicts:
                 stop = self.text.find("\n", pos)
                 stop = stop if stop >= 0 else len(self.text)
@@ -1438,17 +1506,23 @@ class _File:
         whose language has no scanner here gives none: its comments and literals are not known."""
         if self.family is None:
             return None, None
-        why = next((w for w in ("folder", "secret") if any(self.verdict(p[0], p[1]) == w for p in shows)), None)
+        why = next((w for w in ("folder", "secret", "long") if any(self.verdict(p[0], p[1]) == w for p in shows)), None)
         if why:
             return None, why
         code, parts, last = self.src.code, [], None
         for start, end, *text in shows:
-            gap = "" if last is None else code[last:start].strip()
-            parts += [gap and (", " if gap == "," else " ... "), text[0] if text else code[start:end]]
+            gap = "" if last is None else code[last:start]
+            parts += [gap and {"": " ", ",": ", "}.get(gap.strip(), " ... "), text[0] if text else code[start:end]]
             last = end
         return "".join(parts), None
 
     def facts(self):
+        try:
+            self.read()
+        finally:
+            self.flush()
+
+    def read(self):
         rel, study = self.rel, self.study
         names = safety.scrub(self.text)[1]
         for name in sorted(set(names)):
@@ -1613,12 +1687,12 @@ class _File:
         study.keep(study.imports, rel, resolved)
         study.keep(study.unresolved, rel, missing)
         if is_test(rel):
-            study.tests.append(rel)
             shown, less = study.paths(resolved, "imported paths")
             nearest = next((f for f in _ancestors(_folder(rel)) if f in study.aliases), None)
             if self.suffix in JS_EXT and nearest in study.cut_aliases:
                 less.append("the path aliases of its tsconfig.json were not all read")
             self.emit("source.test", self.shown, f"{self.shown} is a test file.", {"imports": shown}, limits=less)
+            study.tests.append(rel)             # after its record: a Stop between the two leaves neither
         return [(start, end) for _, _, start, end in found]
 
     def route(self, method, path, at=None, shows=(), literal=None):
@@ -1631,10 +1705,10 @@ class _File:
         # the key too: a route group or a double slash inside a path is gone in it
         if self.study.local(path, "route paths") or self.study.local(key.partition(" ")[2], "route paths"):
             return
-        self.study.keep(self.study.routes, self.rel, (key,))
         self.emit("source.route", key, f"{self.shown} declares the route {key}.", {}, at=at, shows=[
             (*part, self.src.code[part[0]] + back(masked) + self.src.code[part[0]]) if part == literal else part
             for part in shows])
+        self.study.keep(self.study.routes, self.rel, (key,))    # after its record, as a test file
 
     def route_facts(self):
         src, rel = self.src, self.rel
@@ -1678,11 +1752,12 @@ class _File:
                          ".go": (_GO_MAIN, "go-main", "has the Go function main")}.get(self.suffix, (None, None, None))
         if rx is None:
             return
-        found = next(((at, m) for at, m in self.src.matches(rx) if not self.src.in_string(at)), None)
-        if found is not None:
-            at, m = found
-            self.emit("source.entry", self.shown, f"{self.shown} {text}.", {"via": via}, at=at,
-                      shows=[(at, at + len(m.group()))])
+        for at, m in self.src.matches(rx):
+            if not self.src.in_string(at):
+                self.emit("source.entry", self.shown, f"{self.shown} {text}.", {"via": via}, at=at,
+                          shows=[(at, at + len(m.group()))])
+                if ("source.entry", self.shown) not in self.held:
+                    return
 
     def env(self):
         code = self.src.code

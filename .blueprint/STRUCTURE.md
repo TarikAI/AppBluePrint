@@ -4,7 +4,7 @@
 
 The repository's own plan: who builds which file of app-blueprint 2.0, taken from section 11 of the contract.
 
-**141 planned files, 7 patterns.** Status: ○ planned 21, ◑ on disk 120. Last sync: 2026-12-25T21:24:06Z at `6e18695`.
+**141 planned files, 7 patterns.** Status: ○ planned 18, ◑ on disk 123. Last sync: 2026-12-29T09:01:02Z at `2178fe2`.
 
 ## Build approach
 
@@ -68,8 +68,8 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   │   │   │   ├── asar.py  ○ Reader for Electron asar archives (W2-D, W2)
 │   │   │   │   ├── axml.py  ◑ Reader for binary Android manifests (W2-M, W2)
 │   │   │   │   ├── capture.py  ○ Tier B: capture (W2-T, W2)
-│   │   │   │   ├── compare.py  ○ Compare lane (W2-DA, W2)
-│   │   │   │   ├── datafiles.py  ○ Data lane: data files (W2-DA, W2)
+│   │   │   │   ├── compare.py  ◑ Compare lane (W2-DA, W2)
+│   │   │   │   ├── datafiles.py  ◑ Data lane: data files (W2-DA, W2)
 │   │   │   │   ├── desktop.py  ○ Desktop lane: Electron (W2-D, W2)
 │   │   │   │   ├── dex.py  ◑ Reader for dex files (W2-M, W2)
 │   │   │   │   ├── engine.py  ◑ Lane interface and the study run (W2-E, W2)
@@ -149,7 +149,7 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   │   ├── test_signals.py  ◑ Tests of signals (W3-L, W3)
 │   │   ├── test_state_integrity.py  ◑ Tests of state locking, atomic writes and a broken state.json (W0-A2, W0)
 │   │   ├── test_study_core.py  ◑ Tests of the study engine and its safety rules (W2-E, W2)
-│   │   ├── test_study_data.py  ○ Tests of the data and compare lanes (W2-DA, W2)
+│   │   ├── test_study_data.py  ◑ Tests of the data and compare lanes (W2-DA, W2)
 │   │   ├── test_study_desktop.py  ○ Tests of the desktop lane (W2-D, W2)
 │   │   ├── test_study_import.py  ○ Tests of capture and importers (W2-T, W2)
 │   │   ├── test_study_mobile.py  ◑ Tests of the mobile lane and its parsers (W2-M, W2)
@@ -163,7 +163,7 @@ The repository's own plan: who builds which file of app-blueprint 2.0, taken fro
 │   ├── */
 │   │   └── .blueprint/
 │   │       └── **  ⟨pattern example-plan: The example's own plan, state, views and tool copy; 0 on disk⟩ (orchestrator, W0)
-│   └── **  ⟨pattern example-project: The generated example project, rebuilt by maintainers/make_example.py; 80 on disk⟩ (orchestrator, W0)
+│   └── **  ⟨pattern example-project: The generated example project, rebuilt by maintainers/make_example.py; 82 on disk⟩ (orchestrator, W0)
 ├── learning/
 │   └── LESSONS.md [modify]  ◑ Lessons the learning loop has adopted (maintainers, W0)
 ├── maintainers/  # Maintainers' tools, specification, design contract and learning-loop agents [maintainers]
@@ -251,7 +251,7 @@ These files are depended on by several owners. Change them only through their ow
 | Pattern | Glob | One instance contains | Owner | Phase | On disk |
 |---|---|---|---|---|---|
 | dogfood-views | `.blueprint/*` | One file init, sync or render writes in .blueprint/ (README.md, blueprint.json, state.json, log.jsonl, STRUCTURE.md, ROSTER.md, map.html, and later ROADMAP.md and FEATURES.md). The tool copy in .blueprint/bin is not committed. | orchestrator | W0 | 7 |
-| example-project | `examples/**` | One file of the example, including its own .blueprint folder and tool copy; never edited by hand. | orchestrator | W0 | 80 |
+| example-project | `examples/**` | One file of the example, including its own .blueprint folder and tool copy; never edited by hand. | orchestrator | W0 | 82 |
 | example-plan | `examples/*/.blueprint/**` | One file under an example's .blueprint folder, written by the tool when make_example.py runs. | orchestrator | W0 | 0 |
 | v1-goldens | `app-blueprint/tests/data/v1/**` | One frozen input, golden or generator script of the version 1 behaviour tests. | W0-A2 | W0 | 4 |
 | android-goldens | `app-blueprint/tests/data/android/**` | One manifest source or aapt2 output (text, binary AXML or proto). | W2-FX1 | W2 | 3 |
@@ -349,9 +349,9 @@ These files are depended on by several owners. Change them only through their ow
 | `app-blueprint/scripts/bp/study/dex.py` | create | tool | W2 | W2-M | ◑ on disk | Reader for dex files |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/scripts/bp/study/mobile.py` | create | tool | W2 | W2-M | ◑ on disk | Mobile lane: APK, AAB, XAPK, IPA |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/tests/test_study_mobile.py` | create | tests | W2 | W2-M | ◑ on disk | Tests of the mobile lane and its parsers |  |  | `python -m unittest discover -s app-blueprint/tests` |
-| `app-blueprint/scripts/bp/study/datafiles.py` | create | tool | W2 | W2-DA | ○ planned | Data lane: data files |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/scripts/bp/study/compare.py` | create | tool | W2 | W2-DA | ○ planned | Compare lane |  |  | `python app-blueprint/scripts/blueprint.py --version` |
-| `app-blueprint/tests/test_study_data.py` | create | tests | W2 | W2-DA | ○ planned | Tests of the data and compare lanes |  |  | `python -m unittest discover -s app-blueprint/tests` |
+| `app-blueprint/scripts/bp/study/datafiles.py` | create | tool | W2 | W2-DA | ◑ on disk | Data lane: data files |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/scripts/bp/study/compare.py` | create | tool | W2 | W2-DA | ◑ on disk | Compare lane |  |  | `python app-blueprint/scripts/blueprint.py --version` |
+| `app-blueprint/tests/test_study_data.py` | create | tests | W2 | W2-DA | ◑ on disk | Tests of the data and compare lanes |  |  | `python -m unittest discover -s app-blueprint/tests` |
 | `app-blueprint/scripts/bp/study/capture.py` | create | tool | W2 | W2-T | ○ planned | Tier B: capture |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/scripts/bp/study/importers.py` | create | tool | W2 | W2-T | ○ planned | Tier C: importers for foreign tools |  |  | `python app-blueprint/scripts/blueprint.py --version` |
 | `app-blueprint/tests/test_study_import.py` | create | tests | W2 | W2-T | ○ planned | Tests of capture and importers |  |  | `python -m unittest discover -s app-blueprint/tests` |
