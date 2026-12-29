@@ -125,7 +125,7 @@ def _too_large(rel, what, nothing, way):
 
 
 def read_limited(root, sid):
-    """read_list() for check and adopt, whose copied-text check needs up to about 200 bytes of memory for each byte:
+    """read_list() for check and adopt, whose copied-text check needs up to about 120 bytes of memory for each byte:
     too-large when the file is over FILE_MAX or a text in it over FIELD_MAX."""
     path = evidence.study_dir(root, sid) / evidence.BEHAVIOURS_FILE
     rel = f".blueprint/studies/{sid}/{evidence.BEHAVIOURS_FILE}"
@@ -765,13 +765,18 @@ class CopyCheck:
                     hits.setdefault(i, set()).add(k)
                 pos = end
 
-    def titles(self, items):
-        """True when the titles of several behaviours, read one after another, repeat text of the app."""
-        text = "; ".join(f["title"] for f in items if "title" in self._spread(self._own_words(f), f["area"]))
-        if not self.texts:
-            return False
-        return any(_windows([self._form(t, step)], step[3], self.budget)[0]
-                   for t in forms(text, self._clock) for step in self._prepare())
+    def titles(self, groups):
+        """For each group of behaviours, whether their titles, read one after another, repeat text of the app. All
+        groups in one call: each search walks over all the texts of the app."""
+        out = [False] * len(groups)
+        if self.texts and groups:
+            read = [forms("; ".join(f["title"] for f in items if "title" in self._spread(self._own_words(f), f["area"])),
+                          self._clock) for items in groups]
+            for step in self._prepare():
+                docs = [(i, self._form(t, step)) for i, texts in enumerate(read) for t in texts]
+                for (i, _), at in zip(docs, _windows([d for _, d in docs], step[3], self.budget)):
+                    out[i] = out[i] or bool(at)
+        return out
 
 
 # ------------------------------------------------------------------------------------------------ the judgement

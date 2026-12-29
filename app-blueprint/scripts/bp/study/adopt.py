@@ -547,28 +547,35 @@ def command(sub, args, root):
         items += [{"name": b, "fields": None, "early": "the study has no such behaviour", "refused": None,
                    "note": None}
                   for b in wanted if b not in have]
-    verdicts = {}
+    asked, verdicts = {}, {}
+
+    def ask(fields, whole, cut):  # one change that only notes which titles are joined, to judge them all at once
+        asked[whole, tuple(f["id"] for f in fields)] = fields, cut
+
+    def judge_titles():
+        keys = [k for k in asked if k not in verdicts]
+        verdicts.update({k: _unfit(root, {}, (k[0], asked[k][1])) for k in keys})
+        keys = [k for k in keys if not verdicts[k]]
+        try:
+            for k, copied in zip(keys, j.copies.titles([asked[k][0] for k in keys])):
+                if copied:
+                    verdicts[k] = ("the titles of its area, read one after another, repeat text of the studied app; "
+                                   "reword them")
+        except safety.Stop:
+            verdicts.update(dict.fromkeys(keys, synth.UNFINISHED))
 
     def bad_titles(fields, whole, cut):
-        key = whole, tuple(f["id"] for f in fields)
-        if key not in verdicts:
-            why = _unfit(root, {}, (whole, cut))
-            try:
-                if not why and j.copies.titles(fields):
-                    why = ("the titles of its area, read one after another, repeat text of the studied app; reword "
-                           "them")
-            except safety.Stop:
-                why = synth.UNFINISHED
-            verdicts[key] = why
-        return verdicts[key]
+        return verdicts[whole, tuple(f["id"] for f in fields)]
 
     def compute(raw, plan):
+        change(raw, study, items, args.owner, args.milestone, ask)
+        judge_titles()
         new, out = change(raw, study, items, args.owner, args.milestone, bad_titles)
         touched = {f["id"] for f in out["features"]} | {b for u in out["unknowns"] for b in u["blocks"]}
         return new, out, bool(touched), Refusal(root, plan, bplan.check_plan(new, root) if touched else plan, out,
                                                 {k: v for k, v in same_id.items() if k in touched})
 
-    new, out, changed, refusal = compute(raw, plan)  # also warms bad_titles, so the hold below stays short
+    new, out, changed, refusal = compute(raw, plan)  # also fills verdicts, so the hold below stays short
     written = False
     if args.write and changed:
         with core.state_lock(root):

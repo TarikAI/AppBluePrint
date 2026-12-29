@@ -774,7 +774,7 @@ class CopiedTextTest(Base):
                         check = synth.CopyCheck([app], [], [])
                         f = synth.read_fields(self.beh(then=own))
                         self.assertEqual(check.behaviours([f]), {0: {"then"}})
-                        self.assertTrue(synth.CopyCheck([app], [], []).titles([dict(f, title=own)]))
+                        self.assertTrue(synth.CopyCheck([app], [], []).titles([[dict(f, title=OWN)], [dict(f, title=own)]]) == [False, True])
         self.make([fact("source.route", "POST /snags", excerpt=json.dumps(fr))], replace=True)
         self.assert_caught(self.beh(then=fr))  # through the store as well
         for odd in ("\\u{ffffffff}", "&#xffffffff;", "%ff%fe", "\\ud800", "&;", "<", "%", "\\", "<b", "&#", "\\u12"):
@@ -1417,6 +1417,21 @@ class TimingTest(Base):
         self.assertEqual(data["errors"], [])
         self.assertLess(time.monotonic() - started, 60)
 
+    def test_the_titles_of_all_areas_are_compared_at_once(self):
+        """One walk over the texts of the app, not one for each area; and each area gets its own answer."""
+        self.seed()
+        self.write(*[self.beh(f"B-{n}-{k}", area=f"f{n}", title=(COPY[:30], COPY[30:])[k] if n == 7 else f"Item {n} {k}")
+                     for k in range(2) for n in range(50)])
+        with mock.patch.object(synth, "_windows", side_effect=synth._windows) as windows:
+            self.check()
+            alone = windows.call_count
+            windows.reset_mock()
+            data = self.adopt(write=True)
+        self.assertLessEqual(windows.call_count - alone, 6)  # three passes, at most two forms of a title without tags
+        self.assertEqual(len(data["features"]), 49)
+        self.assertEqual({s["behaviour"] for s in data["skipped"]}, {"B-7-0", "B-7-1"})
+        self.assertIn("read one after another", data["skipped"][0]["reason"])
+
     def test_a_plan_with_thousands_of_features(self):
         self.seed()
         self.plan(roster=roster("lead"), features=[{"id": f"F-f{i}", "title": "T", "statement": "S", "kind": "add",
@@ -1676,7 +1691,7 @@ class AdoptTest(Base):
         self.write(self.beh("B-1", area=a), self.beh("B-2", area=b), self.beh("B-3"))
         before = self.snapshot()
         data = self.adopt()
-        self.assertEqual((data["refusal"], data["filesWithoutFeature"]), ("area-clash", []))
+        self.assertEqual((data["refusal"], data["filesWithoutFeature"], data["notes"]), ("area-clash", [], []))
         self.assertIn(f"the areas {a}, {b} all give the feature id F-{'x' * 40}", data["problems"][0])
         e = self.refused("area-clash", 1, self.adopt, write=True)
         self.assertEqual((e.next, "validate:" in e.message), (data["next"], False))
@@ -1846,7 +1861,7 @@ class AdoptTest(Base):
         self.assertEqual(adopt._hidden("\u200c\u0645"), ["U+200C"])  # the end of a text is no neighbour of its start
         fa = words["Persian"]
         for text in ("\u06f1\u06f2\u200c\u0645\u0627\u0647\u0647", "12\u200c\u0645\u0627\u0647\u0647", "\u0967\u200d\u0915",  # after a digit
-                     "\u0645\u200c", "\u0645\u200c \u0634", "\u0645\u200c. \u0634", "(\u0645\u200c)", "\u0645\u200c\n\u0634",  # at a word end
+                     "\u0645\u200c", "\u0645\u200c \u0634", "\u0645\u200c. \u0634", "(\u0645\u200c)", "\u0645\u200c+\u0634", "\u0645\u200c\n\u0634",  # at a word end
                      "\u0c15\u0c4d\u200c", "\u0d28\u0d4d\u200d \u0d15"):
             with self.subTest(ascii(text)):
                 data = self.adopt(self.beh(title=text.replace("\n", " "), then=text))
@@ -1856,7 +1871,7 @@ class AdoptTest(Base):
         for text, code in (("a\u200cb", "200C"), ("\u200c\u0645", "200C"), ("\u0645 \u200c\u0645", "200C"),
                            ("\u0645\u200c\u200c\u0634", "200C"), ("\u0645\u200ca", "200C"), ("\u0645\u200c5", "200C"),
                            ("a\u200c", "200C"), ("5\u200c", "200C"), ("5\u200ca", "200C"), ("\u0661\u200c\u0662", "200C"),
-                           ("\u06f1\u200c\u0915", "200C"), ("\u0967\u200d\u0645", "200D"), ("\u00b2\u200d\u0645", "200D"),
+                           ("\u06f1\u200c\u0915", "200C"), ("\u0967\u200d\u0645", "200D"), ("\u00b2\u200d\u0645", "200D"), ("\u0bf0\u200d\u0b95", "200D"),
                            ("a\u200c\u0645", "200C"), ("\u0645\u200c\u0915", "200C"), ("\u0915\u200d\u0995", "200D"),
                            ("\u05d0\u200c\u05d1", "200C"), ("\u1820\u200d\u1820", "200D"), ("\ufe8e\u200c\ufe8e", "200C"),
                            ("\U0001f468\u200d\U0001f4bb", "200D"), ("\u0645\u200b\u0634", "200B"), ("\u0645\u2060\u0634", "2060"),
@@ -1901,6 +1916,7 @@ class AdoptTest(Base):
         key, slash = FT.SECRETS["aws-key"], chr(92)
         for text, why in ((f"{he} \u200e{key}", "credential"), (f"{he}\u200e{key}", "credential"), (f"{he}\u200e password\u200f: hunter2", "credential"),
                           (f"{he}\u200eC:{slash}Users{slash}x", "path of this machine"),
+                          (f"{he} 1\u200eC:{slash}Users{slash}x", "path of this machine"),  # only the raw text shows it
                           (f"{he} \u200ejane.doe\u200e" + "@" + "acme.example.com", "e-mail")):
             with self.subTest(ascii(text)):
                 self.assertIn(why, self.adopt(self.beh(then=text), write=True)["skipped"][0]["reason"])
