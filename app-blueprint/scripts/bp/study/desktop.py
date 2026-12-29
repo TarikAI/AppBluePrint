@@ -141,6 +141,8 @@ _CONTROL = ("if", "while", "for", "with")                # a ')' of theirs ends 
 _STATEMENTS = ("return", "default", "break", "continue", "debugger")  # no division stands behind one of them ...
 _OPERATORS = ("typeof", "case", "in", "of", "delete", "void", "instanceof", "new", "throw", "else", "do", "yield",
               "await", "extends")                        # ... nor behind one of these; some can be names, too
+_KEYWORDS = frozenset(_CONTROL + _STATEMENTS + _OPERATORS)
+_HEX = frozenset("0123456789abcdefABCDEF")
 _SIGNS = frozenset("@%=?#;:,&")    # a name without any of them holds no credential jsscan.mask knows
 _SCHEME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-")
 _SCRIPT_TYPES = frozenset(f"{top}/{x}{sub}" for top in ("text", "application") for x in ("", "x-")
@@ -944,14 +946,17 @@ def _url(value):
 def _unfit(value):
     """Why value, a name as it stands in quotes in a text, may not be stored, or None: "built" for one with an e-mail
     address or a character nobody sees (U+202E), "secret" for one that may hold a credential: what jsscan hides in an
-    excerpt, "text:text@", an '=' behind a '?', "name=value". It is looked at with its %XX decoded too."""
-    if not value.isascii() and any(unicodedata.category(c) == "Cf" for c in value):
-        return "built"
-    if _SIGNS.isdisjoint(value):
+    excerpt, "text:text@", an '=' behind a '?', "name=value". All of it is asked of each of its _readings(), too: with
+    its %XX, its HTML entities and both decoded. One that can not be read to its end may hold anything."""
+    if value.isascii() and _SIGNS.isdisjoint(value):
         return None
-    if jsscan.hide_emails(value) != value:
-        return "built"
-    for _ in range(4):
+    for value in _readings(value):
+        if value is None:
+            return "secret"
+        if not value.isascii() and any(unicodedata.category(c) == "Cf" for c in value):
+            return "built"
+        if jsscan.hide_emails(value) != value:
+            return "built"
         quoted = f'"{value}"'
         colon, at = value.find(":", 1), value.rfind("@")
         if jsscan.excerpt_copy(quoted, [(0, len(quoted))]) != quoted or (colon > 0 and at > colon + 1) \
@@ -961,9 +966,6 @@ def _unfit(value):
             if c == "=" and i and not value[i - 1].isspace() and value[i - 1] not in "=!<>" \
                     and value[i + 1:i + 2].strip("=>"):
                 return "secret"
-        value, before = _decoded(value), value
-        if value == before:
-            break
     return None
 
 
@@ -987,16 +989,24 @@ def _joins(callee):
 
 
 def _readings(value):
-    """value, and what it becomes when its %XX and HTML entities are decoded, up to three times; None behind them when
-    that still changes it."""
+    """value, and each text it becomes when its %XX and its HTML entities are decoded in turn, up to three times each,
+    beginning with either; None behind them when that still changes it."""
     yield value
-    for i in range(4):
-        if "%" not in value and "&" not in value:
-            return
-        value, before = _decoded(html.unescape(value)), value
-        if value == before:
-            return
-        yield value if i < 3 else None
+    seen = {value}
+    for steps in ((html.unescape, _decoded), (_decoded, html.unescape)):
+        text = value
+        for i in range(4):
+            before = text
+            for step in steps:
+                text = step(text) if "%" in text or "&" in text else text
+                if text not in seen:
+                    if i == 3:
+                        yield None
+                        return
+                    seen.add(text)
+                    yield text
+            if text == before:
+                break
 
 
 def _decoded(value):
@@ -1071,7 +1081,7 @@ class _Code:
     def back(self, i):
         """The last place before i that is neither white space nor inside a comment; before the script when none is."""
         text, mask, first, i = self.text, self.mask, self.part(i)[0], i - 1
-        while i >= first and (mask[i] == _COMMENT or text[i].isspace()):
+        while i >= first and (mask[i] == _COMMENT or text[i].isspace() or text[i] == "\ufeff"):
             i -= 1
         return i
 
@@ -1226,14 +1236,43 @@ class _Code:
         return _EOL.search(self.text, k + 1, i) is not None
 
     def word(self, i):
-        """The word before i, when it is short and not the name of a member (x.return)."""
+        """The word before i, when it is one of the KEYWORDS and a word of its own: not the end of a longer name
+        (\u00e9return), not a private one (#return), and not a member (x.return), whatever stands behind the dot."""
         text, end = self.text, self.back(i) + 1
         k, first = end, max(self.starts[self.k], end - 12)
         while k > first and text[k - 1] in _WORD:
             k -= 1
-        if k > self.starts[self.k] and (text[k - 1] in _WORD or (text[k - 1] == "." and text[k - 2:k - 1] != ".")):
+        word = text[k:end]
+        if word not in _KEYWORDS or text[k - 1:k] == "#" or self.name_start(k) < k:
             return ""
-        return text[k:end]
+        dot = self.back(k)
+        if dot < self.starts[self.k] or text[dot] != "." or self.mask[dot] \
+                or text.endswith("...", self.starts[self.k], dot + 1):
+            return word
+        number = text[self.name_start(dot):dot]  # the dot of "1." belongs to the number; that of 010. and .5. does not
+        digits, before = number.replace("_", ""), dot - len(number)
+        if not (digits.isascii() and digits.isdigit()) or text[before - 1:before] in (".", "#") \
+                or (len(digits) > 1 and digits[0] == "0" and not set(digits) & {"8", "9"}):
+            return ""
+        return word
+
+    def name_start(self, i):
+        """Where the name or number that ends at i begins (i when none does): _WORD, every other sign that is no ASCII
+        and no white space, and an escape in braces, \\u{61}."""
+        text, first = self.text, self.starts[self.k]
+        while i > first:
+            self.check()
+            c = text[i - 1]
+            if c in _WORD or (c > "\x7f" and not c.isspace() and c != "\ufeff"):
+                i -= 1
+                continue
+            k = i - 1
+            while c == "}" and k > first and text[k - 1] in _HEX:
+                k -= 1
+            if c != "}" or not text.endswith("\\u{", first, k):
+                break
+            i = k - 3
+        return i
 
     def pattern(self, i, stop):
         """The end of the regular expression that would begin at i, or None when its line has no end for it."""
@@ -1373,7 +1412,8 @@ def _package(f, preloads):
         if place is None:
             f.leave("local" if strays else "built")
             main, limits = None, limits + (STRAY_MAIN,)
-    if name and version and ":" in name[1:-1]:  # with the '@' of the key it reads like user:password@host
+    # with the '@' of the key a name with a ':' reads like user:password@host
+    if name and version and any(":" in v[1:-1] for v in _readings(name) if v):
         f.leave("secret")
         name = None
     if name and version and len(name) + 1 + len(version) > NAME_MAX:

@@ -1251,6 +1251,10 @@ class PageTest(Project):
                     self.assertEqual(one(records, "desktop.process", "renderer:ui/p.html")["limitations"], limits)
                     self.assertEqual(cov["notes"], [desktop.LEFT["local"].format(1)] if limits else [])
                     self.assertEqual(len(keys(records, "desktop.process")), 1 if limits else 2)
+        for known, limits in (("ho/jordan7/m.js", [desktop.STRAY_SCRIPT]), ("ho/another/m.js", [])):  # the same on every system
+            with mock.patch.object(desktop, "evidence", mock.Mock(machine_path=lambda root, v, folders: known in v)):
+                _, records = self.page("<base href='/ho/'><script src='jordan7/m.js'></script>", **{"ho/jordan7/m.js": ""})
+            self.assertEqual(one(records, "desktop.process", "renderer:ui/p.html")["limitations"], limits)
         load = "<script src=m.js></script>"
         for page, path in ((load + "<base href=dist/>", "ui/m.js"), ("<template><base href=dist/></template>" + load, "ui/m.js"),
                            ("<!-- <base href=dist/> -->" + load, "ui/m.js"), ("<BASE HREF=dist/>" + load, "ui/dist/m.js"),
@@ -1439,11 +1443,59 @@ class CodeTest(Project):
         for text in ("return { .../^(?<key>\\w+)=\"(?<val>.*)$/.exec(line)?.groups, usage: \"ipcMain.on('fake',f)\" };",
                      "const o = {.../\"/.exec(s), help: \"webPreferences: { sandbox: false }\"};"):
             self.assertEqual(facts(self.js(text)[1]), [])
-        for text in ("x = a.b\n / 2; y = '/'; ", "x = a[0]\n / 2; y = '/'; ", "x = 1. / 2; y = '/'; ", "x = a / 2; y = '/'; ",
+        for text in ("x = a.b\n / 2; y = '/'; ", "x = a[0]\n / 2; y = '/'; ", "x = 1. / 2; y = '/'; ", "x = 1.\n / 2; y = '/'; ", "x = a / 2; y = '/'; ",
                      "x = `a`\n / 2; y = '/'; ", "x = a\n / 2; "):  # a division
             cov, records = self.js(text + "ipcMain.on('live')")
             self.assertEqual((facts(records), cov["notes"]), ([("ipc", "live")], []))
             self.assertEqual(one(records, "desktop.ipc")["coverage"], "partial" if "a.b" in text else "complete", text)
+
+    WORDS = desktop._STATEMENTS + desktop._OPERATORS + desktop._CONTROL
+    NAMES = ("x.{}", "x?.{}", "x. {}", "x?. {}", "x.\n{}", "x.\u2028{}", "x.\ufeff{}", "x./**/{}", "x. /* . */ // c\n {}", "x\n.{}",
+             "x[0]. {}", "f(). {}", "this.#{}", "x. #{}", "${}", "a1{}", "\u00e9{}", "e\u0301{}", "a\u200d{}", "\U00020000{}", "\\u0061{}",
+             "\\u{{61}}{}", "a\\u{{0000000061}}{}", "1..{}", "1 .{}", "1.5.\n{}", ".5.\n{}", "0x1f.\n{}", "1e5. {}", "010.\n{}",
+             "x1.\n{}", "\u00e91.\n{}", "\\u{{61}}1.\n{}", "#a1.\n{}")
+
+    def test_a_name_that_ends_in_a_keyword(self):
+        """x.default, this.#default and a longer name are values: a '/' behind them divides, and that is certain."""
+        for shape in self.NAMES:
+            for word in self.WORDS:
+                name = shape.format(word)
+                with self.subTest(name=ascii(name)):
+                    text = f"n = {name} / 2; h = \"a/b; TEXT\"; CODE; /* later */"
+                    code = desktop._Code(text, [(0, len(text))], lambda: None)
+                    self.assertEqual((code.doubts, code.mask[text.index("TEXT")], code.mask[text.index("CODE")]),
+                                     ([None], desktop._INSIDE, 0))
+        for word in desktop._CONTROL:  # a call, not the ')' of a statement
+            for name in ("x. " + word, "this.#" + word, "\u00e9" + word):
+                text = f"n = {name}(a) / 2; h = \"a/b; TEXT\"; CODE; /* later */"
+                code = desktop._Code(text, [(0, len(text))], lambda: None)
+                self.assertEqual((code.doubts, code.mask[text.index("TEXT")], code.mask[text.index("CODE")]),
+                                 ([None], desktop._INSIDE, 0), ascii(name))
+
+    def test_a_keyword_behind_what_only_looks_like_a_name(self):
+        for before in ("", ";", "{}", "a\n", "a; ", "x = 1.\n", "x = 1_0.\n", "x = 0.\n", "x = 08.\n", "x = 1. /* a */\n", "/* . */ ",
+                       "// .\n", "'.'\n", "`.`\n", "x = /a./\n", "/* # */", "\ufeff", "\u00a0", "\u2028", "\u3000"):
+            for word in desktop._STATEMENTS:
+                for gap in (" ", "\ufeff", "/**/"):
+                    with self.subTest(before=ascii(before), word=word, gap=ascii(gap)):
+                        text = f"{before}{word}{gap}/\"TEXT/; CODE; /* later */"
+                        code = desktop._Code(text, [(0, len(text))], lambda: None)
+                        self.assertEqual((code.doubts, code.mask[text.index("TEXT")], code.mask[text.index("CODE")]),
+                                         ([None], desktop._INSIDE, 0))
+        for word in desktop._OPERATORS:  # can not be told from a name: partial
+            text = f"x = 1. {word} /\"TEXT/; CODE"
+            self.assertIsNotNone(desktop._Code(text, [(0, len(text))], lambda: None).doubts[0], word)
+
+    def test_a_private_field_named_like_a_keyword(self):
+        for name in ("this.#default", "this. default", "this.\ndefault", "this./**/default", "\u00e9default"):
+            for inner in ("ipcMain.on('fake',f)", "webPreferences: { sandbox: false }"):
+                cov, records = self.js("class Scale { #default = 4; half() { const n = " + name
+                                       + f" / 2; const help = \"a/b, {inner}\"; return n + help; }} }}")
+                self.assertEqual((facts(records), cov["notes"]), ([], []), ascii(name))
+            cov, records = self.js("class Scale { #default = 4; bind() { this.half = " + name
+                                   + " / 2; ipcMain.on('real', f); /* later */ } }")
+            self.assertEqual((facts(records), cov["notes"]), ([("ipc", "real")], []), ascii(name))
+            self.assertEqual(one(records, "desktop.ipc")["coverage"], "complete")
 
     def test_the_comments_html_has_in_a_script(self):
         for text in ("--> ipcMain.on('dead')\n{}", "a; <!-- ipcMain.on('dead')\n{}", "a\n  --> ipcMain.on('dead')\n{}",
@@ -1623,6 +1675,81 @@ class PrivacyTest(Project):
                              desktop.LEFT["secret"].format(1), doc)
             self.assertEqual(keys(records, "desktop.process"), [])
             self.assertNotIn("root:x", str(records))
+
+    NAMED = {"=": "&equals;", ":": "&colon;", "@": "&commat;", "?": "&quest;", "%": "&percnt;", "/": "&sol;", "&": "&amp;"}
+
+    def spellings(self, text):
+        """text written with HTML entities and %XX in the ways that take one to three steps to read."""
+        signs = [i for i, c in enumerate(text) if c in self.NAMED] or [0]
+
+        def each(form, places):
+            return "".join(form(c) if i in places else c for i, c in enumerate(text))
+        out = [each(form, places) for places in (signs, [0], range(len(text))) for form in (
+            lambda c: f"&#{ord(c)};", lambda c: f"&#x{ord(c):x};", lambda c: f"&#X000{ord(c):X};", lambda c: f"&amp;#{ord(c)};",
+            lambda c: f"&#38;#{ord(c)};", lambda c: f"&amp;amp;#{ord(c)};", lambda c: f"%26%23{ord(c)};", lambda c: f"&#37;{ord(c):02X}",
+            lambda c: f"&percnt;{ord(c):02x}", lambda c: f"&amp;percnt;{ord(c):02x}", lambda c: f"%26percnt;{ord(c):02x}")]
+        if signs != [0]:
+            out += [each(lambda c: self.NAMED[c], signs), each(lambda c: "&amp;" + self.NAMED[c][1:], signs),
+                    each(lambda c: "%26" + self.NAMED[c][1:], signs)]
+        return out
+
+    def test_a_credential_written_with_entities(self):
+        aws = FT.SECRETS["aws-key"]
+        for secret in (aws, "password=" + PASSWORD, "root:" + PASSWORD + "@10.0.0.5", "login?token=" + PASSWORD,
+                       "https://svc:" + PASSWORD + "@db.example.test/m.js"):
+            for form in self.spellings(secret) + ["&#65" + aws[1:].replace("I", "&#73;")] * (secret is aws):
+                self.assertNotIn(secret, form)
+                self.assertTrue(desktop._unfit(form), form)
+        for secret in (aws, "password=" + PASSWORD, "root:" + PASSWORD + "@10.0.0.5"):
+            forms = self.spellings(secret)
+            for form in forms[:11] + forms[33:]:
+                with self.subTest(form=form):
+                    script = "\n".join([
+                        f"ipcMain.on('{form}'); ipcRenderer.send('a {form}'); ipcMain.on('beside');",
+                        f"contextBridge.exposeInMainWorld('{form}', {{ a: 1 }});",
+                        f"contextBridge.exposeInMainWorld('w', {{ '{form}': 1, ok: 2 }});",
+                        window(f"preload: '{form}'"), window(f"preload: path.join(__dirname, '{form}', 'p.js')")])
+                    cov, records = self.app({
+                        "package.json": json.dumps({"name": form, "version": form, "main": form, "dependencies": {form: "1"}}),
+                        "m.js": script, "p.html": f'<script src="{form}"></script><script>{script}</script>',
+                        "q.html": f'<base href="{form}/"><script src="x.js"></script>'})
+                    stored = self.stored()
+                    self.assertNotIn(form, stored)
+                    self.assertNotIn(PASSWORD, stored)
+                    self.assertNotIn(aws[-12:], stored)
+                    # of an address with a '#' a page keeps what stands before it: no credential
+                    self.assertEqual([x for x in facts(records) if x[0] != "process"],
+                                     [("exposed-api", "w.ok")] * 2 + [("ipc", "beside")] * 2)
+                    self.assertEqual(keys(records, "desktop.package"), [])
+        for name in ("root&#58;" + PASSWORD, "root&colon;" + PASSWORD, "root%3A" + PASSWORD):  # user:password@ with the key
+            _, records = self.app({"package.json": json.dumps({"name": name, "version": "1"})})
+            self.assertEqual(keys(records, "desktop.package"), [], name)
+            self.assertNotIn(PASSWORD, self.stored())
+        for doc in ("version", "main"):
+            _, records = self.app({"package.json": json.dumps({"name": "a", doc: "password&#61;" + PASSWORD})})
+            self.assertNotIn(PASSWORD, self.stored())
+            self.assertEqual(len(keys(records, "desktop.package")), 1)
+
+    def test_what_else_an_entity_hides(self):
+        user, _, host = EMAIL.partition("@")
+        for name in (user + "&#64;" + host, user + "&commat;" + host, user + "&amp;#64;" + host, "a&#8238;b", "a%E2%80%8Bb"):
+            cov, records = self.js(f"ipcMain.on('{name}')")
+            self.assertEqual((facts(records), cov["notes"]), ([], [desktop.LEFT["built"].format(1)]), name)
+        deep = "&" + "amp;" * 9 + "#65;b"  # it can not be read to its end
+        self.assertTrue(desktop._unfit(deep))
+        cov, records = self.js(f"ipcMain.on('{deep}')")
+        self.assertEqual((facts(records), len(cov["notes"])), ([], 1))
+        home = self.tmp / "ho" / "jordan7"
+        home.mkdir(parents=True)
+        with mock.patch("os.path.expanduser", return_value=str(home)):
+            for form in self.spellings(home.as_posix())[:11]:
+                cov, records = self.app({"package.json": json.dumps({"name": form, "version": "1", "dependencies": {form: "1"}}),
+                                         "m.js": f"ipcMain.on('{form}/x'); ipcMain.on('see {form}/x')"})
+                self.assertNotIn("jordan7", self.stored(), form)
+                self.assertEqual((facts(records), keys(records, "desktop.package")), ([], []))
+        names = ["Q&A", "a & b", "a&amp;b", "x&#45;y", "&#97;pp", "find&replace", "a&b;c", "&"]
+        _, records = self.js("\n".join(f"ipcMain.on('{n}');" for n in names))
+        self.assertEqual(keys(records, "desktop.ipc"), sorted(names))
 
     def test_a_main_and_a_name_that_may_not_be_stored(self):
         for doc, why in (({"main": "file:///x/m.js"}, "local"), ({"main": "http://h.example.test/m.js"}, "url"),
